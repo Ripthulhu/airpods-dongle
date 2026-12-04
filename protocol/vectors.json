@@ -844,6 +844,11 @@
     {"name": "rejected: set level 128", "layout": "volume_authority", "valid": false, "hex": "11030700000080", "fields": {"feature": 17, "action": "set_level", "token": 7, "level": 128}},
     {"name": "rejected: unknown action 4", "layout": "volume_authority", "valid": false, "hex": "11040700000000", "fields": {"feature": 17, "action": 4, "token": 7, "level": 0}},
     {"name": "firmware: standard 0.1.67", "layout": "firmware_version", "hex": "010001430000", "fields": {"version": 1, "major": 0, "minor": 1, "patch": 67, "variant": 0}},
-    {"name": "firmware: radio0076 with 16-bit patch", "layout": "firmware_version", "hex": "010102030101", "fields": {"version": 1, "major": 1, "minor": 2, "patch": 259, "variant": 1}}
+    {"name": "firmware: radio0076 with 16-bit patch", "layout": "firmware_version", "hex": "010102030101", "fields": {"version": 1, "major": 1, "minor": 2, "patch": 259, "variant": 1}},
+    {"name": "routing status: idle, no headset bound", "layout": "routing_status", "hex": "0120000001000000000000000000000000000000e80300000000000000000000", "fields": {"version": 1, "length": 32, "flags": [], "stage": "idle", "revision": 1, "control_session": 0, "last_action": "none", "uptime_milliseconds": 1000, "age_milliseconds": 0, "nonce": 0}},
+    {"name": "routing status: owned and streaming over USB, takeover pending", "layout": "routing_status", "hex": "012067020700000044332211000000000000020040e20100c4090000efbeadde", "fields": {"version": 1, "length": 32, "flags": ["peer_known", "audio_owned", "handover_pending", "a2dp_connected", "control_ready"], "stage": "media", "revision": 7, "control_session": 287454020, "last_action": "takeover", "uptime_milliseconds": 123456, "age_milliseconds": 2500, "nonce": 3735928559}},
+    {"name": "routing status: released to the phone", "layout": "routing_status", "hex": "012089010900000005000000000000000000010050c300000000000004030201", "fields": {"version": 1, "length": 32, "flags": ["peer_known", "released", "microphone_active"], "stage": "own", "revision": 9, "control_session": 5, "last_action": "release", "uptime_milliseconds": 50000, "age_milliseconds": 0, "nonce": 16909060}},
+    {"name": "request routing takeover", "layout": "routing_handover", "hex": "150107000000efbeadde", "fields": {"feature": 21, "action": "takeover", "expected_revision": 7, "nonce": 3735928559}},
+    {"name": "request routing release", "layout": "routing_handover", "hex": "15000900000004030201", "fields": {"feature": 21, "action": "release", "expected_revision": 9, "nonce": 16909060}}
   ]
 }

@@ -688,6 +688,78 @@ pub mod firmware_version {
     pub const VARIANT_SIZE: usize = 1;
 }
 
+pub mod routing_handover {
+    pub const REQUEST_SIZE: usize = 10;
+    pub const FEATURE_OFFSET: usize = 0;
+    pub const FEATURE_SIZE: usize = 1;
+    pub const ACTION_OFFSET: usize = 1;
+    pub const ACTION_SIZE: usize = 1;
+    pub const EXPECTED_REVISION_OFFSET: usize = 2;
+    pub const EXPECTED_REVISION_SIZE: usize = 4;
+    pub const NONCE_OFFSET: usize = 6;
+    pub const NONCE_SIZE: usize = 4;
+    pub const MAXIMUM_ACTION: u8 = 1;
+    pub mod action {
+        pub const RELEASE: u8 = 0;
+        pub const TAKEOVER: u8 = 1;
+    }
+
+}
+
+pub mod routing_status {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 32;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const LENGTH_OFFSET: usize = 1;
+    pub const LENGTH_SIZE: usize = 1;
+    pub const FLAGS_OFFSET: usize = 2;
+    pub const FLAGS_SIZE: usize = 1;
+    pub const STAGE_OFFSET: usize = 3;
+    pub const STAGE_SIZE: usize = 1;
+    pub const REVISION_OFFSET: usize = 4;
+    pub const REVISION_SIZE: usize = 4;
+    pub const CONTROL_SESSION_OFFSET: usize = 8;
+    pub const CONTROL_SESSION_SIZE: usize = 4;
+    pub const PEER_ADDRESS_OFFSET: usize = 12;
+    pub const PEER_ADDRESS_SIZE: usize = 6;
+    pub const LAST_ACTION_OFFSET: usize = 18;
+    pub const LAST_ACTION_SIZE: usize = 1;
+    pub const RESERVED_OFFSET: usize = 19;
+    pub const RESERVED_SIZE: usize = 1;
+    pub const UPTIME_MILLISECONDS_OFFSET: usize = 20;
+    pub const UPTIME_MILLISECONDS_SIZE: usize = 4;
+    pub const AGE_MILLISECONDS_OFFSET: usize = 24;
+    pub const AGE_MILLISECONDS_SIZE: usize = 4;
+    pub const NONCE_OFFSET: usize = 28;
+    pub const NONCE_SIZE: usize = 4;
+    pub mod flag {
+        pub const PEER_KNOWN: u8 = 1;
+        pub const AUDIO_OWNED: u8 = 2;
+        pub const HANDOVER_PENDING: u8 = 4;
+        pub const RELEASED: u8 = 8;
+        pub const HELD: u8 = 16;
+        pub const A2DP_CONNECTED: u8 = 32;
+        pub const CONTROL_READY: u8 = 64;
+        pub const MICROPHONE_ACTIVE: u8 = 128;
+        pub const UNDEFINED_BITS: u8 = 0;
+    }
+
+    pub mod stage {
+        pub const IDLE: u8 = 0;
+        pub const OWN: u8 = 1;
+        pub const MEDIA: u8 = 2;
+        pub const HIJACK: u8 = 3;
+    }
+
+    pub mod last_action {
+        pub const NONE: u8 = 0;
+        pub const RELEASE: u8 = 1;
+        pub const TAKEOVER: u8 = 2;
+    }
+
+}
+
 pub mod usb {
     pub const VENDOR_ID: u16 = 51966;
     pub const VENDOR_USAGE_PAGE: u16 = 65329;

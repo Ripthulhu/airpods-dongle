@@ -6,7 +6,8 @@ error codes, typed feature IDs, cached report slots, the settings snapshot
 layout, the AirPods setting catalog with value domains, the per-model
 setting profiles, the request and response layouts of the typed features
 (audio profile, performance, nearby finder, physical volume, volume
-authority) and the USB identity and HID collection. It describes what the firmware does; where the prose in
+authority, firmware version, routing handover and routing status) and the
+USB identity and HID collection. It describes what the firmware does; where the prose in
 `docs/USB-CONTROL.md` or `docs/CONTROL-EXTENSIONS.md` disagrees, the spec and
 the firmware win.
 

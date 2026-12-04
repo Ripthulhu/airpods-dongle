@@ -721,6 +721,82 @@ internal object DongleControlProtocol {
         const val VARIANT_OFFSET = 5
     }
 
+    /**
+     * Feature 21 request; answered with a routing_status snapshot. expected_revision must equal the
+     * snapshot revision and nonce must differ from the snapshot nonce; both must be non-zero.
+     * action 0 releases the selected headset to the phone, action 1 takes it over for USB.
+     */
+    object RoutingHandover {
+        const val REQUEST_SIZE = 10
+        const val FEATURE_OFFSET = 0
+        const val ACTION_OFFSET = 1
+        const val EXPECTED_REVISION_OFFSET = 2
+        const val EXPECTED_REVISION_SIZE = 4
+        const val NONCE_OFFSET = 6
+        const val NONCE_SIZE = 4
+        const val MAXIMUM_ACTION = 1
+
+        object Action {
+            const val RELEASE = 0
+            const val TAKEOVER = 1
+        }
+    }
+
+    /**
+     * Response to features 20 and 21. A 32-byte routing snapshot: byte 0 is the version, byte 1 the
+     * payload length. peer_address is the selected headset MAC, zero when none is bound. revision
+     * and nonce pair with a routing_handover request. Byte 19 is reserved and currently always
+     * zero.
+     */
+    object RoutingStatus {
+        const val SIZE = 32
+        const val VERSION = 1
+        const val VERSION_OFFSET = 0
+        const val LENGTH_OFFSET = 1
+        const val FLAGS_OFFSET = 2
+        const val STAGE_OFFSET = 3
+        const val REVISION_OFFSET = 4
+        const val REVISION_SIZE = 4
+        const val CONTROL_SESSION_OFFSET = 8
+        const val CONTROL_SESSION_SIZE = 4
+        const val PEER_ADDRESS_OFFSET = 12
+        const val PEER_ADDRESS_SIZE = 6
+        const val LAST_ACTION_OFFSET = 18
+        const val RESERVED_OFFSET = 19
+        const val UPTIME_MILLISECONDS_OFFSET = 20
+        const val UPTIME_MILLISECONDS_SIZE = 4
+        const val AGE_MILLISECONDS_OFFSET = 24
+        const val AGE_MILLISECONDS_SIZE = 4
+        const val NONCE_OFFSET = 28
+        const val NONCE_SIZE = 4
+
+        object Flag {
+            const val PEER_KNOWN = 1
+            const val AUDIO_OWNED = 2
+            const val HANDOVER_PENDING = 4
+            const val RELEASED = 8
+            const val HELD = 16
+            const val A2DP_CONNECTED = 32
+            const val CONTROL_READY = 64
+            const val MICROPHONE_ACTIVE = 128
+            /** Bits the protocol leaves undefined; they must be clear. */
+            const val UNDEFINED_BITS = 0x00
+        }
+
+        object Stage {
+            const val IDLE = 0
+            const val OWN = 1
+            const val MEDIA = 2
+            const val HIJACK = 3
+        }
+
+        object LastAction {
+            const val NONE = 0
+            const val RELEASE = 1
+            const val TAKEOVER = 2
+        }
+    }
+
     /** USB identity and the vendor HID collection that carries reports 2 and 3. */
     object Usb {
         const val VENDOR_ID = 0xcafe

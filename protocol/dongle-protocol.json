@@ -567,6 +567,59 @@
         {"name": "patch", "offset": 3, "size": 2},
         {"name": "variant", "offset": 5, "size": 1}
       ]
+    },
+    {
+      "name": "routing_handover",
+      "comment": "Feature 21 request; answered with a routing_status snapshot. expected_revision must equal the snapshot revision and nonce must differ from the snapshot nonce; both must be non-zero. action 0 releases the selected headset to the phone, action 1 takes it over for USB.",
+      "feature": "request_routing_handover",
+      "request_size": 10,
+      "fields": [
+        {"name": "feature", "offset": 0, "size": 1},
+        {"name": "action", "offset": 1, "size": 1},
+        {"name": "expected_revision", "offset": 2, "size": 4},
+        {"name": "nonce", "offset": 6, "size": 4}
+      ],
+      "groups": [
+        {"name": "action", "values": [
+          {"name": "release", "value": 0}, {"name": "takeover", "value": 1}]}
+      ],
+      "constants": [{"name": "maximum_action", "value": 1}]
+    },
+    {
+      "name": "routing_status",
+      "comment": "Response to features 20 and 21. A 32-byte routing snapshot: byte 0 is the version, byte 1 the payload length. peer_address is the selected headset MAC, zero when none is bound. revision and nonce pair with a routing_handover request. Byte 19 is reserved and currently always zero.",
+      "version": 1,
+      "size": 32,
+      "fields": [
+        {"name": "version", "offset": 0, "size": 1},
+        {"name": "length", "offset": 1, "size": 1},
+        {"name": "flags", "offset": 2, "size": 1},
+        {"name": "stage", "offset": 3, "size": 1},
+        {"name": "revision", "offset": 4, "size": 4},
+        {"name": "control_session", "offset": 8, "size": 4},
+        {"name": "peer_address", "offset": 12, "size": 6},
+        {"name": "last_action", "offset": 18, "size": 1},
+        {"name": "reserved", "offset": 19, "size": 1},
+        {"name": "uptime_milliseconds", "offset": 20, "size": 4},
+        {"name": "age_milliseconds", "offset": 24, "size": 4},
+        {"name": "nonce", "offset": 28, "size": 4}
+      ],
+      "groups": [
+        {"name": "flag", "flags": true, "values": [
+          {"name": "peer_known", "value": 1},
+          {"name": "audio_owned", "value": 2},
+          {"name": "handover_pending", "value": 4},
+          {"name": "released", "value": 8},
+          {"name": "held", "value": 16},
+          {"name": "a2dp_connected", "value": 32},
+          {"name": "control_ready", "value": 64},
+          {"name": "microphone_active", "value": 128}]},
+        {"name": "stage", "values": [
+          {"name": "idle", "value": 0}, {"name": "own", "value": 1}, {"name": "media", "value": 2},
+          {"name": "hijack", "value": 3}]},
+        {"name": "last_action", "values": [
+          {"name": "none", "value": 0}, {"name": "release", "value": 1}, {"name": "takeover", "value": 2}]}
+      ]
     }
   ],
   "usb": {

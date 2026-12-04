@@ -102,6 +102,14 @@ Feature 23 provides a separate, explicit opt-in to autonomous saved-peer retries
 | 24–27 | Pending takeover age in milliseconds, otherwise zero |
 | 28–31 | Last accepted automatic request nonce, otherwise zero |
 
+Both exchanges are typed in the spec: the request is the `routing_handover`
+layout (feature, `action`, `expected_revision`, `nonce`, with an `action` group
+of release 0 and takeover 1) and the reply is the `routing_status` layout, with
+`flag`, `stage` and `last_action` value groups for bytes 2, 3 and 18. Generated
+clients read these field names and groups directly. Byte 19 stays reserved and
+is always zero today; it is held for a future handover result or failure-reason
+code, which needs no size or offset change when added.
+
 An accepted release is not its completion. Released requires actual signaling
 closure, no pending media connection and no local audio authority. While closure
 is pending, automatic acquisition returns busy; a newer manual choice can still
