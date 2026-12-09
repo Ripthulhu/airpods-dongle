@@ -41,9 +41,9 @@ The LED is off while disconnected, solid while connected, and blinks while
 searching for AirPods to pair. Game Mode On gives two brief pulses. Off gives
 three seconds of darkness before the LED returns to its connection indication.
 
-During USB AAC-ELD playback, Game Mode changes how quickly the Pico sends audio
-packets to the AirPods while keeping the music at its original pitch. The Pico
-uses USB Audio Class 2 feedback to maintain a 20 ms playback reserve.
+During USB AAC-ELD playback, Game Mode requests a 15 ms receiver target by
+default. The Pico sends audio at its original pitch and uses USB Audio Class 2
+feedback to maintain a separate 20 ms playback reserve.
 [Game Mode and USB feedback](docs/GAME-TRANSITION.md#fixed-pcm-packet-pacing)
 
 **Manual** is the default. Press once or choose **Connect** to request audio.
@@ -69,8 +69,8 @@ select Steam Streaming Speakers as the default before launching the game.
 Wear your AirPods Pro 3, open **Spatial audio** in NTPods, calibrate each bud,
 then select **Start head tracking**. In the listening room you can reposition
 speakers, adjust soundstage width and compare ear profiles.
-NTPods requests up to 100 Hz, with a 30 Hz cap in Game Mode. Keep the dongle
-microphone idle while using head tracking.
+The firmware accepts requests up to 100 Hz with a 50 Hz cap in Game Mode.
+Keep the dongle microphone idle while using head tracking.
 [Windows setup and calibration](https://github.com/Ripthulhu/ntpods/blob/dongle-only/docs/PICO-DONGLE.md#spatial-audio)
 
 ## Bluetooth music relay
@@ -129,6 +129,7 @@ cmake -S . -B build -G Ninja \
   -DAIRPODS_HEAD_TRACKING=ON \
   -DAIRPODS_PIXEL_PACKET_PACING=ON \
   -DAIRPODS_USB_EXPLICIT_FEEDBACK=ON \
+  -DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=ON \
   -DAIRPODS_EXPERIMENTAL_RADIO0076=ON
 cmake --build build --parallel 2
 ```

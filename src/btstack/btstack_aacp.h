@@ -13,9 +13,14 @@
 #define BTSTACK_AACP_H
 
 #include <stdint.h>
+#include "../diagnostic_report.h"
 #include <stdbool.h>
 #include "bluetooth.h"
 #include "../tinyusb/dongle_protocol.h"
+
+uint16_t aacp_update_mtu(const uint8_t address[6]);
+void aacp_update_schedule(void);
+bool aacp_update_submit(uint8_t *packet,uint16_t size);
 
 // One-time setup. Call once from btstack_main() after l2cap_init().
 void aacp_init(void);
@@ -61,8 +66,8 @@ aacp_routing_state_t aacp_routing_state(void);
 // Manual choices retire automatic receipts even when the takeover itself coalesces.
 void aacp_routing_override(void);
 void aacp_routing_receipt(uint32_t nonce, uint8_t action);
-void aacp_routing_report(void);
-void aacp_route_history_report(void);
+void aacp_routing_report(diagnostic_write_t write);
+void aacp_route_history_report(diagnostic_write_t write, unsigned row);
 void aacp_route_avdtp_event(uint8_t stage,uint8_t status);
 // Cancel only unsent receiver-buffer changes when another host owns audio.
 void aacp_receive_buffer_cancel(void);
@@ -94,6 +99,7 @@ void aacp_mic_recovery_failed(void);
 
 // Bounded host controls; readback is separate from command acceptance.
 uint32_t aacp_control_session(void);
+bool aacp_other_host_audio_active(void);
 bool aacp_control_ready(void);
 const dongle_readback_t *aacp_control_readback(void);
 bool aacp_settings_model_known(void);
@@ -110,7 +116,7 @@ uint16_t aacp_settings_snapshot(uint8_t *out, uint16_t capacity);
 uint16_t aacp_settings_snapshot_extended(uint8_t *out, uint16_t capacity);
 bool aacp_model_game_supported(void);
 bool aacp_model_known(void);
-// Only the stream-owned 60/150 ms policy is allowed; not a general buffer knob.
+// Only the stream-owned Game Mode target and 150 ms restore are allowed.
 uint8_t aacp_receive_buffer(uint16_t milliseconds);
 uint32_t aacp_receive_buffer_serial(void);
 uint16_t aacp_receive_buffer_last(void);

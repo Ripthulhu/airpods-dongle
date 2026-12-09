@@ -27,11 +27,14 @@
 
 #include "btstack.h"
 #include "btstack_aacp.h"
+#include "playback_game_target.h"
 #include "aacp_mic_dec.h"
 #include "btstack_avdtp_source.h"
 #include "dongle_settings.h"
 #include "btstack_ble_scan.h"
 #include "../tinyusb/dongle_rpc.h"
+#include "../tinyusb/airpods_update.h"
+#include "btstack_hci.h"
 #include "../tinyusb/uac.h"
 #include "phone_call.h"
 #include "peer_address.h"
@@ -169,11 +172,13 @@ static uint32_t research_eq_revision;
 static bool research_pending;
 static int research_result;
 static uint8_t model_report[384], hearing_report[11], assist_report[11], pme_report[140], ear_report[32], eq_report[13];
+static uint8_t case_information_report[31];
 typedef struct { uint8_t *packet; uint16_t capacity, length; uint32_t updated, revision; } cached_report_t;
 static cached_report_t reports[] = {
     {model_report, sizeof(model_report), 0, 0, 0}, {hearing_report, sizeof(hearing_report), 0, 0, 0},
     {assist_report, sizeof(assist_report), 0, 0, 0}, {pme_report, sizeof(pme_report), 0, 0, 0},
-    {ear_report, sizeof(ear_report), 0, 0, 0}, {eq_report, sizeof(eq_report), 0, 0, 0}
+    {ear_report, sizeof(ear_report), 0, 0, 0}, {eq_report, sizeof(eq_report), 0, 0, 0},
+    {case_information_report, sizeof(case_information_report), 0, 0, 0}
 };
 static dongle_readback_t control_readback;
 static dongle_settings_t settings;
@@ -187,6 +192,8 @@ static uint16_t receive_buffer_last;
 static uint8_t pair_irk[16], pair_advertising_key[16], pair_key_address[6];
 static bool pair_irk_known, pair_case_supported;
 static uint32_t control_session;
+static uint8_t update_primary;
+static uint8_t update_media_host[6];
 // Validated AudioSource CALL state belongs to the current AACP peer/session.
 static bool foreign_call;
 enum remote_playback { REMOTE_UNKNOWN, REMOTE_ACTIVE, REMOTE_IDLE, REMOTE_RETURNING, REMOTE_CONSUMED, REMOTE_HANDOFF };
@@ -249,6 +256,9 @@ static const uint8_t control_anc[] = {AACP_HEADER_BYTES,AACP_OPCODE_CONTROL_COMM
 static const uint8_t control_transparency[] = {AACP_HEADER_BYTES,AACP_OPCODE_CONTROL_COMMAND,0,
     DONGLE_SETTING_LISTENING_MODE,DONGLE_LISTENING_MODE_TRANSPARENCY,0,0,0};
 static void control_reset(void) {
+    update_primary = 0;
+    memset(update_media_host,0,sizeof(update_media_host));
+    airpods_update_cancel();
 #if AIRPODS_HEAD_TRACKING
     head_motion_reset();
 #endif
@@ -502,7 +512,7 @@ static void routing_authority(bool allowed) {
     atomic_store_explicit(&audio_authority, state + 1u, memory_order_release);
     dongle_playback_ownership_changed(allowed);
 #if AIRPODS_HEAD_TRACKING
-    if (!allowed) usb_motion_invalidate();
+    if (!allowed) head_motion_yield();
 #endif
 }
 
@@ -747,6 +757,8 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
         }
     } else if (aacp_route_devices(packet, size, local, other, &sole)) {
         if(sole)foreign_call=false;
+        if (sole || (packet[8] && memcmp(other,update_media_host,6)))
+            memset(update_media_host,0,sizeof(update_media_host));
         bool changed = memcmp(other, routing.other, 6) != 0;
         bool peer_left = sole && routing_peer_listed() &&
             (routing.remote == REMOTE_ACTIVE || routing.remote == REMOTE_IDLE || routing.remote == REMOTE_HANDOFF);
@@ -819,6 +831,11 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
             if (!same_caller && !anonymous_end && !(from_local && type)) return;
             foreign_call = false;
         }
+        // A named music source can arrive before the first connected-host list.
+        if (type==2 && !from_local) memcpy(update_media_host,source,6);
+        else if (type || !memcmp(source,update_media_host,6) ||
+                 (anonymous && routing_peer_listed() && !memcmp(routing.other,update_media_host,6)))
+            memset(update_media_host,0,sizeof(update_media_host));
         if (type && memcmp(source, local, 6)) {
             if (routing.topology==TOPO_LOCAL) routing.topology=TOPO_UNKNOWN;
             routing_remote_changed(from_other ? REMOTE_ACTIVE : REMOTE_UNKNOWN);
@@ -855,7 +872,9 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
         source_read.busy_seen=true;
         routing.known = routing.relinquished = true;
         routing_cancel(); // The other host's explicit newer intent wins; do not fight it.
-        routing_remote_changed(routing_peer_listed() ? REMOTE_HANDOFF : REMOTE_UNKNOWN);
+        // The same phone's takeover can follow its MEDIA report. Keep that evidence for a later global NONE.
+        if (!routing_peer_listed()) routing_remote_changed(REMOTE_UNKNOWN);
+        else if (routing.remote != REMOTE_ACTIVE || foreign_call) routing_remote_changed(REMOTE_HANDOFF);
         routing_authority(false);
     } else if (aacp_route_header(packet, size, 0x2e)) {
         source_read.awaiting=source_read.directed=false;
@@ -865,8 +884,8 @@ static void routing_packet(const uint8_t *packet, uint16_t size) {
     }
 }
 
-void aacp_routing_report(void) {
-    printf("[ROUTING] known=%u owned=%u yielded=%u other=%u pending=%u stage=%u queued=%u confirmed=%u age_ms=%lu remote=%u returns=%lu\n",
+void aacp_routing_report(diagnostic_write_t write) {
+    write("[ROUTING] known=%u owned=%u yielded=%u other=%u pending=%u stage=%u queued=%u confirmed=%u age_ms=%lu remote=%u returns=%lu\n",
         routing.known, aacp_audio_owned(), routing.relinquished, routing.have_other,
         routing.pending, routing.stage, routing.queued, routing.confirmed,
         (unsigned long)(routing.pending ? btstack_run_loop_get_time_ms() - routing.since : 0),
@@ -874,22 +893,28 @@ void aacp_routing_report(void) {
 }
 
 uint32_t aacp_control_session(void) { return control_session; }
-void aacp_route_history_report(void) {
-    printf("[ROUTE] epoch=%lu top=%u remote=%u call=%u pending=%u owned=%u returns=%lu sub=%u reads=%lu read_age=%lu reply=%u seq=%lu hist=",
-        (unsigned long)control_session,(unsigned)routing.topology,(unsigned)routing.remote,foreign_call,
-        routing.pending,aacp_audio_owned(),(unsigned long)routing.automatic_returns,source_read.subscribed,(unsigned long)source_read.count,
-        (unsigned long)(source_read.count ? btstack_run_loop_get_time_ms()-source_read.sent : 0),
-        source_read.reply_class,(unsigned long)route_sequence);
-    for (unsigned i=0;i<route_event_count;i++) {
-        const struct route_event *event=&route_events[(route_sequence-route_event_count+i)%8u];
-        printf("%s%lu:%c:%u:%u",i?",":"",(unsigned long)event->ms,event->kind,event->a,event->b);
+bool aacp_other_host_audio_active(void) {
+    return foreign_call || routing.remote == REMOTE_ACTIVE || aacp_route_address_valid(update_media_host);
+}
+void aacp_route_history_report(diagnostic_write_t write, unsigned row) {
+    if (row == 0) {
+        write("[ROUTE] epoch=%lu top=%u remote=%u call=%u pending=%u owned=%u returns=%lu sub=%u reads=%lu read_age=%lu reply=%u seq=%lu hist=",
+            (unsigned long)control_session,(unsigned)routing.topology,(unsigned)routing.remote,foreign_call,
+            routing.pending,aacp_audio_owned(),(unsigned long)routing.automatic_returns,source_read.subscribed,(unsigned long)source_read.count,
+            (unsigned long)(source_read.count ? btstack_run_loop_get_time_ms()-source_read.sent : 0),
+            source_read.reply_class,(unsigned long)route_sequence);
+        for (unsigned i=0;i<route_event_count;i++) {
+            const struct route_event *event=&route_events[(route_sequence-route_event_count+i)%8u];
+            write("%s%lu:%c:%u:%u",i?",":"",(unsigned long)event->ms,event->kind,event->a,event->b);
+        }
+        write("\n");
+        return;
     }
-    printf("\n");
     uint32_t now=btstack_run_loop_get_time_ms();
     unsigned guard=cold_scope() | (!!dongle_playback_return_signal(aacp_addr,now)<<1) |
         (bud_activity.pc_active<<2) | (bud_activity.collecting<<3) |
         ((bud_activity.local_none && now-bud_activity.none_at<SOURCE_REPLY_MS)<<4);
-    printf("[PROX] count=%lu state=%u wear=%u age_ms=%lu idle_span_ms=%lu cold=%u gap_ms=%u pc_ms=%lu guard=%u\n",
+    write("[PROX] count=%lu state=%u wear=%u age_ms=%lu idle_span_ms=%lu cold=%u gap_ms=%u pc_ms=%lu guard=%u\n",
         (unsigned long)bud_activity.count,bud_activity.seen?bud_activity.state:255,bud_activity.wear,
         (unsigned long)(bud_activity.seen ? now-bud_activity.last : UINT32_MAX),
         (unsigned long)(bud_activity.collecting ? bud_activity.last-bud_activity.first : 0), bud_activity.claiming,
@@ -900,6 +925,17 @@ bool aacp_secure_control_peer(const uint8_t addr[6]) {
     if (!aacp_control_ready() || !addr || memcmp(addr,aacp_addr,6)) return false;
     const hci_connection_t *acl = hci_connection_for_bd_addr_and_type(aacp_addr,BD_ADDR_TYPE_ACL);
     return acl && acl->state==OPEN && gap_security_level(acl->con_handle)>=LEVEL_2;
+}
+uint16_t aacp_update_mtu(const uint8_t address[6]) {
+    if (!aacp_cid || !update_primary || !bt_hci_selected_bond(address) || !aacp_secure_control_peer(address))
+        return 0;
+    return l2cap_get_remote_mtu_for_local_cid(aacp_cid);
+}
+void aacp_update_schedule(void) {
+    if (aacp_cid) l2cap_request_can_send_now_event(aacp_cid);
+}
+bool aacp_update_submit(uint8_t *packet,uint16_t size) {
+    return aacp_cid && l2cap_send(aacp_cid,packet,size)==ERROR_CODE_SUCCESS;
 }
 bool aacp_control_address(bd_addr_t address) {
     if (!address || !aacp_control_ready()) return false;
@@ -915,11 +951,11 @@ bool aacp_model_game_supported(void) {
 uint32_t aacp_receive_buffer_serial(void) { return receive_buffer_serial; }
 uint16_t aacp_receive_buffer_last(void) { return receive_buffer_last; }
 uint8_t aacp_receive_buffer(uint16_t milliseconds) {
-    if (milliseconds!=60 && milliseconds!=150) return DONGLE_MALFORMED;
+    if (milliseconds!=PLAYBACK_GAME_TARGET_MS && milliseconds!=150) return DONGLE_MALFORMED;
     if (!aacp_control_ready()) return DONGLE_DISCONNECTED;
     if (!aacp_audio_owned()) return DONGLE_BUSY;
     if (!aacp_model_game_supported()) return DONGLE_UNSUPPORTED;
-    if ((milliseconds==60 && (aacp_mic_requested() || aacp_mic_active())) ||
+    if ((milliseconds==PLAYBACK_GAME_TARGET_MS && (aacp_mic_requested() || aacp_mic_active())) ||
         aacp_tx_count>=AACP_TX_QUEUE_LEN-2) return DONGLE_BUSY;
     for (unsigned i=0;i<aacp_tx_count;++i)
         if (aacp_tx_queue[(aacp_tx_head+i)%AACP_TX_QUEUE_LEN].data==receive_buffer_tx) return DONGLE_BUSY;
@@ -1037,6 +1073,9 @@ static bool eq_report_valid(const uint8_t *p, uint16_t n) {
 }
 static bool research_valid(const uint8_t *p, uint16_t n) {
     if (!p || n < 6 || n > sizeof(research_tx) || memcmp(p, AACP_HEADER, AACP_HEADER_SIZE) || p[5]) return false;
+    if (p[AACP_OFFSET_OPCODE] == AACP_OPCODE_CASE_INFORMATION_REQUEST)
+        return n == 6 && settings.profile && settings.firmware_major &&
+            settings.profile->models[0] == DONGLE_CASE_BATTERY_PROFILE_MODEL;
     if (p[AACP_OFFSET_OPCODE]==AACP_OPCODE_EQUALIZER)
         return eq_report_valid(p,n) && settings.profile && reports[5].length==sizeof(eq_report);
     if (p[AACP_OFFSET_OPCODE] == AACP_OPCODE_CONTROL_COMMAND && n == AACP_CONTROL_COMMAND_SIZE && p[9] == 0 && p[10] == 0) {
@@ -1076,8 +1115,8 @@ int aacp_research_take(void) {
 }
 uint16_t aacp_research_cached(uint8_t slot, uint8_t *out, uint16_t capacity) {
     if (slot==DONGLE_CACHED_REPORT_SETTINGS_SNAPSHOT) return aacp_settings_snapshot(out,capacity);
-    // The EQ report occupies the sixth raw cache entry; slot 6 remains the scalar snapshot.
-    if (slot==DONGLE_CACHED_REPORT_EQUALIZER) slot=DONGLE_CACHED_REPORT_SETTINGS_SNAPSHOT;
+    // The scalar snapshot uses slot 6, with no entry in the raw cache.
+    if (slot>DONGLE_CACHED_REPORT_SETTINGS_SNAPSHOT) --slot;
     if (!aacp_control_ready() || slot < 1 || slot > sizeof(reports) / sizeof(reports[0]) || !out) return 0;
     cached_report_t *report = &reports[slot - 1];
     if (!report->length || capacity < report->length + DONGLE_CACHED_REPORT_ENVELOPE_SIZE) return 0;
@@ -1101,6 +1140,12 @@ static void research_cache(const uint8_t *p, uint16_t n) {
     } else if (opcode == AACP_OPCODE_EAR_STATE) slot = DONGLE_CACHED_REPORT_EAR_STATE - 1;
     // Slot 6 is the generated scalar snapshot, so the equalizer report takes the sixth raw entry.
     else if (opcode == AACP_OPCODE_EQUALIZER) slot = DONGLE_CACHED_REPORT_EQUALIZER - 2;
+    else if (opcode == AACP_OPCODE_CASE_INFORMATION_REPORT) {
+        if (n != sizeof(case_information_report) || p[5] || p[6] != 3) return;
+        // The 31-byte version has one name byte before the terminator and ten-byte extension.
+        if (p[18] != 1 || !p[19] || p[19] >= 0x80 || p[20]) return;
+        slot = DONGLE_CACHED_REPORT_CASE_INFORMATION - 2;
+    }
     if (slot < 0) return;
     cached_report_t *report = &reports[slot];
     if (++report->revision == 0) ++report->revision;
@@ -1482,8 +1527,8 @@ void aacp_poll(void) {
     bool motion_allowed = aacp_control_ready() && aacp_audio_owned() &&
         settings.profile && settings.profile->models[0] == DONGLE_CASE_BATTERY_PROFILE_MODEL &&
         settings.firmware_major >= 8 && !aacp_mic_requested() && !aacp_mic_active();
-    head_motion_poll(now, motion_allowed ? (dongle_playback_game_timing() ? 30 : 100) : 0,
-                     head_motion_send);
+    uint8_t max_rate = motion_allowed ? (dongle_playback_game_timing() ? HEAD_MOTION_GAME_MAX_HZ : 100) : 0;
+    head_motion_poll(now, max_rate, head_motion_send);
 #endif
 }
 
@@ -1611,6 +1656,15 @@ static void aacp_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet,
             aacp_try_mic_start();
             return;
         }
+        if (size==10 && aacp_has_header(packet,size) && packet[4]==8 && packet[5]==0) {
+            uint8_t primary=packet[6]<=2 ? packet[6] : 0;
+            if (primary!=update_primary) airpods_update_cancel();
+            update_primary=primary;
+        }
+        if (size>=6 && aacp_has_header(packet,size) && packet[4]==0x4f && packet[5]==0) {
+            airpods_update_receive(packet,size);
+            return;
+        }
 #if AIRPODS_HEAD_TRACKING
         if (aacp_audio_owned() && !aacp_mic_requested() && !aacp_mic_active() &&
             head_motion_receive(packet, size, btstack_run_loop_get_time_ms())) return;
@@ -1681,8 +1735,10 @@ static void aacp_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet,
         }
         case L2CAP_EVENT_CAN_SEND_NOW:
             if (size >= 4 && aacp_session && aacp_connected &&
-                l2cap_event_can_send_now_get_local_cid(packet) == aacp_cid)
-                aacp_handle_can_send_now();
+                l2cap_event_can_send_now_get_local_cid(packet) == aacp_cid) {
+                if (!airpods_update_can_send()) aacp_handle_can_send_now();
+                else if (aacp_tx_count) aacp_update_schedule();
+            }
             break;
         case L2CAP_EVENT_CHANNEL_CLOSED:
             if (size<4) break;

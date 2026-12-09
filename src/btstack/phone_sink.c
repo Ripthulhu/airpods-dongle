@@ -198,9 +198,9 @@ void phone_sink_record_loss(bool overflow, uint32_t frames, uint32_t fill, uint3
     phone_losses[index].session = bluetooth_route.session;
 }
 
-void phone_sink_loss_report(void) {
-    for (unsigned i = 0; i < 2; ++i)
-        printf("[PHONE_LOSS] overflow=%u serial=%lu ms=%lu frames=%lu fill=%lu debt=%lu media_age_ms=%lu pcm_age_ms=%lu queued=%lu ready=%lu session=%lu\n",
+void phone_sink_loss_report(diagnostic_write_t write, unsigned row) {
+    unsigned i = row;
+    write("[PHONE_LOSS] overflow=%u serial=%lu ms=%lu frames=%lu fill=%lu debt=%lu media_age_ms=%lu pcm_age_ms=%lu queued=%lu ready=%lu session=%lu\n",
             i, (unsigned long)phone_losses[i].serial, (unsigned long)phone_losses[i].ms,
             (unsigned long)phone_losses[i].frames, (unsigned long)phone_losses[i].fill,
             (unsigned long)phone_losses[i].debt, (unsigned long)phone_losses[i].media_age,
@@ -645,11 +645,20 @@ static void phone_media_handler(uint8_t seid, uint8_t *packet, uint16_t size) {
     if (phone.sequence_valid && ssrc == phone.ssrc) {
         uint16_t advance = (uint16_t)(sequence - phone.last_sequence);
         if (advance == 0 || advance >= 0x8000u) return; // duplicate or late packet
-        if (advance != 1u || (phone.codec == PHONE_CODEC_LHDCV5 &&
-            codec_sequence != (uint8_t)(phone.last_codec_sequence + 1u))) {
+        uint8_t codec_advance = phone.codec == PHONE_CODEC_LHDCV5 ?
+            (uint8_t)(codec_sequence - phone.last_codec_sequence) : 1u;
+        if (advance != 1u || codec_advance != 1u) {
             phone.sequence_gaps++;
-            reset_phone_buffer();
-            bridge_phone_drop_pcm();
+            unsigned max_packet_frames = phone.codec == PHONE_CODEC_LHDCV5 ? 8u : 15u;
+            if (advance <= 2u && codec_advance >= 1u && codec_advance <= 2u &&
+                phone.timestamp_valid && timestamp - phone.next_timestamp <=
+                    max_packet_frames * phone.rtp_frame_samples) {
+                // One missing input: finish the older packets and keep their decoded PCM.
+                phone_worker_mark_input_gap();
+            } else {
+                reset_phone_buffer();
+                bridge_phone_drop_pcm();
+            }
         } else if (phone.timestamp_valid && timestamp != phone.next_timestamp &&
                    phone.timestamp_discontinuities != UINT32_MAX) {
             ++phone.timestamp_discontinuities;
@@ -997,8 +1006,8 @@ bool phone_sink_active(void) { return phone.started || phone.start_accepted; }
 bool phone_sink_start_pending(void) { return phone.start_pending; }
 bool phone_sink_owns_controls(void) { return phone.controls_owned; }
 
-void phone_sink_report(void) {
-    printf("[PHONE_RATE] ms=%lu codec=%u packets=%lu payload_bytes=%lu media_bytes=%lu decoded_frames=%lu\n",
+void phone_sink_report(diagnostic_write_t write) {
+    write("[PHONE_RATE] ms=%lu codec=%u packets=%lu payload_bytes=%lu media_bytes=%lu decoded_frames=%lu\n",
         (unsigned long)btstack_run_loop_get_time_ms(), (unsigned)phone.codec,
         (unsigned long)phone.packets, (unsigned long)phone.payload_bytes,
         (unsigned long)phone.media_bytes, (unsigned long)phone.decoded_frames);

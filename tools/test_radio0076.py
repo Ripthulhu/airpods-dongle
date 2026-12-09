@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix="radio0076-") as temp:
         subprocess.run([*command,"-o",str(exe)],check=True)
         subprocess.run([str(exe)],check=True)
 main=(ROOT/"src/main.c").read_text()
-assert main.index("radio0076_begin();")<main.index("if (cyw43_arch_init())")<main.index("radio0076_start()")<main.index("uint8_t currect_slot")
+assert main.index("radio0076_begin();")<main.index("if (cyw43_arch_init())")<main.index("radio0076_start()")<main.index("require_pairing_storage();")<main.index("btstack_main(0, NULL)")
 app=(ROOT/"src/btstack/btstack_avdtp_source.c").read_text().split("int btstack_main(",1)[1]
 assert app.index("radio0076_register_gate();")<app.index("l2cap_init();")
 hci=(RADIO/"hci_gate.c").read_text()

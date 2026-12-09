@@ -6,6 +6,7 @@
 #define PICOW_USB_BT_AUDIO_SSP_COUNTER_H
 
 #include <stdint.h>
+#include "../diagnostic_report.h"
 #include <stdbool.h>
 
 // The float PCM pool supports priming; live USB occupancy is bounded separately.
@@ -63,6 +64,7 @@ bool get_a2dp_connected_flag();
 uint8_t dongle_output_codec(void);
 uint8_t dongle_playback_configure(uint8_t codec, uint8_t rate_mode, uint32_t bitrate);
 uint8_t dongle_playback_game_mode(bool enabled);
+uint8_t dongle_playback_restart_audio(bool start, uint32_t request_id, uint8_t out[8]);
 uint8_t dongle_playback_game_toggle(void);
 bool dongle_playback_defer_scan(void);
 // Returns eligibility and separately reports the current local media CID, even before Game Mode starts.
@@ -77,7 +79,7 @@ uint8_t dongle_reconnect_policy(bool set, bool automatic, bool *current);
 uint16_t dongle_playback_diagnostics(uint8_t *out, uint16_t capacity);
 uint16_t dongle_playback_adaptive_snapshot(uint8_t *out, uint16_t capacity);
 // Main thread under the Bluetooth lock; cumulative diagnostics for an explicit w request.
-void dongle_playback_work_report(void);
+void dongle_playback_work_report(diagnostic_write_t write, unsigned row);
 uint16_t dongle_playback_trace(uint8_t *out, uint16_t capacity);
 uint16_t dongle_playback_usb_queue(uint8_t *out, uint16_t capacity);
 uint16_t dongle_playback_late_packet(bool arm, uint8_t *out, uint16_t capacity);
@@ -116,7 +118,7 @@ bool get_allow_switch_slot();
 
 void increase_vol_by_key();
 bool bt_volume_usb_ready(void);
-void bt_volume_report(void);
+void bt_volume_report(diagnostic_write_t write, unsigned row);
 // Main/BT context only; explicit manual capture, separate from ordinary status.
 uint32_t bt_volume_trace_control(bool arm);
 bool bt_volume_trace_take(uint32_t out[4]);

@@ -80,7 +80,7 @@ static void queue_boundary_restores_cadence(void) {
     }
 }
 
-static void low_usb_reserve_game_off(void) {
+static void low_usb_reserve_game_off(unsigned receiver_ms) {
     const unsigned tones[][2] = {{41, 997}, {1031, 1543}};
     for (unsigned i = 0; i < sizeof(tones) / sizeof(tones[0]); ++i) {
         waveform_start(tones[i][0], tones[i][1], false, true);
@@ -91,10 +91,10 @@ static void low_usb_reserve_game_off(void) {
             waveform_encoder_hundredths = 30;
             filter_cost = 1;
         }
-        sink_frames = 70 * 48;
+        sink_frames = receiver_ms * 48;
         sink_started = true;
         playback_game.target = 150;
-        playback_adjust_request(&playback_adjust, 700, playback_game.target);
+        playback_adjust_request(&playback_adjust, receiver_ms * 10, playback_game.target);
         unsigned start = now, before = waveform_frames;
         do {
             step();
@@ -103,7 +103,7 @@ static void low_usb_reserve_game_off(void) {
         assert(transition_jobs && playback_adjust_interval(&playback_adjust) == 10);
         assert(eld_packets == eld_units && media_tracker.rtp_timestamp == eld_packets * 480);
         // The modeled receiver drains continuously, even during the first and final packet.
-        assert(sink_frames >= 140 * 48 && sink_frames <= 160 * 48);
+        assert(sink_frames >= 140 * 48 && sink_frames <= 160 * 48 && !sink_underruns);
         unsigned end = waveform_frames;
         waveform_check_pitch_level(before, end, 1, 1);
         // A whole-passage average can hide a silent splice. Even the bass tone
@@ -136,6 +136,46 @@ static void cancel_low_usb_reserve_game_off(void) {
     waveform_check_joins(first, waveform_frames);
     waveform_check_pitch_level(resumed, waveform_frames, 1, 1);
 }
+
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+static void usb_feedback_preserves_playback_after_normal_refill(void) {
+    for (unsigned automatic = 0; automatic <= 1; ++automatic) {
+        waveform_start(automatic ? 41 : 37, 997, false, true);
+        filter_cost = 1;
+        timer_phase = automatic ? 2 : 1;
+        encode_cost = automatic ? 6 : 5;
+        for (unsigned offset = 0; automatic && offset < 4; ++offset) step();
+        usb_jitter = true;
+        unsigned receiver_ms = automatic ? 116 : 20;
+        sink_started = true;
+        sink_frames = receiver_ms * 48;
+        playback_game.target = 150;
+        playback_adjust_request(&playback_adjust, receiver_ms * 10, 150);
+        playback_adjust.automatic_refill = automatic != 0;
+        unsigned start = now;
+        do {
+            step();
+        } while (playback_adjust_busy(&playback_adjust) && now - start < 2000);
+        assert(!playback_adjust_busy(&playback_adjust) && !playback_game.failed);
+        if (!automatic) assert(sink_frames >= 140 * 48 && sink_frames <= 160 * 48);
+        assert(sink_frames >= receiver_ms * 48 - 480);
+
+        unsigned settled = now;
+        while (now - settled < 1500) {
+            if (now - settled > (automatic ? 400u : 90u)) {
+                timer_phase = 0;
+                filter_cost = 0;
+                encode_cost = 4;
+            }
+            step();
+        }
+        assert(!playback_metrics.pcm_underflows && !playback_metrics.pcm_drops);
+        assert(!playback_metrics.recoveries && !sink_underruns && media_tracker.streaming);
+        assert(eld_packets == eld_units && media_tracker.rtp_timestamp == eld_packets * 480);
+        waveform_fixture = false;
+    }
+}
+#endif
 
 static unsigned refill_lock_calls;
 static void replace_refill_source(void) {
@@ -385,12 +425,18 @@ static void transition_feedback_drain(unsigned lead, bool ignore, bool reverse) 
 #endif
 
 int main(void) {
+    usb_normal_receiver_absorbs_short_send_gaps();
+    usb_normal_burst_stays_bounded();
     fixed_pcm_at_packet_boundary();
     packet_cadence_round_trip();
     game_transition_cancel_and_reverse();
     queue_boundary_restores_cadence();
-    low_usb_reserve_game_off();
+    low_usb_reserve_game_off(70);
+    low_usb_reserve_game_off(15);
     cancel_low_usb_reserve_game_off();
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+    usb_feedback_preserves_playback_after_normal_refill();
+#endif
     refill_requires_current_history();
     short_usb_queue_waits_one_deadline();
     reserve_cancel_across_timer_tick();

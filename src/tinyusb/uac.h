@@ -16,6 +16,7 @@ bool usb_audio_available(void);
 // Latest USB capture intent; consumed only by the main loop.
 bool usb_mic_take_request(bool *wanted);
 bool usb_mic_requested(void);
+uint32_t usb_mic_request_generation(void);
 void usb_mic_take_losses(uint32_t *zero_samples, uint32_t *short_bytes, uint32_t *overwritten_bytes);
 bool usb_host_active(void);
 uint32_t usb_volume_set_revision(void);

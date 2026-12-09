@@ -193,7 +193,12 @@ def playback_lifecycle_sources(directory):
         end = source.index("\n}", start) + 2
         functions.append(source[start:end])
     production_pcm = []
-    for signature in ["static uint32_t audio_slot_capacity(void) {", "static void playback_pcm_push_measured(", "static bool playback_usb_duplex_headroom(void) {",
+    for signature in ["static uint32_t audio_slot_capacity(void) {", "static void playback_pcm_push_measured(",
+                      "static bool playback_usb_burst_scope(void) {", "static bool playback_usb_duplex_headroom(void) {",
+                      "static bool playback_usb_normal_scope(void) {",
+                      "static bool playback_usb_grant_has_receiver_margin(void) {",
+                      "static bool playback_usb_normal_headroom(void) {",
+                      "static bool playback_usb_finish_pending_grant(void) {",
                       "static void audio_slot_push_data(",
                       "void audio_slot_push_samples(", "void audio_slot_push_float(",
                       "static uint16_t audio_pcm_read(", "static void playback_audio_work(",
@@ -230,6 +235,13 @@ def playback_lifecycle_sources(directory):
     (directory / "playback_timing.inc").write_text(instrumentation+"\n".join(functions))
 
     functions = []
+    start = source.index("enum { RESTART_IDLE,")
+    end = source.index("static bool playback_restart_poll(", start)
+    (directory / "playback_restart_state.inc").write_text(source[start:end])
+    start = source.index("static uint8_t playback_restart_source(void) {")
+    end = source.index("static void signaling_command_accepted(", start)
+    closed = source.index("static void playback_restart_channel_changed(void) {")
+    (directory / "playback_restart.inc").write_text(source[closed:source.index("\n}", closed)+2] + "\n" + source[start:end])
     for signature in ["bool get_a2dp_connected_flag()", "static void playback_idle_reset(void) {",
                       "static bool playback_pcm_warm(void) {",
                       "static void a2dp_demo_timer_stop(a2dp_media_sending_context_t * context){",
@@ -324,8 +336,11 @@ def main_button_sources(directory):
         "    mic_decoder_lifecycle_t decoder=*state;\n"+
         source[start:end]+"\n    *state=decoder;\n}\n")
     start=source.index("// Runtime BOOTSEL is deliberately separate")
-    end=source.index("\nint main()",start)
+    end=source.index("\nstatic const char pairing_storage_status",start)
     (directory/"main_bootsel.inc").write_text(source[start:end])
+    start=end
+    end=source.index("\nint main()",start)
+    (directory/"main_pairing_storage.inc").write_text(source[start:end])
     loop = source.index("    mic_decoder_lifecycle_t decoder = {0};")
     start = source.index("        uint32_t now_ms =", loop)
     end = source.index("        bt_hci_phone_poll();", start)
@@ -371,6 +386,7 @@ def main():
         "dongle_case_battery": ["-Itests/case_stubs", "tests/dongle_case_battery_test.c"],
         "playback": ["tests/playback_test.c", "-lm"],
         "playback_options": ["tests/playback_options_test.c"],
+        "playback_options_low_latency": ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", "tests/playback_options_test.c"],
         "playback_bitrate": ["tests/playback_bitrate_test.c"],
         "playback_adjust": ["tests/playback_adjust_test.c", "-lm"],
         "playback_delay": ["-DHOST_TEST_VISIBILITY", "-Itests/codec_stubs", "tests/playback_delay_test.c",
@@ -395,6 +411,7 @@ def main():
         "playback_idle": ["tests/playback_idle_test.c", "-lm"],
         "usb_game_verification": ["tests/usb_game_verification_test.c", "-lm"],
         "aacp": ["-Itests/aacp_stubs", "tests/aacp_test.c"],
+        "airpods_update": ["-Itests/aacp_stubs", "tests/airpods_update_test.c"],
         "aacp_routing": ["tests/aacp_routing_test.c"],
         "dongle_settings": ["tests/dongle_settings_test.c"],
         "att": ["-Itests/aacp_stubs", "-Wno-unused-function", "tests/att_test.c"],
@@ -447,7 +464,12 @@ def main():
         "head_motion": ["-Itests/media_stubs", "-Itests/cdc_stubs", "tests/head_motion_test.c",
                         "src/btstack/head_motion.c", "src/tinyusb/motion_usb.c"],
         "debug_cdc": ["-Itests/cdc_stubs", "tests/debug_cdc_test.c"],
+        "debug_cdc_head_tracking": ["-DAIRPODS_HEAD_TRACKING=1", "-Itests/cdc_stubs", "tests/debug_cdc_test.c"],
     }
+    tests["head_motion_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["head_motion"]]
+    tests["usb_game_verification_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["usb_game_verification"]]
+    tests["playback_idle_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["playback_idle"]]
+    tests["aacp_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["aacp"]]
     with tempfile.TemporaryDirectory(prefix="airpods-tests-") as tmp:
         playback_lifecycle_sources(pathlib.Path(tmp))
         usb_game_verification_sources(pathlib.Path(tmp))

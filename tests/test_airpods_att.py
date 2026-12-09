@@ -59,8 +59,8 @@ class Dongle:
         self.now += self.duration
         self.requests.append((operation, bytes(payload)))
         if operation == 3:
-            assert payload in (b'\x01', b'\x07')
-            result = self.metadata if payload == b'\x01' else struct.pack('<II', 5, 6) + b'EQ'
+            assert payload in (b'\x01', b'\x07', b'\x08')
+            result = {b'\x01': self.metadata, b'\x07': struct.pack('<II', 5, 6) + b'EQ', b'\x08': b''}[payload]
         elif operation == 2:
             result = b''
         else:
@@ -99,6 +99,82 @@ def connected(dongle=None):
 
 
 class AirPodsAttTests(unittest.TestCase):
+    def test_update_check_reads_only_model_and_two_public_build_fields(self):
+        with connected() as (dongle, client):
+            fields = ('private name', 'A3064', 'Apple', 'private serial', '8B41', 'internal',
+                      '', 'updater', 'private left', 'private right', '9442752')
+            dongle.metadata = dongle.metadata[:19] + b'\0'.join(field.encode() for field in fields) + b'\0'
+            self.assertEqual(('A3064', '8B41', '9442752'), client.pro3_firmware_fields())
+            self.assertEqual([(3, b'\x01')], dongle.requests)
+            dongle.metadata = dongle.metadata.replace(b'A3064', b'A3048')
+            with self.assertRaisesRegex(Unsupported, 'AirPods Pro 3'):
+                client.pro3_firmware_fields()
+
+    def test_case_build_decodes_independent_case_reports(self):
+        prefix = '040004002300034c0002320c00010000'
+        for suffix, build in (('0c5a01300000150000000000000000', '9A348'),
+                              ('1f5a01300000020000000000000000', '9B47'),
+                              ('195001300000020000000000000000', '8B41'),
+                              ('2b6401300000070000000000000000', '10C123')):
+            self.assertEqual(att.pro3_case_build(bytes.fromhex(prefix + suffix)), build)
+        packet = bytearray.fromhex(prefix + '195001300000020000000000000000')
+        packet[25] = 26
+        self.assertEqual(att.pro3_case_build(packet), '8B41z')
+        for offset, value in ((4, 0x22), (6, 4), (7, 0), (9, 0), (13, 2), (18, 2),
+                              (19, 0), (19, 0xc3), (20, 1), (25, 27), (26, 1)):
+            invalid = packet.copy()
+            invalid[offset] = value
+            with self.subTest(offset=offset, value=value), self.assertRaises(RuntimeError):
+                att.pro3_case_build(invalid)
+        for size in (0, 30, 32):
+            with self.assertRaises(RuntimeError):
+                att.pro3_case_build((packet + b'\0')[:size])
+        version = (0x123005004 | (1 << 36)).to_bytes(8, 'little')
+        packet[16:18], packet[21:27] = version[:2], version[2:]
+        self.assertEqual('8Q4660', att.pro3_case_build(packet))
+
+    def test_case_firmware_requires_new_revision_in_same_lease(self):
+        packet = bytes.fromhex('040004002300034c0002320c00010000195001300000020000000000000000')
+        cached = struct.pack('<II', 500, 0xffffffff) + packet
+        for baseline in (b'', cached):
+            with self.subTest(initially_cached=bool(baseline)), connected() as (dongle, client):
+                reports = iter([baseline, baseline, struct.pack('<II', 0, 1) + packet])
+                dongle.hook = lambda op, p, reply: next(reports) if (op, p) == (3, b'\x08') else reply
+                self.assertEqual('8B41', client.case_firmware())
+                self.assertEqual(dongle.requests, [(3, b'\x08'), (3, b'\x01'), (2, bytes.fromhex('040004002200')),
+                                                    (3, b'\x08'), (3, b'\x08')])
+                self.assertEqual([(0, 0), (2, 77)], dongle.leases)
+
+    def test_case_firmware_rejects_stale_reports_and_unsupported_targets(self):
+        with connected() as (dongle, client):
+            dongle.hook = lambda op, p, reply: struct.pack('<II', 0, 4) + b'stale' if p == b'\x08' else reply
+            with self.assertRaisesRegex(RuntimeError, 'No fresh charging case'):
+                client.case_firmware()
+            self.assertEqual(1, sum(op == 2 for op, p in dongle.requests))
+        with connected() as (dongle, client):
+            def old_firmware(op, p, reply):
+                raise Unsupported('unknown slot')
+            dongle.hook = old_firmware
+            with self.assertRaisesRegex(Unsupported, 'dongle firmware'):
+                client.case_firmware()
+            self.assertEqual(dongle.requests, [(3, b'\x08')])
+        with connected() as (dongle, client):
+            dongle.metadata = dongle.metadata.replace(b'A3063', b'A2698')
+            with self.assertRaisesRegex(Unsupported, 'requires AirPods Pro 3'):
+                client.case_firmware()
+            self.assertFalse(any(op == 2 for op, p in dongle.requests))
+
+    def test_case_firmware_aborts_if_buds_change_after_request(self):
+        with connected() as (dongle, client):
+            def replace_peer(op, p, reply):
+                if op == 2:
+                    dongle.status[12] ^= 1
+                return reply
+            dongle.hook = replace_peer
+            with self.assertRaisesRegex(RuntimeError, 'AirPods target changed'):
+                client.case_firmware()
+            self.assertEqual(dongle.requests[-1], (2, bytes.fromhex('040004002200')))
+
     def test_get_discovers_the_uuid_and_actual_value_handle_under_one_lease(self):
         with connected() as (dongle, client):
             self.assertFalse(client.get_loud_sound_reduction())

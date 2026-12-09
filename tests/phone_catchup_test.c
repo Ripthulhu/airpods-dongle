@@ -4,6 +4,7 @@
 #undef main
 static const uint8_t *get_device_addr(void) {return cur_active_device;}
 #define PLAYBACK_TRANSITION_MS 3000u
+static bool playback_restart_current(void) {return false;}
 #include "playback_phone_recovery.inc"
 
 static void relay_fixture(unsigned wait) {

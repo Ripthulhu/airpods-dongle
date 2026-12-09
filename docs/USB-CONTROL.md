@@ -34,23 +34,54 @@ personality does not expose motion.
 
 - Feature report `[0x05, 100]` requests a 10 ms interval. Use `[0x05, 50]`
   for 20 ms or `[0x05, 30]` for approximately 33.3 ms. Renew once per second
-  and send `[0x05, 0]` to stop. Game Mode caps this stream at 30 Hz while its
-  low-latency mode is requested and until normal buffering is restored.
+  and send `[0x05, 0]` to stop. Game Mode caps this stream at 50 Hz with the
+  default 15 ms receiver target, until normal buffering is restored. A local
+  build with `-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=OFF` uses a 30 Hz cap.
+  An explicit 30 Hz USB request still requests 30 Hz from the buds.
   GET returns the requested rate. Measure the delivered rate from the AirPods'
   sample timestamps. A new USB rate request discards pending motion from the
   old request. The Game Mode cap updates the existing stream in place.
+  When an AirPods packet contains several motion samples, USB receives the
+  newest valid timestamp for the active bud. The dongle also accepts the
+  short type-5 and type-7 reports observed on firmware 9B47.
   After three seconds without a valid report, the dongle restarts only motion.
-  If the restart also times out, it asks the AirPods to advertise their services
-  again. After three unanswered discovery requests it probes every ten seconds
+  If the restarted sensor is silent, the dongle asks the AirPods to advertise
+  their services again. If the mapped sensor keeps sending reports with an
+  invalid timestamp, it leaves the subscription running so a fresh timestamp
+  can reach USB. After three unanswered discovery requests it probes every ten seconds
   while the host keeps its lease. Game Mode's rate cap still applies on recovery.
-  USB suspend or detach revokes the request. The dongle waits for its AirPods
-  audio ownership, a known bud role and the advertised Pro 3 motion service.
-  Microphone use suspends motion.
+  USB suspend or detach revokes the request. Once the dongle owns audio and
+  discovers the Pro 3 motion service, it can start the sensor while waiting
+  for the buds to identify the primary. The first role report preserves the
+  service. The next fresh pose carries the confirmed role so the host can use
+  the correct calibration. A primary change triggers fresh discovery.
+  Microphone use suspends motion. When the phone takes audio ownership, the
+  dongle discards its pending pose and stops sending sensor commands. On return
+  it discovers the service again. If tracking was active before the handoff,
+  it clears the FIFO and reporting interval before requesting fresh samples.
 - Read input report ID `0x04`, 51 bytes including the ID. Revision `0x0101`
   used input ID `0x01` and feature ID `0x02` on a separate interface with
   usage `0x03`. Offsets below begin
   immediately after the ID. Integers are little-endian and vectors are in the
   bud's raw axis order.
+
+The serial `w` command includes a `[MOTION_WORK]` row. Compare two readings
+from the same boot. `rx_calls` counts Bluetooth callbacks including fragments,
+`envelopes` counts completed envelopes, and `poses` counts fresh samples
+accepted by the parser. `queued` counts updates to the newest-pose USB
+mailbox. `submitted` and `completed` count HID transfers accepted and
+completed by TinyUSB. Several mailbox updates can share one transfer.
+`primary=0` means the dongle is waiting for a bud identity before publishing.
+`rate_hz` is the applied request. Use the timestamps in Windows input reports
+to measure the delivered rate.
+
+`[MOTION_PARSE]` counts rejected envelopes by reason. If `invalid_time` rises
+while `poses` stays flat, compare two `[MOTION_CLOCK]` rows. `zero` counts zero
+timestamps and `high` counts timestamps with the sign bit set. For consecutive
+rejected long reports from the same source, `both_forward` counts pairs in
+which both the inner sensor clock and sample counter advanced. `zero_vectors`
+counts reports with all four sensor vectors empty. These measurements help
+explain a freeze without publishing invalid poses or logging head movement.
 
 | Payload offset | Size | Field |
 | --- | ---: | --- |
@@ -287,6 +318,14 @@ Slot 6 returns the versioned settings snapshot defined in
 [control extensions](CONTROL-EXTENSIONS.md), rather than a raw packet.
 From firmware 0.1.64, slot 7 returns the validated EQ report with the same
 age/revision envelope; an absent or malformed EQ stays unknown.
+Slot 8 returns the 31-byte AACP Case Information v3 report (`0x0023`) with
+the same envelope. Invalid reports leave the last valid report intact for
+the current control session. The cache clears when that session ends. To
+refresh it on a recognized AirPods Pro 3 pair, use the existing settings
+workflow lease and send the six-byte AACP request `04 00 04 00 22 00`, then
+read slot 8 until its revision changes. The case version comes from this
+report, independently of the earbuds' version in slot 1. Run
+`python tools/airpods.py case-firmware` to perform the read.
 Ear detection uses fresh slot-5 reports and player ownership in the host app;
 the firmware never sends a global resume command for ear reinsertion.
 
@@ -319,3 +358,52 @@ USB audio, microphone and stem controls have worked on Pico 2 W without NTPods.
 The current candidate's remaining hardware checks are recorded in
 [audio continuity](AUDIO-CONTINUITY.md); prior listening results do not validate
 every later firmware change.
+
+## AirPods update transport
+
+Report 2 capability `0x0400` advertises typed feature 26 on USB report 3.
+It uses the existing 42-byte HID fragments and 512-byte transaction limit.
+All multibyte values below are little-endian. Every request starts with
+feature 26 and one action byte. The rest of the request and its response are:
+
+| Action | Request fields | Response fields |
+| --- | --- | --- |
+| 0 Probe | Empty | Version `u8=1`, current AACP session `u32` |
+| 1 Open | Version `u8=1`, selected address (6 bytes in report-2 order), report-2 generation `u32` | Version `u8=1`, token `u32`, TX and RX limits `u16` each, FIFO depth `u8` |
+| 2 Status | Token `u32` | Version `u8=1`, last submitted TX `u32`, staged TX `u32`, staged bytes `u16`, RX head `u32`, RX head bytes `u16`, RX count `u8` |
+| 3 Send | Token `u32`, TX serial `u32`, total `u16`, offset `u16`, up to 498 bytes | Empty |
+| 4 Read | Token `u32`, RX serial `u32`, offset `u16` | Up to 512 raw frame bytes |
+| 5 Acknowledge | Token `u32`, RX serial `u32` | Empty |
+| 6 Close | Token `u32` | Empty |
+| 7 Select bulk data | Token `u32` | Empty |
+
+TX and RX numbering start at 1 for each session. TX fragments must be
+contiguous. Status distinguishes staged data from a complete frame accepted
+by L2CAP. RX reads return the oldest frame until its serial is acknowledged.
+The Bluetooth transport passes complete AACP `0x004f` messages to and from
+the selected bonded pair. Archive trust, component discovery, firmware range
+requests and Apply belong to the host. An open session requires idle audio
+and stays scoped to the current USB control generation, encrypted link and
+primary bud. The five-second idle lease is renewed by status requests.
+Overflow, link changes and expired sessions retire pending data.
+
+For installation, open the Pico's matching CDC serial port, then select bulk
+data on HID. After this, Status, Send, Read and Acknowledge use CDC only.
+A serial request starts with `APU1` and a `u16` length, followed by the
+feature payload up to 512 bytes. A response starts with `APU1`, a `u16`
+payload length and a `u8` RPC error (0 on success), followed by the response
+payload. Use one transaction at a time. Open, Probe and Close use HID.
+Closing the serial port ends the bulk session and restores serial diagnostics.
+
+## Restart Audio
+
+USB HID feature 27 takes a six-byte request. The bytes are the feature ID,
+action (`0` query or `1` start), and a nonzero little-endian `u32` request ID.
+It returns eight bytes with version `1`, phase, input (`1` USB or `2` Bluetooth
+relay), zero reserved byte and the echoed request ID. Phases 1–3 wait for
+Suspend, Start and fresh audio respectively. Phase 4 confirms the first new
+program packet accepted for transmission. Phases 5 and 6 report cancellation
+or an unconfirmed restart. Query with the same ID until the attempt settles.
+This command requires an owned AAC-ELD stream. The dongle verifies the same
+peer, media channel and input at each stage. The receipt measures submission
+to the Bluetooth stack. Listening is needed to verify that sound recovered.

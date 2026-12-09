@@ -294,6 +294,9 @@ static bool airpods_key_saved(bd_addr_t address) {
     link_key_type_t type;
     return gap_get_link_key_for_bd_addr(address, key, &type);
 }
+bool bt_hci_selected_bond(const uint8_t address[6]) {
+    return selected_bonded && memcmp(device_addr,address,6)==0;
+}
 
 static void media_flush_forget(void) {
     ++media_flush.epoch;

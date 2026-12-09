@@ -12,6 +12,7 @@ option(AIRPODS_HEAD_TRACKING "Expose the AirPods Pro 3 motion preview over USB H
 option(AIRPODS_MIC_QUEUE_TIMING "Trace compressed microphone queue overruns" OFF)
 option(AIRPODS_PIXEL_PACKET_PACING "Pace USB AAC-ELD transitions using fixed PCM frames" ON)
 option(AIRPODS_USB_EXPLICIT_FEEDBACK "Use asynchronous UAC2 playback with explicit 48 kHz clock feedback" ON)
+option(AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL "Use the 15 ms Game Mode receiver target with 50 Hz head tracking; OFF selects 60 ms" ON)
 option(AIRPODS_ENABLE_BLUETOOTH_CALLS "Experimental HFP/SCO calls; CYW43 firmware can stall (pico-sdk issue 1461)" OFF)
 option(AIRPODS_EXPERIMENTAL_RADIO0076 "Offline-review .0076 radio preview; not hardware-qualified" OFF)
 set(AACELD_CBR_BANDWIDTH 20000 CACHE STRING "AAC-ELD CBR bandwidth in Hz; 0 uses FDK automatic selection")
@@ -55,6 +56,14 @@ target_compile_options(lhdcv5 PRIVATE -ffp-contract=off)
 target_link_libraries(lhdcv5 PRIVATE pico_stdlib m)
 set(codec_fingerprint "${CMAKE_CURRENT_BINARY_DIR}/codec_fingerprint.c")
 set(lhdc_fingerprint "${CMAKE_CURRENT_BINARY_DIR}/lhdc_fingerprint.c")
+set(source_identity "${CMAKE_CURRENT_BINARY_DIR}/source_identity.c")
+# Check HEAD on every build, including reuse of a build directory after switching commits.
+add_custom_target(airpods_source_stamp
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/stamp.py"
+        --source "${CMAKE_CURRENT_LIST_DIR}" --output "${source_identity}"
+        --game-target "$<IF:$<BOOL:${AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL}>,15,60>"
+    BYPRODUCTS "${source_identity}"
+    VERBATIM)
 add_custom_command(OUTPUT "${codec_fingerprint}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/stamp.py"
         --library "$<TARGET_FILE:fdk-aac>" --output "${codec_fingerprint}"
@@ -95,6 +104,7 @@ set(airpods_project_sources
     src/tinyusb/dongle_control.c
     src/tinyusb/dongle_rpc.c
     src/tinyusb/dongle_features.c
+    src/tinyusb/airpods_update.c
 )
 if(AIRPODS_HEAD_TRACKING)
     list(APPEND airpods_project_sources src/btstack/head_motion.c src/tinyusb/motion_usb.c)
@@ -102,14 +112,16 @@ endif()
 # The project's own C is held to the same warning bar as the host tests; SDK, BTstack,
 # TinyUSB and 3rd-party sources keep their upstream flags.
 set(airpods_project_warning_flags -Wall -Wextra -Werror)
-set_source_files_properties(${airpods_project_sources} "${codec_fingerprint}" "${lhdc_fingerprint}"
+set_source_files_properties(${airpods_project_sources} "${codec_fingerprint}" "${lhdc_fingerprint}" "${source_identity}"
     PROPERTIES COMPILE_OPTIONS "${airpods_project_warning_flags}")
 add_executable(airpods_dongle
     "${codec_fingerprint}"
     "${lhdc_fingerprint}"
+    "${source_identity}"
     ${airpods_project_sources}
     3rd-party/libfreeaptx/freeaptx.c
 )
+add_dependencies(airpods_dongle airpods_source_stamp)
 target_include_directories(airpods_dongle PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}"
     3rd-party/fdk-aac
@@ -155,12 +167,14 @@ if(AIRPODS_EXPERIMENTAL_RADIO0076)
 endif()
 pico_enable_stdio_uart(airpods_dongle 0)
 target_link_options(airpods_dongle PRIVATE "-Wl,--undefined=airpods_codec_fingerprint")
+target_link_options(airpods_dongle PRIVATE "-Wl,--undefined=airpods_source_identity")
 target_link_options(airpods_dongle PRIVATE "-Wl,--undefined=airpods_eld_cbr_bandwidth_hz")
 target_link_options(airpods_dongle PRIVATE "-Wl,--undefined=airpods_lhdc_fingerprint"
     "-Wl,--undefined=airpods_phone_worker_storage_bytes")
 target_compile_definitions(airpods_dongle PRIVATE
     $<$<BOOL:${AIRPODS_PIXEL_PACKET_PACING}>:AIRPODS_PIXEL_PACKET_PACING=1>
     $<$<BOOL:${AIRPODS_USB_EXPLICIT_FEEDBACK}>:AIRPODS_USB_EXPLICIT_FEEDBACK=1>
+    $<$<BOOL:${AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL}>:AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1>
     AIRPODS_DONGLE_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
     AIRPODS_DONGLE_VERSION_MINOR=${PROJECT_VERSION_MINOR}
     AIRPODS_DONGLE_VERSION_PATCH=${PROJECT_VERSION_PATCH}

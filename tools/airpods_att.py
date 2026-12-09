@@ -6,16 +6,40 @@ import time
 from uuid import UUID
 
 from audio_diagnostics import HEADER, RequestRejected, Unsupported, rpc_request, typed_request
+from dongle_protocol import AACP_HEADER, AACP_OPCODES, CACHED_REPORTS
 
 
 SERVICE_UUID = UUID('7798082b-b7b7-45a6-9933-563492efe04e')
 LOUD_SOUND_REDUCTION_UUID = UUID('a48fec08-3921-43db-82aa-afbce8ebb4fb')
 LSR_MODELS = frozenset(('A2931', 'A2699', 'A2698', 'A3047', 'A3048', 'A3049',
                         'A3063', 'A3064', 'A3065'))
+PRO3_MODELS = frozenset(('A3063', 'A3064', 'A3065'))
 
 
 class Unconfirmed(RuntimeError):
     """A single write was attempted, but its fresh device readback is unknown."""
+
+
+class CaseFirmwareUnavailable(RuntimeError):
+    """The selected buds have not provided a new case build."""
+
+
+def pro3_case_build(packet):
+    """Decode the version in the bud-reported v3 charging-case information."""
+    header = AACP_HEADER + bytes((AACP_OPCODES['case_information_report'], 0, 3))
+    if (len(packet) != 31 or packet[:7] != header or
+            packet[18] != 1 or not 1 <= packet[19] <= 0x7f or packet[20] != 0):
+        raise RuntimeError('Malformed charging case information')
+    if struct.unpack_from('<HIH', packet, 7) != (0x004c, 0x000c3202, 1):
+        raise Unsupported('Charging case firmware decoding requires an AirPods Pro 3 case')
+    version = int.from_bytes(packet[16:18] + packet[21:27], 'little')
+    major = ((version >> 8) & 0xffff) // 10
+    branch = ((version >> 32) & 0xfff0) | ((version >> 4) & 0xf)
+    build = ((version >> 20) & 0xfff0) | (version & 0xf)
+    suffix = version >> 48
+    if major < 8 or not build or branch > 25 or suffix > 26:
+        raise Unsupported('Unknown AirPods Pro 3 charging case version encoding')
+    return f'{major}{chr(ord("A") + branch)}{build}' + (chr(ord('a') + suffix - 1) if suffix else '')
 
 
 @dataclass(frozen=True)
@@ -196,8 +220,8 @@ class AttSettings:
 
     def cached(self, slot):
         """Read a versioned raw AACP cache slot; an absent report stays unknown."""
-        if type(slot) is not int or slot not in (1, 2, 3, 4, 5, 7):
-            raise ValueError('Raw AACP cache slots are 1..5 and 7')
+        if type(slot) is not int or slot not in (1, 2, 3, 4, 5, 7, CACHED_REPORTS['case_information']):
+            raise ValueError('Expected a raw AACP cache slot')
         result = self._request(bytes((slot,)), 3)
         if not result:
             return None
@@ -212,8 +236,8 @@ class AttSettings:
             raise ValueError('AACP packet must contain 1..512 bytes')
         return self._request(packet, 2)
 
-    def model(self):
-        cached = self.cached(1)
+    def _model_fields(self):
+        cached = self.cached(CACHED_REPORTS['model_metadata'])
         if cached is None:
             raise Unsupported('Current AirPods model report is unavailable')
         packet = cached[2]
@@ -234,12 +258,43 @@ class AttSettings:
                 raise RuntimeError('Malformed AirPods model report')
             fields.append(value)
             at = end + 1
-        return fields[1]
+        return fields
+
+    def model(self):
+        return self._model_fields()[1]
+
+    def pro3_firmware_fields(self):
+        """Return only model and version fields from this connection's report."""
+        with self.workflow():
+            fields = self._model_fields()
+            if fields[1] not in PRO3_MODELS:
+                raise Unsupported('Firmware update checks currently support AirPods Pro 3')
+            return fields[1], fields[4], fields[10]
 
     def _lsr_characteristic(self):
         if self.model() not in LSR_MODELS:
             raise Unsupported('Loud Sound Reduction requires a known AirPods Pro 2 or Pro 3 model')
         return self.discover(LOUD_SOUND_REDUCTION_UUID)
+
+    def case_firmware(self):
+        with self.workflow():
+            slot = CACHED_REPORTS['case_information']
+            try:
+                before = self.cached(slot)
+            except Unsupported as error:
+                raise Unsupported('This dongle firmware cannot report the charging case version') from error
+            if self.model() not in PRO3_MODELS:
+                raise Unsupported('Charging case firmware readback requires AirPods Pro 3')
+            if self.request(AACP_HEADER + bytes((AACP_OPCODES['case_information_request'], 0))):
+                raise RuntimeError('Unexpected charging case request receipt')
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                current = self.cached(slot)
+                if current is not None and (before is None or
+                        0 < ((current[1] - before[1]) & 0xffffffff) < 0x80000000):
+                    return pro3_case_build(current[2])
+                time.sleep(.1)
+            raise CaseFirmwareUnavailable('No fresh charging case version was reported')
 
     def _boolean(self, characteristic):
         value = self.read(characteristic)

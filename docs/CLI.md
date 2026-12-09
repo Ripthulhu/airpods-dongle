@@ -5,7 +5,7 @@ and open a terminal in its extracted `airpods-cli` directory.
 
 Run from the repository root with Python 3.10 or newer. The CLI uses the existing
 USB HID protocol through Windows' built-in HID driver or Linux/Android `hidraw`.
-There are no extra Python dependencies. Use the
+Firmware installation requires `pyserial`. Other commands use the Python standard library. Use the
 [current firmware release](https://github.com/Ripthulhu/airpods-dongle/releases/latest)
 for the supported control protocol. Linux/Android requires access to the
 dongle's hidraw node.
@@ -16,8 +16,12 @@ python tools/airpods.py --help
 python tools/airpods.py help set
 python tools/airpods.py help mode
 python tools/airpods.py status
+python tools/airpods.py case-firmware
+python tools/airpods.py check-update
+python tools/airpods.py check-update --verify-download
 python tools/airpods.py connect
 python tools/airpods.py disconnect
+python tools/airpods.py restart-audio
 python tools/airpods.py reconnect-policy
 python tools/airpods.py reconnect-policy manual
 python tools/airpods.py settings
@@ -40,7 +44,7 @@ python tools/airpods.py --serial YOUR_PICO_USB_SERIAL get mode
 Close NTPods and other HID control clients before using control commands. USB
 clients share one transaction channel; a busy result is an error, not permission
 to cancel another client's work or retry a write. Serial diagnostics can remain
-open because they use a different interface.
+open during ordinary HID commands. Firmware installation needs the serial port.
 
 ## Commands
 
@@ -48,13 +52,76 @@ open because they use a different interface.
 |---|---|
 | `help [COMMAND_OR_SETTING]` | Commands, examples and accepted values; never opens hardware |
 | `status` | Connection, settings readiness, output codec and cached batteries |
+| `firmware` | Version of the firmware running on the Pico dongle |
+| `case-firmware` | Fresh charging case firmware build reported by the connected AirPods Pro 3 |
+| `check-update [--verify-download]` | Compare the connected AirPods Pro 3 earbud build with Apple's public catalog |
+| `update-firmware --install` | Install Apple's latest verified AirPods Pro 3 earbud build over USB |
+| `update-firmware --verify-build BUILD` | Read both earbuds' active builds through a fresh updater session |
 | `pair [airpods\|phone]` | Start new AirPods pairing (default), or open phone pairing for 120 seconds |
 | `connect` | Explicitly connect to the saved AirPods and request audio ownership |
 | `disconnect` | Release the AirPods and hold automatic reconnect off, keeping pairing |
+| `restart-audio` | Restart the owned AAC-ELD output once and wait for a fresh audio packet |
 | `reconnect-policy [manual\|auto]` | Read the reconnect policy, or save a new policy while audio and connection transitions are idle |
 | `settings` | Cached scalar settings, with report age or an explicit unknown value |
 | `get SETTING` | One scalar report, or a guarded live hearing/EQ read |
 | `set SETTING VALUE` | Validate, send once and wait for a fresh matching device report |
+
+Use `restart-audio` if AAC-ELD playback keeps glitching while the dongle still
+owns audio. Leave the USB player or Bluetooth relay playing and close the
+microphone. The command waits for the dongle to send a new music packet after
+one Suspend/Start on the same connection. If the first reply goes missing,
+the CLI checks the original request on that connection. It keeps the Game Mode
+choice and volume. If the route changes or the dongle cannot confirm the
+restart, the command stops and reports the result.
+
+For `case-firmware`, connect the AirPods Pro 3 and close microphone input. The
+command asks the buds once and waits for a new case report. This read works even
+when the case and earbuds run different builds. An older dongle reports that it
+cannot read the case version. If the buds do not reply, the command reports that
+the current case version is unknown.
+
+For `check-update`, connect the AirPods Pro 3 and close microphone input. The
+CLI reads the current connection's public earbud build and requests Apple's
+model-specific catalog over HTTPS. Every Pro 3 uses the same catalog URL. The
+device name, serial numbers, Bluetooth address and installed build stay local.
+The case has its own version and the command reports it separately when available.
+A missing case report still permits an earbud comparison. The check makes no
+claim about the individual left and right versions or case update availability.
+
+Use `--verify-download` to fetch the latest catalog archive into temporary
+storage and check its byte length, SHA-256, Pro 3 bundle identity and firmware
+build. The CLI deletes the temporary archive when it finishes. Both forms
+leave the installed earbud and case firmware untouched.
+
+## Install AirPods Pro 3 earbud firmware from Windows
+
+Use a dongle build that advertises the USB update transport. Pause playback
+and end calls on every device using the AirPods. Close the player, microphone
+input, serial monitor and competing dongle controls. Keep the case open with
+both earbuds nearby and connect the saved pair to the dongle. Specify `--serial`
+when more than one Pico is attached. Install `pyserial` for the bulk transfer.
+
+```powershell
+python -m pip install pyserial
+python tools/airpods.py update-firmware --install
+python tools/airpods.py update-firmware --verify-build 9B47
+```
+
+The install reads the two earbuds independently, fetches and verifies Apple's
+archive, and serves the requested image ranges. A secondary earbud can reboot
+while the primary stays connected. The CLI then reads both versions through
+the primary. If that connection drops, it waits for the same pair to reconnect.
+The AirPods verify and apply the image. An acknowledgement or a
+staged build is insufficient. Success requires a fresh active version equal
+to the requested build from each earbud. After an interrupted check, read the
+target build again with `--verify-build`. The CLI keeps Apply intents in
+`%LOCALAPPDATA%/AirPodsDongle/update-attempts` and skips resending them for the
+same dongle, pair, component and target build.
+
+The charging case can report its active version, when available. This command
+updates the earbuds. Case installation uses a separate Apple personalization
+flow. The [USB update contract](USB-CONTROL.md#airpods-update-transport)
+describes the dongle side.
 
 Scalar `get` and `settings` read the device-reported cache; they do not force a new Apple
 notification or guess a value. Unknown can mean unreported or unsupported. A

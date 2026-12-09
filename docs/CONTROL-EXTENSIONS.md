@@ -442,17 +442,15 @@ and requests restoration rather than claiming completion. Pauses, microphone
 use, peer/session changes and transport stops cancel the temporary rate.
 Gaming ELD packets hold at most two access units, versus three normally.
 The phone input still prepares while suspended; its live clock is separate.
-Candidate 0.1.39 also verifies a prepared USB target after the 100 ms startup
-prime has been sent. The pre-Start delay can prepare the transport, but cannot
-describe its post-prime fill. An unmet USB verification uses one fresh request
-and the existing successful-send, fresh-report and finite live-adjustment path.
-It does not reuse the pre-Start report or poll continuously. Peer/session,
-ownership and input changes invalidate old proof. An ordinary live request can
-satisfy the verification; completed verification does not repeat on a warm pause.
-Resume waits for the preparation's report or bounded failure. Ordinary pauses
-retain the target; microphone use or disable restores 150 ms. A same-pair AACP
-reconnect retains the restore obligation. Missing confirmations time out rather
-than retrying forever. The user's preference can stay on while paused.
+Earlier USB builds prepared the low target before Start and verified it after
+the startup prime. Current firmware starts an owned USB stream first. After
+500 ms of warm streaming it can request Game Mode. A real AVDTP Suspend
+invalidates the old confirmation. If the prior stream received the low target,
+the resumed stream must confirm a 150 ms restore before the next low request.
+A player pause that keeps AVDTP running preserves the confirmed target.
+Microphone use or disabling Game Mode also requests restoration. A same-pair
+AACP reconnect retains an outstanding restore. Confirmation waits are bounded.
+See [USB Game Mode transitions](GAME-TRANSITION.md).
 
 Pro 3 / 9A348 testing of the live request produced a fresh 159 ms report and no
 clear audible reduction. With 0.1.15 and the stream suspended, disabling then

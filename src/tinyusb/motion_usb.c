@@ -8,6 +8,7 @@
 
 // The USB task and BTstack both run on core 0. Keep this mailbox newest-only.
 static uint32_t serial, lease, renewed, arrived, revision;
+static uint32_t submitted, completed;
 static uint8_t requested_rate;
 static volatile bool pending;
 static uint8_t latest[USB_MOTION_SIZE];
@@ -95,7 +96,19 @@ void usb_motion_task(void) {
     restore_interrupts(irq);
     if (fresh && tud_hid_report(USB_MOTION_INPUT_ID, report, sizeof(report))) {
         irq = save_and_disable_interrupts();
+        ++submitted;
         if (revision == copied) pending = false;
         restore_interrupts(irq);
     }
+}
+
+void usb_motion_completed(void) {
+    ++completed;
+}
+
+usb_motion_counts_t usb_motion_counts(void) {
+    uint32_t irq = save_and_disable_interrupts();
+    usb_motion_counts_t counts = {revision, submitted, completed};
+    restore_interrupts(irq);
+    return counts;
 }

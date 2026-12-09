@@ -8,13 +8,14 @@ import sys
 import time
 
 from audio_diagnostics import Hid, RequestRejected, Unsupported, typed_request
-from airpods_att import AttSettings, Unconfirmed as AttUnconfirmed
+from airpods_att import AttSettings, CaseFirmwareUnavailable, Unconfirmed as AttUnconfirmed
+import airpods_catalog
 from airpods_hearing import HearingSettings, PARAMETERS
 import airpods_hearing
 # Setting IDs, value names and encodings are generated from protocol/dongle-protocol.json;
 # model gating stays in firmware.
 from dongle_protocol import EXTENDED_SETTINGS, HOLD_ACTIONS as HOLD, HOLD_MODE_BITS, HOLD_MODE_MINIMUM_SELECTED
-from dongle_protocol import PERCENT_FLAGS, SETTINGS, TOGGLE
+from dongle_protocol import FEATURES, LAYOUTS, PERCENT_FLAGS, SETTINGS, TOGGLE
 
 
 EXTRA_SETTINGS = {'loud-sound-reduction': TOGGLE, 'game-mode': TOGGLE}
@@ -174,6 +175,50 @@ class SettingsClient:
             if attempted:
                 raise Unconfirmed(f'Game Mode not confirmed: {error}. Read get game-mode before retrying.') from error
             raise
+
+    def restart_audio(self):
+        request_id = secrets.randbelow(0xffffffff) + 1
+        feature = FEATURES['restart_audio']
+        action = LAYOUTS['restart_audio']['groups']['action']
+        layout = LAYOUTS['restart_audio_status']
+        phase = layout['groups']['phase']
+        token = struct.pack('<I', request_id)
+        deadline = time.monotonic() + 10
+        first_request = True
+        while True:
+            starting = first_request
+            first_request = False  # A lost Start receipt may still have restarted audio.
+            if not starting:
+                if time.monotonic() >= deadline:
+                    raise Unconfirmed('The dongle could not confirm that audio restarted')
+                time.sleep(.15)
+            try:
+                operation = action['start'] if starting else action['query']
+                reply = typed_request(self.device, bytes((feature, operation)) + token, self.generation)
+            except Unsupported:
+                raise
+            except RequestRejected as error:
+                if starting and error.code not in (5, 6):
+                    raise
+                if error.code not in (2, 5, 6):
+                    raise Unconfirmed(f'Audio restart status unavailable: {error}') from error
+                continue
+            except OSError:
+                continue
+            except RuntimeError as error:
+                if not starting:
+                    raise Unconfirmed(f'Audio restart status unavailable: {error}') from error
+                continue
+            if (len(reply) != layout['size'] or reply[0] != layout['version'] or reply[2] not in (1, 2) or
+                    reply[3] or reply[4:] != token or reply[1] not in phase.values() or reply[1] == phase['idle']):
+                raise Unconfirmed('Audio restart returned an invalid status')
+            if reply[1] == phase['submitted']:
+                source = 'USB' if reply[2] == 1 else 'Bluetooth relay'
+                return f'Audio restarted on {source}. The dongle submitted a new AAC-ELD audio packet.'
+            if reply[1] == phase['cancelled']:
+                raise Unconfirmed('Audio restart cancelled because the playback route changed')
+            if reply[1] == phase['unconfirmed']:
+                raise Unconfirmed('The dongle could not confirm that audio restarted')
 
     def set(self, name, value):
         control = SETTINGS[name][0]
@@ -368,8 +413,19 @@ def parser():
                         description='Reconnect using the saved AirPods bond, without pairing again. This explicit request can reclaim audio from another host. New firmware confirms audio ownership; older firmware confirms only that the request was accepted.')
     commands.add_parser('disconnect', help='release AirPods and hold automatic reconnect off until Connect, a button press or reboot',
                         description='Release the AirPods without erasing pairing. Automatic reconnect stays held off until Connect, a button press or reboot, including when the saved policy is Auto. Requires firmware with routing support.')
+    commands.add_parser('restart-audio', help='restart the owned AAC-ELD audio stream once',
+                        description='Leave USB or Bluetooth relay music playing and close microphone input. Waits for the first new audio packet on the same connection.')
     commands.add_parser('firmware', help='show the running firmware version (new firmware)',
                         description='Read the version of the firmware the dongle is running. Read-only; older firmware rejects it without changes.')
+    commands.add_parser('case-firmware', help='read the AirPods Pro 3 charging case firmware version',
+                        description='Ask the connected AirPods Pro 3 for a fresh charging case version. Close microphone input before reading.')
+    check = commands.add_parser('check-update', help="compare AirPods Pro 3 earbuds with Apple's firmware catalog")
+    check.add_argument('--verify-download', action='store_true',
+                       help='download the official archive temporarily and verify its size, SHA-256, model and build')
+    update = commands.add_parser('update-firmware', help='install or verify AirPods Pro 3 earbud firmware over USB')
+    target = update.add_mutually_exclusive_group(required=True)
+    target.add_argument('--install', action='store_true', help="install the latest verified package from Apple's catalog")
+    target.add_argument('--verify-build', metavar='BUILD', help='read both active earbud versions without offering an update')
     policy = commands.add_parser('reconnect-policy', help='read or save manual/automatic reconnect behavior (new firmware)',
                                  description='Read the reconnect policy, or change it while playback, microphone use and connection transitions are idle. Manual is the default: use Connect or one button press. Auto explicitly allows reclaiming AirPods from another host on subsequent eligible attempts. A Disconnect hold overrides Auto until Connect, a button press or reboot. Older firmware rejects policy commands without changes.')
     policy.add_argument('mode', nargs='?', choices=('manual', 'auto'), help='omit to read; auto may interrupt another host')
@@ -441,10 +497,53 @@ def main(argv=None):
             print(client.pair(args.target, args.replace))
         elif args.command in ('connect', 'disconnect'):
             print(client.connection(args.command == 'connect'))
+        elif args.command == 'restart-audio':
+            print(client.restart_audio())
         elif args.command == 'reconnect-policy':
             print(client.reconnect_policy(args.mode))
         elif args.command == 'firmware':
             print(client.firmware())
+        elif args.command == 'case-firmware':
+            print('Charging case firmware: ' + AttSettings(device, client.generation).case_firmware())
+        elif args.command == 'check-update':
+            att = AttSettings(device, client.generation)
+            model, version1, version3 = att.pro3_firmware_fields()
+            build = airpods_catalog.public_build(version1, version3)
+            try:
+                installed = airpods_catalog.release_order(build)
+            except ValueError as error:
+                raise RuntimeError('The earbuds did not report a comparable public release build') from error
+            print(f'AirPods Pro 3 ({model}), reported earbud firmware: {build}')
+            try:
+                print('Charging case firmware: ' + att.case_firmware() + ' (reported separately)')
+            except (CaseFirmwareUnavailable, Unsupported) as error:
+                print(f'Charging case firmware unavailable: {error}')
+            asset = airpods_catalog.latest_asset(airpods_catalog.fetch_catalog())
+            print(f'Apple earbud catalog: {asset.build}')
+            available = airpods_catalog.release_order(asset.build)
+            if available > installed:
+                print('A newer earbud release is available.')
+            elif available == installed:
+                print('The reported earbud build matches the latest catalog release.')
+            else:
+                print('The reported earbud build is newer than the latest catalog release.')
+            if args.verify_download:
+                airpods_catalog.verify_download(asset)
+                print('Verified the temporary Apple archive: size, SHA-256, AirPods Pro 3 bundle and build.')
+        elif args.command == 'update-firmware':
+            import airpods_update
+            if args.install:
+                verified = airpods_update.install(device)
+            else:
+                verified = airpods_update.verify(device, args.verify_build)
+            if not verified:
+                if args.install:
+                    print('Installation is unconfirmed. Reconnect and use --verify-build to check both active versions.',
+                          file=sys.stderr)
+                else:
+                    print(f'Build {args.verify_build} could not be verified as active on both earbuds.', file=sys.stderr)
+                return 3
+            print('Both earbuds report the requested active firmware build.')
         else:
             values = client.read(args.command == 'settings' or SETTINGS[args.setting][0] in EXTENDED_SETTINGS)
             for name in ([args.setting] if args.command == 'get' else SETTINGS):

@@ -5,6 +5,9 @@
 #include <string.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+#include "playback_restart_state.inc"
+static void playback_restart_program_sent(bool warm) {(void)warm;}
+static bool playback_restart_automatic(void) {return false;}
 #include "playback_work_metrics.inc"
 #include "../src/btstack/playback_eld.h"
 #include "../src/btstack/playback_continuity.h"
@@ -19,6 +22,7 @@ static playback_inspect_t playback_inspect;
 #ifdef PLAYBACK_PIPELINE
 static playback_pcm_t playback_pcm;
 static playback_resample_t encoder_resample;
+static uint16_t reported_delay = 1500;
 #endif
 static bool inspect_enabled;
 static playback_adjust_t playback_adjust;
@@ -67,6 +71,7 @@ static int encode_error, encode_consumed_delta;
 static uint8_t last_configuration;
 #include "playback_encoder_state.inc"
 static uint16_t aaceld_frame_sequence;
+static bool aaceld_variable_allowed;
 static uint32_t now, consumed, emitted, frame_size, sample_frames, send_failures;
 static unsigned encode_calls, eld_packets, eld_units;
 static uint16_t eld_sequence;
@@ -118,7 +123,7 @@ static bool a2dp_is_connected_flag = true;
 static bool is_usb_streaming;
 static unsigned usb_recovery_drops;
 static bool playback_usb_duplex_headroom(void) {return false;}
-static struct { uint16_t used; bool primed_on_wire; } playback_pcm;
+static struct { uint16_t used, priming; bool primed_on_wire; } playback_pcm;
 static unsigned playback_pcm_lock;
 static void critical_section_enter_blocking(void *p) {
     (void)p;assert(bt_locked);if(pcm_lock_hook)pcm_lock_hook();
@@ -577,6 +582,23 @@ static void fixed_deadlines(void) {
     assert(media_tracker.audio_timer.timeout==30); // A late callback does not shift the next tick.
     now=1000;avdtp_audio_timeout_handler(&timer);drain();
     assert(media_tracker.audio_timer.timeout==1010); // No timer spin after a long stall.
+    now=1026;avdtp_audio_timeout_handler(&timer);
+    assert(media_tracker.audio_timer.timeout==1030);
+    assert(media_tracker.samples_ready==26u*48u); // All elapsed source time still accrues once.
+
+    for (unsigned interval=9;interval<=11;interval+=2) {
+        initialize(4,480,324,10,986);
+        playback_adjust.running=true;
+        playback_adjust.interval=interval;
+        uint32_t due=UINT32_MAX-4u;
+        media_tracker.audio_timer.timeout=media_tracker.time_audio_data_sent=due;
+        now=due+2u*interval+2u;
+        avdtp_audio_timeout_handler(&timer);
+        assert(media_tracker.audio_timer.timeout==due+3u*interval);
+        now=media_tracker.audio_timer.timeout;
+        avdtp_audio_timeout_handler(&timer);
+        assert(media_tracker.audio_timer.timeout==now+interval);
+    }
 }
 static void rate_boundaries_preserve_source_time(void) {
     for(unsigned old=9;old<=11;++old)for(unsigned next=9;next<=11;++next) {
@@ -593,6 +615,44 @@ static void rate_boundaries_preserve_source_time(void) {
     }
 }
 #if !defined(PLAYBACK_PIPELINE) && !defined(PLAYBACK_ENCODER_JOB)
+static void compact_primer_scope(void) {
+    enum { PRIME, PARTIAL, MUSIC, FIXED_PEER, RELAY, RELAY_OPEN, CALL_OPEN, HEADER, FILL, END };
+    const uint8_t signature[] = {0x14,0xa0,2,0xa8,0,0xa1,0x0a};
+    const uint8_t compact[] = {0,0x68,0x34,0};
+    for (unsigned test = PRIME; test <= END; ++test) {
+        initialize(4, 480, 324, 10, 986);
+        is_usb_streaming = true;
+        phone_active = test == RELAY;
+        phone_opened = test == RELAY_OPEN;
+        call_opened = test == CALL_OPEN;
+        aaceld_variable_allowed = test != FIXED_PEER;
+        playback_pcm.priming = test == MUSIC ? 0 : test == PARTIAL ? 479 : 480;
+        media_tracker.samples_ready = 480;
+        fill_aac_audio_buffer(&media_tracker);
+        assert(atomic_load(&encoder_job.state) == ENCODE_PREPARED);
+        bt_locked = false;
+        dongle_playback_encode_run();
+        bt_locked = true;
+        uint8_t *au = media_tracker.codec_storage + encoder_job.offset;
+        uint8_t original[320];
+        assert(encoder_job.bytes == sizeof(original));
+        memset(original, 0x5a, sizeof(original));
+        memcpy(original, signature, sizeof(signature));
+        original[sizeof(original) - 1] = 0x50;
+        if (test == HEADER) original[1] ^= 1;
+        if (test == FILL) original[312] ^= 1;
+        if (test == END) original[319] ^= 1;
+        memcpy(au, original, sizeof(original));
+        dongle_playback_encode_complete();
+        size_t expected = test == PRIME ? sizeof(compact) : sizeof(original);
+        assert(media_tracker.codec_num_frames == 1 && media_tracker.codec_storage_count == 4 + expected);
+        assert(media_tracker.codec_storage[0] == 0xbf && media_tracker.codec_storage[1] == 0xff);
+        assert(!memcmp(au, test == PRIME ? compact : original, expected));
+    }
+    is_usb_streaming = phone_active = aaceld_variable_allowed = false;
+    playback_pcm.priming = 0;
+}
+
 static void signed_source_credit(void) {
     initialize(4,480,324,10,986);
     playback_adjust.running=true;playback_adjust.interval=9;
@@ -622,6 +682,7 @@ int main(void) {
     phone_packet_groups();
     rate_boundaries_preserve_source_time();
     fixed_deadlines();
+    compact_primer_scope();
     live_clock(1590,60); live_clock(900,150);
     timing(1, 128, 118, 10, 656, false); // Ordinary stereo SBC, bitpool 53.
     timing(1, 128, 38, 10, 656, false);  // Valid bitpool 13 must respect the 15-frame header.

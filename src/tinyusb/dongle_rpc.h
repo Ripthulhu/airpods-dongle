@@ -14,4 +14,5 @@ void dongle_rpc_poll(void);
 bool dongle_rpc_busy(void);
 // Recheck client/session ownership at the radio send boundary, after IRQ revocation.
 bool dongle_rpc_transport_current(void);
+bool dongle_rpc_usb_current(uint32_t generation);
 #endif

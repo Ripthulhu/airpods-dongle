@@ -82,6 +82,7 @@ jobs:
             -DAIRPODS_HEAD_TRACKING=ON \
             -DAIRPODS_PIXEL_PACKET_PACING=ON \
             -DAIRPODS_USB_EXPLICIT_FEEDBACK=ON \
+            -DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=ON \
             -DAIRPODS_MIC_QUEUE_TIMING=OFF \
             -DAIRPODS_EXPERIMENTAL_RADIO0076=ON
       - name: Build and validate firmware
@@ -95,6 +96,7 @@ jobs:
             -DAIRPODS_HEAD_TRACKING=OFF \
             -DAIRPODS_PIXEL_PACKET_PACING=ON \
             -DAIRPODS_USB_EXPLICIT_FEEDBACK=ON \
+            -DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=ON \
             -DAIRPODS_MIC_QUEUE_TIMING=OFF \
             -DAIRPODS_EXPERIMENTAL_RADIO0076=ON
           cmake --build build-motion-off --parallel 2

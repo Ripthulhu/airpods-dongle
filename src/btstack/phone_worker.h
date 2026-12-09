@@ -14,6 +14,8 @@ bool phone_worker_configure(phone_codec_t codec, const phone_sbc_config_t *sbc);
 phone_worker_status_t phone_worker_prepare(void);
 bool phone_worker_ready(void);
 void phone_worker_reset(void);
+// Preserve queued audio and reset the decoder before the next accepted input.
+void phone_worker_mark_input_gap(void);
 // A full queue rejects only the new input. Reset at the next accepted packet's
 // decode boundary, after preserving the older queued audio.
 bool phone_worker_submit(const uint8_t *payload, size_t length, uint8_t sbc_frames);

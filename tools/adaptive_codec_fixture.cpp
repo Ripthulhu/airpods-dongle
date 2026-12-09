@@ -374,26 +374,58 @@ int main(int argc, char **argv) {
                 mode, ceiling, frame, transitions, largest, guarded_frames);
 }
 #else
+static HANDLE_AACDECODER open_decoder(UCHAR *config, UINT config_size) {
+    HANDLE_AACDECODER decoder = aacDecoder_Open(TT_MP4_RAW, 1);
+    require(decoder != nullptr && aacDecoder_ConfigRaw(decoder, &config, &config_size) == AAC_DEC_OK,
+            "decoder configure");
+    require(aacDecoder_SetParam(decoder, AAC_PCM_LIMITER_ENABLE, 0) == AAC_DEC_OK, "disable limiter");
+    return decoder;
+}
+
+static void decode_frame(HANDLE_AACDECODER decoder, UCHAR *bytes, UINT count, INT_PCM (&pcm)[960]) {
+    UINT remaining = count;
+    require(aacDecoder_Fill(decoder, &bytes, &count, &remaining) == AAC_DEC_OK && remaining == 0,
+            "decoder fill");
+    require(aacDecoder_DecodeFrame(decoder, pcm, 960, 0) == AAC_DEC_OK, "decode live AU");
+}
+
+static void check_primer_history(UCHAR *config, UINT config_size, UINT rate, UCHAR *music, UINT music_size) {
+    const UCHAR header[] = {0x14,0xa0,2,0xa8,0,0xa1,0x0a};
+    require(rate >= PLAYBACK_ELD_MIN_BITRATE && rate <= PLAYBACK_ELD_BITRATE, "primer test rate");
+    std::vector<UCHAR> padded(rate / 800, 0x5a);
+    std::copy(header, header + sizeof(header), padded.begin());
+    padded.back() = 0x50;
+    auto compact = padded;
+    const UINT short_size = playback_eld_compact_primer(compact.data(), compact.size());
+    require(short_size == 4, "recognized FDK zero-spectrum frame");
+    auto original = open_decoder(config, config_size);
+    auto candidate = open_decoder(config, config_size);
+    for (unsigned frame = 0; frame < 60; ++frame) {
+        // Check cold startup, retained musical history, and music after each primer.
+        bool prime = frame % 30 < 10;
+        INT_PCM reference[960], actual[960];
+        decode_frame(original, prime ? padded.data() : music, prime ? padded.size() : music_size, reference);
+        decode_frame(candidate, prime ? compact.data() : music, prime ? short_size : music_size, actual);
+        require(std::memcmp(reference, actual, sizeof(actual)) == 0, "primer changed decoded Q31 PCM");
+    }
+    aacDecoder_Close(candidate);
+    aacDecoder_Close(original);
+}
+
 int main(int argc, char **argv) {
     require(argc == 2, "decoder arguments: input");
     FILE *file = std::fopen(argv[1], "rb"); require(file != nullptr, "open input");
     uint32_t config_size; require(read_u32(file, config_size) && config_size <= 64, "ASC size");
     UCHAR config[64]; require(std::fread(config, 1, config_size, file) == config_size, "read ASC");
-    UCHAR *configs[] = {config}; UINT lengths[] = {config_size};
-    HANDLE_AACDECODER decoder = aacDecoder_Open(TT_MP4_RAW, 1);
-    require(decoder != nullptr && aacDecoder_ConfigRaw(decoder, configs, lengths) == AAC_DEC_OK,
-            "decoder configure");
-    require(aacDecoder_SetParam(decoder, AAC_PCM_LIMITER_ENABLE, 0) == AAC_DEC_OK, "disable limiter");
+    auto decoder = open_decoder(config, config_size);
     std::vector<INT_PCM> decoded;
     uint32_t rate, count; unsigned frames = 0;
     while (read_u32(file, rate)) {
         require(read_u32(file, count) && count > 0 && count <= 2048, "AU size");
         UCHAR bytes[2048]; require(std::fread(bytes, 1, count, file) == count, "read AU");
-        UCHAR *inputs[] = {bytes}; UINT sizes[] = {count}, remaining = count;
-        require(aacDecoder_Fill(decoder, inputs, sizes, &remaining) == AAC_DEC_OK && remaining == 0,
-                "decoder fill");
+        if (frames == 20) check_primer_history(config, config_size, rate, bytes, count);
         INT_PCM pcm[960];
-        require(aacDecoder_DecodeFrame(decoder, pcm, 960, 0) == AAC_DEC_OK, "decode live AU");
+        decode_frame(decoder, bytes, count, pcm);
         const CStreamInfo *info = aacDecoder_GetStreamInfo(decoder);
         require(info && info->sampleRate == 48000 && info->numChannels == 2 &&
                 info->frameSize == 480 && info->aot == 39, "decoded stereo format");

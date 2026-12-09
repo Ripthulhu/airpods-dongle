@@ -9,4 +9,5 @@ void tud_cdc_read_flush(void);
 uint32_t tud_cdc_write_available(void);
 uint32_t tud_cdc_write(const void *buffer, uint32_t count);
 uint32_t tud_cdc_write_flush(void);
+bool tud_cdc_write_clear(void);
 #endif

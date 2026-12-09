@@ -4,13 +4,14 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "../diagnostic_report.h"
 
 // Register after shared RFCOMM/SDP setup and before powering on Bluetooth.
 bool phone_call_init(void);
 // Main-loop thread, with the Bluetooth async lock held.
 void phone_call_poll(void);
 // Aggregate snapshot only on an explicit CDC timing request, under the same lock.
-void phone_call_report(void);
+void phone_call_report(diagnostic_write_t write);
 bool phone_call_active(void);
 bool phone_call_audio_requested(void);
 bool phone_call_mic_requested(void);

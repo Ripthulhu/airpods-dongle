@@ -41,18 +41,35 @@ static inline void playback_late_work_until(playback_late_packet_t *p, uint32_t 
         p->longest_phase=p->phase;
     }
 }
-#define PLAYBACK_TRACE_EVENTS 24u
+#define PLAYBACK_TRACE_EVENTS 23u
 #define PLAYBACK_TRACE_SIZE 512u
 typedef struct { uint32_t us, kind, a, b; } playback_trace_event_t;
+typedef struct {
+    uint32_t us;
+    uint16_t pcm, debt, lost, credit;
+    uint8_t submit_age_ms, packet_age_ms, packet_state, game;
+} playback_usb_decision_t;
+_Static_assert(sizeof(playback_usb_decision_t)==sizeof(playback_trace_event_t),
+               "The last USB restart occupies one existing trace slot");
 typedef struct {
     uint32_t stats[TRACE_STAT_COUNT], serial;
     uint8_t head,count;
     uint8_t last_usb_recovery, usb_drop_recoveries, usb_debt_recoveries, usb_stale_recoveries;
     playback_trace_event_t events[PLAYBACK_TRACE_EVENTS];
+    playback_usb_decision_t usb_decision;
 } playback_trace_t;
 
-static inline void playback_trace_usb_recovery(playback_trace_t *s, bool pcm_dropped,
+static inline uint8_t playback_trace_age_ms(uint32_t now, uint32_t since) {
+    uint32_t elapsed=(now-since)/1000u;
+    return elapsed<254u ? (uint8_t)elapsed : 254u; // 255 means no timestamp.
+}
+static inline uint16_t playback_trace_frames(uint32_t frames) {
+    return frames<UINT16_MAX ? (uint16_t)frames : UINT16_MAX;
+}
+static inline void playback_trace_usb_recovery(playback_trace_t *s, playback_usb_decision_t decision,
                                               bool deadline_debt, bool stale_send) {
+    s->usb_decision=decision;
+    bool pcm_dropped=decision.lost!=0;
     s->last_usb_recovery=(pcm_dropped ? 1u : 0u) | (deadline_debt ? 2u : 0u) | (stale_send ? 4u : 0u);
     s->usb_drop_recoveries+=pcm_dropped;
     s->usb_debt_recoveries+=deadline_debt;
@@ -77,6 +94,7 @@ static inline uint16_t playback_trace_pack(const playback_trace_t *s, uint8_t *o
     out[0]=1; out[1]=16;
     unsigned count=s->count;
     out[2]=(uint8_t)count;
+    out[3]=1; // The final slot retains the decision even when the ordinary ring wraps.
     const uint32_t header[]={us,s->serial,used,debt,game,rtp};
     for(unsigned i=0;i<6;++i)playback_trace_put32(out+4+4*i,header[i]);
     out[28]=0x80u | s->last_usb_recovery; // Older firmware leaves this word zero.
@@ -89,6 +107,14 @@ static inline uint16_t playback_trace_pack(const playback_trace_t *s, uint8_t *o
         const uint32_t values[]={e->us,e->kind,e->a,e->b};
         for(unsigned j=0;j<4;++j)playback_trace_put32(out+128+16*i+4*j,values[j]);
     }
+    const playback_usb_decision_t *d=&s->usb_decision;
+    playback_trace_put32(out+496,d->us);
+    playback_trace_put32(out+500,d->pcm | ((uint32_t)d->debt<<16));
+    playback_trace_put32(out+504,d->lost | ((uint32_t)d->credit<<16));
+    out[508]=d->submit_age_ms;
+    out[509]=d->packet_age_ms;
+    out[510]=d->packet_state;
+    out[511]=d->game;
     return PLAYBACK_TRACE_SIZE;
 }
 #endif

@@ -16,3 +16,6 @@ uint32_t usb_motion_lease(uint8_t *rate);
 void usb_motion_invalidate(void);
 void usb_motion_publish(uint32_t lease, const uint8_t report[USB_MOTION_SIZE]);
 void usb_motion_task(void);
+typedef struct { uint32_t queued, submitted, completed; } usb_motion_counts_t;
+usb_motion_counts_t usb_motion_counts(void);
+void usb_motion_completed(void);

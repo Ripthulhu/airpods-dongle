@@ -66,6 +66,19 @@ static inline bool playback_eld_configuration_supported(const uint8_t *config, s
            (!ceiling || playback_eld_bitrate(config) <= ceiling);
 }
 
+// FDK can retain a musical tail across restarts. Only replace its complete
+// padded silence unit, even when the encoder was fed a full frame of zeros.
+static inline size_t playback_eld_compact_primer(uint8_t *au, size_t size) {
+    static const uint8_t padded[] = {0x14, 0xa0, 0x02, 0xa8, 0x00, 0xa1, 0x0a};
+    static const uint8_t compact[] = {0x00, 0x68, 0x34, 0x00};
+    if (size <= sizeof(padded) || au[size - 1] != 0x50 ||
+        memcmp(au, padded, sizeof(padded)) != 0) return size;
+    for (size_t i = sizeof(padded); i < size - 1; ++i)
+        if (au[i] != 0x5a) return size;
+    memcpy(au, compact, sizeof(compact));
+    return sizeof(compact);
+}
+
 static inline bool playback_eld_append(uint8_t *packet, size_t capacity,
                                       uint16_t *used, uint16_t sequence,
                                       size_t au_size) {

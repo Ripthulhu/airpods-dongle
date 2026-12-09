@@ -21,7 +21,7 @@ static bool a2dp_is_connected_flag=true, model_supported=true;
 static playback_options_t playback_options;
 static uint16_t configured_services;
 static playback_game_t playback_game;
-static uint32_t delay_revision;
+static uint32_t delay_revision, delay_arrived_ms;
 static uint16_t reported_delay;
 uint16_t media_session_cid(void) { return media_tracker.avdtp_cid; }
 uint8_t media_session_codec(void) { return cur_codec; }
@@ -149,7 +149,7 @@ int main(void) {
     receive_report(9,3,8); assert(delay_revision==0);
     receive_report(2,9,8); assert(delay_revision==0);
     receive_report(2,3,7); assert(delay_revision==0);
-    receive_report(2,3,8); assert(delay_revision==1 && reported_delay==600);
+    receive_report(2,3,8); assert(delay_revision==1 && reported_delay==600 && delay_arrived_ms==100);
     incoming_eld_configuration_checks_current_endpoint_and_known_peer();
     incoming_configuration_binds_before_open_and_late_catalog_enables_game();
     puts("playback delay: negotiated category required for Game Mode");

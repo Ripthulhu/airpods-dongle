@@ -28,6 +28,8 @@ static uint8_t transfer_report[3];
 static bool audio_available;
 static uint8_t motion_rate;
 static unsigned motion_reports;
+static unsigned motion_completions;
+void usb_motion_completed(void) { ++motion_completions; }
 bool usb_audio_available(void) { return audio_available; }
 void usb_motion_reset(void) { motion_rate = 0; }
 void usb_motion_set_rate(uint8_t rate) { motion_rate = rate; }
@@ -107,6 +109,12 @@ static void test_shared_motion_interface(void) {
     assert(motion_reports == 1);
     uint8_t motion_id = USB_MOTION_INPUT_ID;
     tud_hid_report_failed_cb(0, HID_REPORT_TYPE_INPUT, &motion_id, 0);
+    uint8_t motion_report[USB_MOTION_SIZE + 1] = {USB_MOTION_INPUT_ID};
+    tud_hid_report_complete_cb(1, motion_report, sizeof(motion_report));
+    tud_hid_report_complete_cb(0, motion_report, sizeof(motion_report) - 1);
+    assert(motion_completions == 0);
+    tud_hid_report_complete_cb(0, motion_report, sizeof(motion_report));
+    assert(motion_completions == 1);
     tick();
     assert(count == 2 && motion_reports == 2);
 }

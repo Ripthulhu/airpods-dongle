@@ -286,6 +286,8 @@ TRACE_EVENTS = {1: 'drop', 2: 'zero_fill', 3: 'timer_late', 4: 'send_wait',
 def decode_trace(data):
     if len(data) != 512 or data[0:2] != b'\x01\x10' or data[2] > 24:
         raise RuntimeError('Unsupported audio trace layout')
+    if data[3] & 1 and data[2] > 23:
+        raise RuntimeError('Recovery snapshot overlaps event history')
     result = dict(zip(('time_us_wrapped', 'event_serial', 'pcm_used', 'sample_debt',
                        'game_phase', 'rtp_timestamp', 'reserved'), struct.unpack_from('<7I', data, 4)))
     result['usb_timeline_recovery'] = None
@@ -295,6 +297,19 @@ def decode_trace(data):
             'last_reasons': [reason for bit, reason in enumerate(reasons) if data[28] & (1 << bit)],
             'counts_mod_256': dict(zip(reasons, data[29:32])),
         }
+        if data[3] & 1:
+            decision = None
+            if data[28] & 7:
+                us, pcm, debt, lost, credit, submit, packet, state, game = struct.unpack_from('<I4H4B', data, 496)
+                decision = dict(time_us_wrapped=us, retained_pcm_frames=pcm, due_frames=debt,
+                                already_dropped_frames=lost, trim_credit_frames=credit,
+                                last_accepted_submit_age_ms=None if submit == 255 else submit,
+                                queued_packet_age_ms=None if packet == 255 else packet,
+                                packet_state={0: 'empty', 1: 'prepared', 2: 'waiting_for_grant',
+                                              3: 'waiting_to_retry'}.get(state, state),
+                                game_phase=game & 0x3f, game_requested=bool(game & 0x40),
+                                adjusting=bool(game & 0x80))
+            result['usb_timeline_recovery']['decision'] = decision
     result['stats'] = dict(zip(TRACE_STATS, struct.unpack_from('<24I', data, 32)))
     result['events'] = []
     for i in range(data[2]):

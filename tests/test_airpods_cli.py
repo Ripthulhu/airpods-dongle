@@ -96,6 +96,61 @@ class Clock:
         self.now += delay
 
 
+class RestartAudioTest(unittest.TestCase):
+    def test_lost_start_receipt_recovers_only_by_querying_the_original_nonce(self):
+        token = b'\x01\0\0\0'
+        for error in (TimeoutError(), RuntimeError('missing commit receipt'), airpods.RequestRejected(6)):
+            client = airpods.SettingsClient(Dongle())
+            replies = (error, airpods.RequestRejected(2), OSError('missed query'), b'\x01\x04\x01\0' + token)
+            with patch.object(airpods.secrets, 'randbelow', return_value=0), \
+                    patch.object(airpods, 'typed_request', side_effect=replies) as request, \
+                    patch.object(airpods.time, 'sleep'):
+                self.assertIn('USB', client.restart_audio())
+            self.assertEqual([(b'\x1b\x01' + token, 42)] + [(b'\x1b\x00' + token, 42)] * 3,
+                             [call.args[1:] for call in request.call_args_list])
+
+    def test_lost_start_receipt_stops_at_generation_change_or_deadline(self):
+        for failure, message in ((airpods.RequestRejected(3), 'stale session'), (TimeoutError(), 'could not confirm')):
+            clock = Clock()
+            client = airpods.SettingsClient(Dongle())
+            def lost(device, command, generation):
+                if command[1] == 1:
+                    raise TimeoutError()
+                raise failure
+            with patch.object(airpods, 'typed_request', side_effect=lost) as request, \
+                    patch.object(airpods.time, 'monotonic', side_effect=lambda: clock.now), \
+                    patch.object(airpods.time, 'sleep', side_effect=clock.sleep), \
+                    self.assertRaisesRegex(airpods.Unconfirmed, message):
+                client.restart_audio()
+            self.assertEqual(1, sum(call.args[1][1] == 1 for call in request.call_args_list))
+            self.assertGreaterEqual(request.call_count, 2)
+            self.assertLess(clock.now, 11)
+
+    def test_submits_once_and_waits_for_program_on_either_source(self):
+        token = b'\xf1\x00\x00\xa0'
+        for source, label in ((1, 'USB'), (2, 'Bluetooth relay')):
+            client = airpods.SettingsClient(Dongle())
+            replies = [bytes((1, phase, source, 0)) + token for phase in (1, 2, 3, 4)]
+            with patch.object(airpods.secrets, 'randbelow', return_value=0xa00000f0), \
+                    patch.object(airpods, 'typed_request', side_effect=replies) as request, \
+                    patch.object(airpods.time, 'sleep'):
+                self.assertIn(label, client.restart_audio())
+            self.assertEqual([call.args[1:] for call in request.call_args_list],
+                             [(b'\x1b\x01' + token, 42)] + [(b'\x1b\x00' + token, 42)] * 3)
+
+    def test_wrong_receipt_cancel_and_timeout_do_not_replay_start(self):
+        token = b'\x01\0\0\0'
+        for reply, message in ((b'\x01\x04\x01\0' + bytes(4), 'invalid status'),
+                               (b'\x01\x05\x01\0' + token, 'route changed'),
+                               (b'\x01\x06\x01\0' + token, 'could not confirm')):
+            client = airpods.SettingsClient(Dongle())
+            with patch.object(airpods.secrets, 'randbelow', return_value=0), \
+                    patch.object(airpods, 'typed_request', side_effect=(b'\x01\x01\x01\0' + token, reply)) as request, \
+                    patch.object(airpods.time, 'sleep'), self.assertRaisesRegex(airpods.Unconfirmed, message):
+                client.restart_audio()
+            self.assertEqual([call.args[1] for call in request.call_args_list], [b'\x1b\x01' + token, b'\x1b\x00' + token])
+
+
 class NewSettingsTest(unittest.TestCase):
     def test_extended_scalar_reads_are_explicit_and_confirm_new_fields(self):
         device = Dongle()
@@ -307,7 +362,8 @@ class CliTests(unittest.TestCase):
     def test_help_never_opens_hardware(self):
         with patch.object(airpods, 'Hid') as hid, contextlib.redirect_stdout(io.StringIO()) as output:
             for args in (['help'], ['help', 'set'], ['help', 'mode'], ['help', 'hold-modes'],
-                         ['help', 'pair'], ['help', 'connect'], ['help', 'disconnect'], ['help', 'reconnect-policy']):
+                         ['help', 'pair'], ['help', 'connect'], ['help', 'disconnect'], ['help', 'reconnect-policy'],
+                         ['help', 'case-firmware']):
                 self.assertEqual(airpods.main(args), 0)
             for args in (['--help'], ['set', '--help'], ['pair', '--help'], ['reconnect-policy', '--help']):
                 with self.assertRaises(SystemExit) as result:
@@ -676,6 +732,17 @@ class CliTests(unittest.TestCase):
             with self.assertRaisesRegex(airpods.Unconfirmed, 'accepted, but its final state was not confirmed'):
                 airpods.SettingsClient(device).connection(True)
         self.assertEqual(len(device.routing_writes), 1)
+
+    def test_case_firmware_command_reports_the_case_build(self):
+        device = Dongle()
+        with patch.object(airpods, 'Hid', return_value=device), patch.object(airpods, 'AttSettings') as settings, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            settings.return_value.case_firmware.return_value = '8B41'
+            self.assertEqual(0, airpods.main(['case-firmware']))
+            self.assertEqual('Charging case firmware: 8B41', output.getvalue().strip())
+            settings.assert_called_once_with(device, 42)
+            settings.return_value.case_firmware.assert_called_once_with()
+        self.assertTrue(device.closed)
 
     def test_firmware_version_is_read_only(self):
         device = ConnectionDongle()

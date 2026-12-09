@@ -11,6 +11,7 @@
 #include "btstack/btstack_aacp.h"
 #if AIRPODS_HEAD_TRACKING
 #include "btstack/head_motion.h"
+#include "tinyusb/motion_usb.h"
 #endif
 #include "btstack/aacp_mic_dec.h"
 #include "btstack/mic_decoder_lifecycle.h"
@@ -97,73 +98,115 @@ static void install_bluetooth_irq_measurement(async_context_threadsafe_backgroun
     restore_interrupts(flags);
 }
 
-static void realtime_work_print(void) {
-    uint32_t irq = save_and_disable_interrupts();
-    realtime_metric_t usb = usb_service_metric, bluetooth = bluetooth_main_metric;
-    realtime_metric_t lock = bluetooth_lock_metric;
-    restore_interrupts(irq);
-    printf("[WORK] ms=%lu usb_us=%lu bt_work_us=%lu lock_wait_us=%lu lock_wait_max_us=%lu loops=%lu\n",
-           (unsigned long)to_ms_since_boot(get_absolute_time()),
-           (unsigned long)usb.total_us, (unsigned long)bluetooth.total_us,
-           (unsigned long)lock.total_us, (unsigned long)lock.max_us,
-           (unsigned long)bluetooth.count);
-    printf("[ENCODE_WORK] jobs=%lu step_us=%lu usb_irq_us=%lu bt_irq_us=%lu\n",
-           (unsigned long)encode_step_count, (unsigned long)encode_step_us,
-           (unsigned long)encode_usb_us, (unsigned long)encode_bt_us);
+static void realtime_work_print(diagnostic_write_t write, unsigned row) {
+    if (row == 0) {
+        uint32_t irq = save_and_disable_interrupts();
+        realtime_metric_t usb = usb_service_metric, bluetooth = bluetooth_main_metric;
+        realtime_metric_t lock = bluetooth_lock_metric;
+        restore_interrupts(irq);
+        write("[WORK] ms=%lu usb_us=%lu bt_work_us=%lu lock_wait_us=%lu lock_wait_max_us=%lu loops=%lu\n",
+               (unsigned long)to_ms_since_boot(get_absolute_time()),
+               (unsigned long)usb.total_us, (unsigned long)bluetooth.total_us,
+               (unsigned long)lock.total_us, (unsigned long)lock.max_us,
+               (unsigned long)bluetooth.count);
+    } else if (row == 1) {
+        write("[ENCODE_WORK] jobs=%lu step_us=%lu usb_irq_us=%lu bt_irq_us=%lu\n",
+               (unsigned long)encode_step_count, (unsigned long)encode_step_us,
+               (unsigned long)encode_usb_us, (unsigned long)encode_bt_us);
+    }
 #if AIRPODS_HEAD_TRACKING
-    // Emit the short motion summary before the detailed report fills the CDC ring.
-    realtime_metric_t motion = head_motion_receive_work();
-    printf("[MOTION_WORK] rx_calls=%lu rx_us=%lu rx_max_us=%lu\n",
-           (unsigned long)motion.count, (unsigned long)motion.total_us, (unsigned long)motion.max_us);
+    else if (row == 2) {
+        realtime_metric_t motion = head_motion_receive_work();
+        head_motion_status_t status = head_motion_status();
+        usb_motion_counts_t usb = usb_motion_counts();
+        write("[MOTION_WORK] rx_calls=%lu rx_us=%lu rx_max_us=%lu envelopes=%lu poses=%lu queued=%lu submitted=%lu completed=%lu gen=%lu service=%u primary=%u stage=%u rate_hz=%u\n",
+               (unsigned long)motion.count, (unsigned long)motion.total_us, (unsigned long)motion.max_us,
+               (unsigned long)status.envelopes, (unsigned long)status.poses, (unsigned long)usb.queued,
+               (unsigned long)usb.submitted, (unsigned long)usb.completed, (unsigned long)status.generation,
+               (unsigned)status.service, (unsigned)status.primary, (unsigned)status.stage, (unsigned)status.rate_hz);
+    }
+    else if (row == 9) {
+        head_motion_parse_stats_t s = head_motion_parse_stats();
+        write("[MOTION_PARSE] control=%lu wire=%lu log_reject=%lu inactive=%lu foreign=%lu layout=%lu invalid_time=%lu stale=%lu control_field=%u reject=%u gen=%lu body=%u field=%u log=%u service=%u flags=%u report=%u bytes=%u\n",
+              (unsigned long)s.count[MOTION_CONTROL], (unsigned long)s.count[MOTION_WIRE],
+              (unsigned long)s.count[MOTION_LOG], (unsigned long)s.count[MOTION_INACTIVE],
+              (unsigned long)s.count[MOTION_SERVICE], (unsigned long)s.count[MOTION_LAYOUT],
+              (unsigned long)s.count[MOTION_TIME], (unsigned long)s.count[MOTION_STALE],
+              (unsigned)s.control_field, (unsigned)s.reason, (unsigned long)s.generation,
+              (unsigned)s.shape.body_bytes, (unsigned)s.shape.field, (unsigned)s.shape.log,
+              (unsigned)s.shape.service, (unsigned)s.shape.flags, (unsigned)s.shape.report,
+              (unsigned)s.shape.record_bytes);
+    }
+    else if (row == 10) {
+        head_motion_clock_stats_t s = head_motion_clock_stats();
+        write("[MOTION_CLOCK] zero=%lu high=%lu zero_vectors=%lu pairs=%lu counter_forward=%lu inner_forward=%lu both_forward=%lu gen=%lu primary=%u service=%u kind=%u vectors=%u counter=%u counter_valid=%u inner_valid=%u\n",
+              (unsigned long)s.zero_time, (unsigned long)s.high_time, (unsigned long)s.zero_vectors,
+              (unsigned long)s.pairs, (unsigned long)s.counter_forward, (unsigned long)s.inner_forward,
+              (unsigned long)s.both_forward, (unsigned long)s.generation, (unsigned)s.primary,
+              (unsigned)s.service, (unsigned)s.time_kind, (unsigned)s.vectors, (unsigned)s.counter,
+              (unsigned)s.counter_valid, (unsigned)s.inner_valid);
+    }
 #endif
-    dongle_playback_work_report();
+    else if (row >= 3) dongle_playback_work_report(write, row - 3);
 }
 
-static void realtime_metrics_print(void) {
-    // USB can preempt the main loop; take a coherent short snapshot.
-    uint32_t irq = save_and_disable_interrupts();
-    realtime_metric_t usb = usb_service_metric, bluetooth = bluetooth_main_metric;
-    uint32_t hits = xip_ctrl_hw->ctr_hit, accesses = xip_ctrl_hw->ctr_acc;
-    xip_ctrl_hw->ctr_hit = 0;
-    xip_ctrl_hw->ctr_acc = 0;
-    restore_interrupts(irq);
-    uint32_t system_hz = clock_get_hz(clk_sys);
-    uint32_t divider256 = radio_clock_divider256(system_hz);
-    printf("[TIMING] cpu_hz=%lu spi_hz=%lu usb_calls=%lu usb_max_us=%lu usb_gap_max_us=%lu usb_over500=%lu bt_calls=%lu bt_max_us=%lu bt_gap_max_us=%lu phone_decode_max_us=%lu\n",
-           (unsigned long)system_hz, (unsigned long)((uint64_t)system_hz * 128u / divider256),
-           (unsigned long)usb.count, (unsigned long)usb.max_us, (unsigned long)usb.max_gap_us,
-           (unsigned long)usb.overruns, (unsigned long)bluetooth.count,
-           (unsigned long)bluetooth.max_us, (unsigned long)bluetooth.max_gap_us,
-           (unsigned long)phone_worker_max_decode_us());
-    printf("[ENCODER] cancelled=%lu\n", (unsigned long)dongle_playback_encode_cancelled());
-    printf("[XIP] hits=%lu accesses=%lu (read then cleared; counters saturate)\n",
-           (unsigned long)hits, (unsigned long)accesses);
-    bt_hci_credit_diagnostics_t credits;
-    bool known = bt_hci_credit_diagnostics(&credits);
-    printf("[CREDITS] known=%u raw_acl=%lu acl_len=%lu limit=%lu free=%lu outstanding=%lu reserved=%lu airpods_events=%lu airpods_packets=%lu airpods_gap_ms=%lu phone_events=%lu phone_packets=%lu phone_gap_ms=%lu\n",
-        known ? 1u : 0u, (unsigned long)credits.raw_acl_count, (unsigned long)credits.raw_acl_length,
-        (unsigned long)credits.effective_acl_limit, (unsigned long)credits.free_acl_slots,
-        (unsigned long)credits.outstanding_acl_packets, (unsigned long)credits.packet_buffer_reserved,
-        (unsigned long)credits.airpods.events, (unsigned long)credits.airpods.packets,
-        (unsigned long)credits.airpods.max_active_gap_ms, (unsigned long)credits.phone.events,
-        (unsigned long)credits.phone.packets, (unsigned long)credits.phone.max_active_gap_ms);
-    printf("[LINKS] airpods_handle=0x%04x airpods_local_role=%u phone_handle=0x%04x phone_local_role=%u\n",
-        (unsigned)credits.airpods_handle, (unsigned)credits.airpods_local_role,
-        (unsigned)credits.phone_handle, (unsigned)credits.phone_local_role);
-    hci_transport_cyw43_stats_t bus;
-    hci_transport_cyw43_get_stats(&bus);
-    printf("[BUS] accepted=%lu committed=%lu blocked=%lu cancelled=%lu fatal=%lu pending=%u pending_ms=%lu max_pending_ms=%lu\n",
-        (unsigned long)bus.accepted, (unsigned long)bus.committed,
-        (unsigned long)bus.blocked, (unsigned long)bus.cancelled,
-        (unsigned long)bus.fatal_errors, (unsigned)bus.pending,
-        (unsigned long)bus.pending_ms, (unsigned long)bus.max_pending_ms);
-    printf("[FLUSH] desired_ms=%u confirmed_ms=%u pending=%u failed=%u status=%u\n",
-        credits.media_flush_desired_ms,credits.media_flush_confirmed_ms,
-        credits.media_flush_pending,credits.media_flush_failed,credits.media_flush_status);
-    printf("[PACKET] requested=0x%04x normal=0x%04x desired=0x%04x confirmed=0x%04x pending=%u failed=%u status=%u\n",
-        credits.media_packet_requested,credits.media_packet_normal,
-        credits.media_packet_desired,credits.media_packet_confirmed,
-        credits.media_packet_pending,credits.media_packet_failed,credits.media_packet_status);
+static void realtime_metrics_print(diagnostic_write_t write, unsigned row) {
+    if (row == 0) {
+        uint32_t irq = save_and_disable_interrupts();
+        realtime_metric_t usb = usb_service_metric, bluetooth = bluetooth_main_metric;
+        restore_interrupts(irq);
+        uint32_t system_hz = clock_get_hz(clk_sys);
+        uint32_t divider256 = radio_clock_divider256(system_hz);
+        write("[TIMING] cpu_hz=%lu spi_hz=%lu usb_calls=%lu usb_max_us=%lu usb_gap_max_us=%lu usb_over500=%lu bt_calls=%lu bt_max_us=%lu bt_gap_max_us=%lu phone_decode_max_us=%lu\n",
+               (unsigned long)system_hz, (unsigned long)((uint64_t)system_hz * 128u / divider256),
+               (unsigned long)usb.count, (unsigned long)usb.max_us, (unsigned long)usb.max_gap_us,
+               (unsigned long)usb.overruns, (unsigned long)bluetooth.count,
+               (unsigned long)bluetooth.max_us, (unsigned long)bluetooth.max_gap_us,
+               (unsigned long)phone_worker_max_decode_us());
+    } else if (row == 1) {
+        write("[ENCODER] cancelled=%lu\n", (unsigned long)dongle_playback_encode_cancelled());
+    } else if (row == 2) {
+        uint32_t irq = save_and_disable_interrupts();
+        uint32_t hits = xip_ctrl_hw->ctr_hit, accesses = xip_ctrl_hw->ctr_acc;
+        xip_ctrl_hw->ctr_hit = 0;
+        xip_ctrl_hw->ctr_acc = 0;
+        restore_interrupts(irq);
+        write("[XIP] hits=%lu accesses=%lu (read then cleared; counters saturate)\n",
+               (unsigned long)hits, (unsigned long)accesses);
+    } else if (row == 5) {
+        hci_transport_cyw43_stats_t bus;
+        hci_transport_cyw43_get_stats(&bus);
+        write("[BUS] accepted=%lu committed=%lu blocked=%lu cancelled=%lu fatal=%lu pending=%u pending_ms=%lu max_pending_ms=%lu\n",
+            (unsigned long)bus.accepted, (unsigned long)bus.committed,
+            (unsigned long)bus.blocked, (unsigned long)bus.cancelled,
+            (unsigned long)bus.fatal_errors, (unsigned)bus.pending,
+            (unsigned long)bus.pending_ms, (unsigned long)bus.max_pending_ms);
+    } else {
+        bt_hci_credit_diagnostics_t credits;
+        bool known = bt_hci_credit_diagnostics(&credits);
+        if (row == 3) {
+            write("[CREDITS] known=%u raw_acl=%lu acl_len=%lu limit=%lu free=%lu outstanding=%lu reserved=%lu airpods_events=%lu airpods_packets=%lu airpods_gap_ms=%lu phone_events=%lu phone_packets=%lu phone_gap_ms=%lu\n",
+                known ? 1u : 0u, (unsigned long)credits.raw_acl_count, (unsigned long)credits.raw_acl_length,
+                (unsigned long)credits.effective_acl_limit, (unsigned long)credits.free_acl_slots,
+                (unsigned long)credits.outstanding_acl_packets, (unsigned long)credits.packet_buffer_reserved,
+                (unsigned long)credits.airpods.events, (unsigned long)credits.airpods.packets,
+                (unsigned long)credits.airpods.max_active_gap_ms, (unsigned long)credits.phone.events,
+                (unsigned long)credits.phone.packets, (unsigned long)credits.phone.max_active_gap_ms);
+        } else if (row == 4) {
+            write("[LINKS] airpods_handle=0x%04x airpods_local_role=%u phone_handle=0x%04x phone_local_role=%u\n",
+                (unsigned)credits.airpods_handle, (unsigned)credits.airpods_local_role,
+                (unsigned)credits.phone_handle, (unsigned)credits.phone_local_role);
+        } else if (row == 6) {
+            write("[FLUSH] desired_ms=%u confirmed_ms=%u pending=%u failed=%u status=%u\n",
+                credits.media_flush_desired_ms,credits.media_flush_confirmed_ms,
+                credits.media_flush_pending,credits.media_flush_failed,credits.media_flush_status);
+        } else {
+            write("[PACKET] requested=0x%04x normal=0x%04x desired=0x%04x confirmed=0x%04x pending=%u failed=%u status=%u\n",
+                credits.media_packet_requested,credits.media_packet_normal,
+                credits.media_packet_desired,credits.media_packet_confirmed,
+                credits.media_packet_pending,credits.media_packet_failed,credits.media_packet_status);
+        }
+    }
 }
 
 void aacp_mic_dec_wake_worker(void) {
@@ -362,7 +405,7 @@ bool usb_timer_callback(repeating_timer_t *rt){
     return true;
 }
 
-static void ble_diagnostics_task(void) {
+static void ble_diagnostics_task(diagnostic_write_t write) {
     static uint32_t last_ms;
     static ble_scan_stats_t current;
     static uint32_t last_accepted, last_malformed, last_evicted, last_pauses = UINT32_MAX;
@@ -374,7 +417,7 @@ static void ble_diagnostics_task(void) {
     if (current.accepted == last_accepted && current.malformed == last_malformed &&
         current.evicted == last_evicted && current.pause_reasons == last_pauses &&
         current.scan_requested == last_requested) return;
-    printf("[BLE] requested=%u paused=%lu cached=%u reports=%lu malformed=%lu evicted=%lu\n",
+    write("[BLE] requested=%u paused=%lu cached=%u reports=%lu malformed=%lu evicted=%lu\n",
            current.scan_requested, (unsigned long)current.pause_reasons, current.cache_count,
            (unsigned long)current.accepted, (unsigned long)current.malformed,
            (unsigned long)current.evicted);
@@ -383,6 +426,26 @@ static void ble_diagnostics_task(void) {
     last_evicted = current.evicted;
     last_pauses = current.pause_reasons;
     last_requested = current.scan_requested;
+}
+
+// The USB service only latches requests. Each main-loop pass may format one
+// bounded record, keeping the Bluetooth lock available between records.
+static bool diagnostic_report_row(char command, unsigned row, diagnostic_write_t write) {
+    if (command == 'r') {
+        aacp_route_history_report(write, row);
+        return row == 1;
+    }
+    if (command == 'w') {
+        realtime_work_print(write, row);
+        return row == (AIRPODS_HEAD_TRACKING ? 10 : 8);
+    }
+    if (row == 0) ble_diagnostics_task(write);
+    else if (row <= 8) realtime_metrics_print(write, row - 1);
+    else if (row == 9) phone_sink_report(write);
+    else if (row == 10) phone_call_report(write);
+    else if (row <= 12) bt_volume_report(write, row - 11);
+    else aacp_routing_report(write);
+    return row == 13;
 }
 
 static bool benchmark_idle(void) {
@@ -494,6 +557,45 @@ static void bootsel_enter_if_current(uint32_t generation) {
     restore_interrupts(irq);
 }
 
+static const char pairing_storage_status[] =
+    "[STORAGE] Pairing data unavailable. USB recovery only. Send bootsel to update.";
+
+static bool pairing_storage_report(char command, unsigned row, diagnostic_write_t write) {
+    (void)command;
+    (void)row;
+    write("%s\n", pairing_storage_status);
+    return true;
+}
+
+static void require_pairing_storage(void) {
+    uint8_t slot = read_uint8_last_flash();
+    if (slot == 1 || slot == 2) {
+        printf("init slot is %u\n", (unsigned)slot);
+        return;
+    }
+
+    // Unknown or unreadable TLV. Leave every bond intact and keep the normal
+    // USB boot-ROM request available without starting Bluetooth services.
+    cyw43_arch_deinit();
+    bootsel_request_t bootsel = {0};
+    uint32_t reported_generation = UINT32_MAX;
+    while (true) {
+        tinyusb_task();
+        uint32_t generation = debug_cdc_terminal_generation();
+        if (debug_cdc_report_ready()) {
+            debug_cdc_report_poll(pairing_storage_report);
+            reported_generation = generation;
+        } else if (debug_cdc_terminal_connected() && generation != reported_generation &&
+                   !debug_cdc_output_pending()) {
+            puts(pairing_storage_status);
+            reported_generation = generation;
+        }
+        if (bootsel_request_poll(&bootsel, to_ms_since_boot(get_absolute_time())))
+            bootsel_enter_if_current(bootsel.terminal_generation);
+        sleep_ms(1);
+    }
+}
+
 int main() {
 
     vreg_set_voltage(VREG_VOLTAGE_1_20);
@@ -567,20 +669,9 @@ int main() {
 #endif
     set_led_mode_off();
 
-    uint8_t currect_slot = read_uint8_last_flash();
+    require_pairing_storage();
 
-    printf("init slot is %d\n", currect_slot);
-
-    if (currect_slot != 0x1 && currect_slot != 0x2){
-        printf("Doesn't has slot, set the slot to 1\n");
-        if (!write_uint8_last_flash(0x1)) {
-            printf("Slot storage unavailable or unsupported\n");
-            return 1;
-        }
-        currect_slot = read_uint8_last_flash();
-    }
-
-    // Codec benchmarking and slot writes are finished; cover HCI startup too.
+    // Codec benchmarking is finished; cover HCI startup too.
     watchdog_enable(8000, true);
     if (btstack_main(0, NULL) != 0) {
         printf("Bluetooth audio services unavailable\n");
@@ -672,27 +763,14 @@ int main() {
         dongle_control_poll();
         runtime_watch_set(WATCH_RPC);
         dongle_rpc_poll();
+        debug_cdc_process_update();
         if (measuring) dongle_playback_probe_phase(DONGLE_PLAYBACK_WORK_NONE);
         runtime_watch_set(WATCH_FEATURES);
         dongle_features_poll();
         phone_control_poll();
-        bool timing = debug_cdc_take_timing_request();
-        bool work = !timing && !debug_cdc_output_pending() && debug_cdc_take_work_request();
-        bool route = !timing && !work && !debug_cdc_output_pending() && debug_cdc_take_route_request();
-        if (timing || work || route) {
+        if (debug_cdc_report_ready()) {
             if (measuring) dongle_playback_probe_phase(DONGLE_PLAYBACK_WORK_CDC);
-            if (timing) {
-                ble_diagnostics_task();
-                realtime_metrics_print();
-                phone_sink_report();
-                phone_call_report();
-                bt_volume_report();
-                aacp_routing_report();
-            } else if (work) {
-                realtime_work_print();
-            } else {
-                aacp_route_history_report();
-            }
+            debug_cdc_report_poll(diagnostic_report_row);
             if (measuring) dongle_playback_probe_phase(DONGLE_PLAYBACK_WORK_NONE);
         }
         volume_trace_console_poll(&volume_console, now_ms);

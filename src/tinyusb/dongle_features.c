@@ -177,6 +177,19 @@ uint8_t dongle_features_request(uint8_t client,const uint8_t *p,uint16_t size,
         case DONGLE_FEATURE_READ_FIRMWARE_VERSION:
             if(size!=1)return DONGLE_RPC_ERROR_MALFORMED;
             *length=firmware_info(out,capacity);return *length?0:DONGLE_RPC_ERROR_MALFORMED;
+        case DONGLE_FEATURE_RESTART_AUDIO: {
+            if (client != DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+            if (size != DONGLE_RESTART_AUDIO_REQUEST_SIZE || capacity < DONGLE_RESTART_AUDIO_STATUS_SIZE ||
+                p[DONGLE_RESTART_AUDIO_OFFSET_ACTION] > DONGLE_RESTART_AUDIO_ACTION_START)
+                return DONGLE_RPC_ERROR_MALFORMED;
+            uint32_t request_id = dongle_u32(p + DONGLE_RESTART_AUDIO_OFFSET_REQUEST_ID);
+            if (!request_id) return DONGLE_RPC_ERROR_MALFORMED;
+            uint8_t action = p[DONGLE_RESTART_AUDIO_OFFSET_ACTION];
+            result = dongle_playback_restart_audio(action == DONGLE_RESTART_AUDIO_ACTION_START, request_id, out);
+            if (result != DONGLE_ACCEPTED) return error(result);
+            *length = DONGLE_RESTART_AUDIO_STATUS_SIZE;
+            return 0;
+        }
         default:return DONGLE_RPC_ERROR_UNSUPPORTED;
     }
 }

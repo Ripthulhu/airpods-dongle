@@ -135,6 +135,12 @@ static bool send_usage(uint16_t usage, uint32_t generation, uint32_t epoch, bool
 
 void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_t length) {
     // TinyUSB includes the report ID in its completed endpoint buffer.
+#if AIRPODS_HEAD_TRACKING
+    if (instance == 0 && report && length == USB_MOTION_SIZE + 1 && report[0] == USB_MOTION_INPUT_ID) {
+        usb_motion_completed();
+        return;
+    }
+#endif
     if (instance != 0 || report == NULL || length != 3 || report[0] != 1 ||
         !receipt_pending || (uint16_t)(report[1] | (uint16_t)report[2] << 8) != receipt_usage) return;
     receipt_pending = false;

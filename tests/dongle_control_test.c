@@ -76,7 +76,7 @@ int main(void) {
     assert(controls[0].status[42] & 32); // Whole-workflow settings lease support.
     assert(controls[0].status[42] & 64); // Presence and case provenance extension.
     assert(controls[0].status[42] & 128); // Explicit USB host volume authority.
-    assert(controls[0].status[43] == 3); // Active-audio update and explicit routing handover.
+    assert(controls[0].status[43] == 7); // Active-audio update, routing handover and the USB updater.
     uint32_t same_generation=controls[0].generation;
     case_fallback=true; dongle_control_poll();
     assert(controls[0].generation==same_generation);
@@ -142,6 +142,7 @@ int main(void) {
     assert(controls[0].last_result == DONGLE_UNSUPPORTED && phone_pairs == 1);
     dongle_control_client_available(1,true);dongle_control_poll();
     uint8_t phone_report[64];assert(dongle_control_client_get(1,phone_report));
+    assert(phone_report[43]==3);
     request(r,1,1);dongle_put32(r+8,dongle_control_client_generation(1));
     assert(dongle_control_client_set(1,r));dongle_control_poll();assert(reconnects==3);
     assert(controls[1].last_sequence==1 && controls[0].last_sequence==16);

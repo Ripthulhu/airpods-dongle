@@ -163,26 +163,28 @@ static void timed_phone_bursts(unsigned decode_us, unsigned poll_us) {
     assert(queue.queued_packets == 0 && !queue.output_ready);
     stop();
 }
-static void queue_gap_boundary(void) {
+static void queue_gap_boundary(bool network_loss) {
     start();
     uint8_t payload[4] = {1,0,0,0};
     assert(phone_worker_submit(payload, sizeof(payload), 0));
     assert(phone_worker_step()); // Hold this output while HCI callbacks fill the queue.
     unsigned resets = codec_resets;
-    for (unsigned i = 0; i < INPUT_SLOTS; ++i) {
+    unsigned queued = network_loss ? INPUT_SLOTS - 1u : INPUT_SLOTS;
+    for (unsigned i = 0; i < queued; ++i) {
         payload[0] = (uint8_t)(i + 2u);
         assert(phone_worker_submit(payload, sizeof(payload), 0));
     }
-    for (unsigned i = 0; i < 3; ++i)
+    if (network_loss) phone_worker_mark_input_gap();
+    else for (unsigned i = 0; i < 3; ++i)
         assert(!phone_worker_submit(payload, sizeof(payload), 0));
     expected_sample = 1;assert(phone_worker_poll(receive, &delivered));
     assert(phone_worker_step()); // An old packet frees a slot before the gap boundary.
     payload[0] = 42;assert(phone_worker_submit(payload, sizeof(payload), 0));
-    for (unsigned i = 0; i < INPUT_SLOTS; ++i) {
+    for (unsigned i = 0; i < queued; ++i) {
         expected_sample = (int16_t)(i + 2u);
         assert(phone_worker_poll(receive, &delivered));
         assert(codec_resets == resets); // Earlier good packets survive the rejected input.
-        if (i + 1u < INPUT_SLOTS) assert(phone_worker_step());
+        if (i + 1u < queued) assert(phone_worker_step());
     }
     assert(phone_worker_step());expected_sample = 42;
     assert(phone_worker_poll(receive, &delivered));
@@ -342,7 +344,8 @@ int main(void) {
         timed_phone_bursts(decode_costs[i], 1000);
         timed_phone_bursts(decode_costs[i], 3600);
     }
-    queue_gap_boundary();
+    queue_gap_boundary(false);
+    queue_gap_boundary(true);
     maximum_packet_outputs();
     delivered = callbacks = 0;
     decode_time = 1250u;

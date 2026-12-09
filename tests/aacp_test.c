@@ -1,6 +1,12 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../src/btstack/btstack_aacp.c"
+static bool update_test_bond=true;
+static unsigned update_cancelled,update_ingress;
+bool bt_hci_selected_bond(const uint8_t address[6]) {(void)address; return update_test_bond;}
+void airpods_update_receive(const uint8_t *p,uint16_t n) { assert(p && n>=6); ++update_ingress; }
+void airpods_update_cancel(void) { ++update_cancelled; }
+bool airpods_update_can_send(void) { return false; }
 
 static uint32_t now;
 static uint32_t program_stamp;
@@ -945,6 +951,47 @@ static void model_report_for(const char *model, const char *firmware) {
     }
     audio(packet,aacp_cid,n);
 }
+
+static void test_case_information_is_current_and_read_only(void) {
+    fixture(); ready();
+    const uint8_t slot = DONGLE_CACHED_REPORT_CASE_INFORMATION;
+    uint8_t request[] = {4,0,4,0,0x22,0,0};
+    uint8_t report[] = {4,0,4,0,0x23,0,3,0x4c,0,2,0x32,0xc,0,1,0,0,
+                        0x19,0x50,1,'0',0,0,2,0,0,0,0,0,0,0,0};
+    uint8_t output[64];
+    assert(!aacp_research_cached(slot,output,sizeof(output)));
+    assert(!aacp_research_send(request,6));
+    model_report_for("A3063","8B34");
+    assert(!aacp_research_send(request,sizeof(request)));
+    request[4] = 0x23;
+    assert(!aacp_research_send(request,6));
+    request[4] = 0x22;
+    assert(aacp_research_send(request,6));
+    drain(); assert(aacp_research_take()==1);
+    assert(!aacp_research_cached(slot,output,sizeof(output))); // A send is not a reply.
+    audio(report,aacp_cid+1,sizeof(report));
+    assert(!aacp_research_cached(slot,output,sizeof(output)));
+    audio(report,aacp_cid,sizeof(report));
+    now += 20;
+    assert(aacp_research_cached(slot,output,sizeof(output))==39 && dongle_u32(output)==20 &&
+        dongle_u32(output+4)==1 && !memcmp(output+8,report,sizeof(report)));
+    assert(!aacp_research_cached(slot,output,38));
+    uint8_t bad[sizeof(report)]; memcpy(bad,report,sizeof(report));
+    for (unsigned n=6; n<sizeof(report); ++n) audio(report,aacp_cid,n);
+    bad[18] = 255; audio(bad,aacp_cid,sizeof(bad));
+    bad[18] = 0; bad[19] = 0; audio(bad,aacp_cid,sizeof(bad));
+    bad[18] = 1; bad[19] = 0x80; audio(bad,aacp_cid,sizeof(bad));
+    bad[19] = '0'; bad[20] = 1; audio(bad,aacp_cid,sizeof(bad));
+    assert(aacp_research_cached(slot,output,sizeof(output))==39 &&
+        dongle_u32(output+4)==1 && !memcmp(output+8,report,sizeof(report)));
+    // Another valid report on this channel advances the revision. Reset retires both.
+    report[16] = 0x1f; audio(report,aacp_cid,sizeof(report));
+    assert(aacp_research_cached(slot,output,sizeof(output))==39 &&
+        dongle_u32(output+4)==2 && !memcmp(output+8,report,sizeof(report)));
+    control_reset();
+    assert(!aacp_research_cached(slot,output,sizeof(output)) && !aacp_research_send(request,6));
+}
+
 static void test_eq_cache_and_guarded_writes(void) {
     fixture(); ready();
     uint8_t report[]={4,0,4,0,0x63,0,5,0,1,1,25,50,75}, output[512], desired[13];
@@ -1296,16 +1343,17 @@ static void test_pair_keys_and_receive_buffer_policy(void) {
     bd_addr_t next={7,8,9,10,11,12}; aacp_connect(next);
     assert(!aacp_pair_irk(address,key) && !aacp_pair_case_key(address,key));
     fixture(); ready();
-    assert(!aacp_model_game_supported() && aacp_receive_buffer(60)==DONGLE_UNSUPPORTED);
+    assert(!aacp_model_game_supported() && aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS)==DONGLE_UNSUPPORTED);
     model_report_for("A3063","9A348"); assert(aacp_model_game_supported());
-    assert(aacp_receive_buffer(61)==DONGLE_MALFORMED);
+    assert(aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS + 1)==DONGLE_MALFORMED);
     uint32_t serial=aacp_receive_buffer_serial();
-    assert(aacp_receive_buffer(60)==DONGLE_ACCEPTED && aacp_receive_buffer_serial()==serial);
+    assert(aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS)==DONGLE_ACCEPTED && aacp_receive_buffer_serial()==serial);
+    assert(dongle_u32(receive_buffer_tx+AACP_CONTROL_COMMAND_OFFSET_VALUE)==PLAYBACK_GAME_TARGET_MS);
     assert(aacp_receive_buffer(150)==DONGLE_BUSY);
-    drain(); assert(aacp_receive_buffer_serial()!=serial && aacp_receive_buffer_last()==60);
+    drain(); assert(aacp_receive_buffer_serial()!=serial && aacp_receive_buffer_last()==PLAYBACK_GAME_TARGET_MS);
     assert(buffer_send_callbacks==1);
     usb_capture_wanted=true;
-    assert(aacp_receive_buffer(60)==DONGLE_BUSY && aacp_receive_buffer(150)==DONGLE_ACCEPTED);
+    assert(aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS)==DONGLE_BUSY && aacp_receive_buffer(150)==DONGLE_ACCEPTED);
     drain(); assert(aacp_receive_buffer_last()==150 && buffer_send_callbacks==2);
 }
 
@@ -1395,7 +1443,7 @@ static void test_usb_duplex_headroom_scope(void) {
     uint8_t packet[29]={4,0,4,0,0x58,0,1,0};
     packet[26]=2;
     fixture();ready();model_report_for("A3063","9A348");
-    assert(aacp_receive_buffer(60)==DONGLE_ACCEPTED);drain();
+    assert(aacp_receive_buffer(PLAYBACK_GAME_TARGET_MS)==DONGLE_ACCEPTED);drain();
     usb_capture_wanted=true;assert(aacp_mic_update_owner(false));aacp_mic_start();drain();
     assert(!aacp_mic_usb_receiving());
     audio(packet,aacp_cid,sizeof(packet));
@@ -1459,10 +1507,13 @@ static void test_solicited_source_snapshot_and_topology(void) {
     standby_subscription_fixture();now+=18;route_source(local_host,0);now+=2;route_devices(true);
     now++;program_stamp=now+1;route_steps();
     assert(routing.remote==REMOTE_UNKNOWN && source_read.count==0 && !route_claims);
+    assert(!aacp_other_host_audio_active());
     standby_subscription_fixture();now+=18;route_source(phone,2);now+=2;route_devices(true);
     assert(routing.remote==REMOTE_ACTIVE && !route_claims);
+    assert(aacp_other_host_audio_active());
     now+=SOURCE_REPLY_MS;route_source(NULL,0);pc_play_for(AUTO_IDLE_SETTLE_MS);
     assert(route_claims==1 && !source_read.count); // Ordinary notification release works without polling.
+    assert(!aacp_other_host_audio_active());
     for (unsigned first=0;first<2;++first) {
         cold_read_fixture();
         if(first) aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,list,sizeof(list));
@@ -1678,6 +1729,29 @@ static void test_automatic_multipoint(void) {
     ++now;program_stamp=now+1;route_steps();assert(!route_claims);
 }
 
+static void test_phone_takeover_after_media_keeps_release_evidence(void) {
+    enum { PHONE_HIJACK, PHONE_REVERSE, UNRELATED_MEDIA };
+    const uint8_t phone[6]={20,21,22,23,24,25}, unrelated[6]={30,31,32,33,34,35};
+    for (unsigned scenario=PHONE_HIJACK;scenario<=UNRELATED_MEDIA;++scenario) {
+        fixture();ready();route_devices(true);
+        route_source(scenario==UNRELATED_MEDIA ? unrelated : phone,2);
+        ++now;
+        uint8_t notice[AACP_ROUTE_MAX_PACKET];
+        size_t length=aacp_route_build(notice,sizeof(notice),
+            scenario==PHONE_REVERSE ? AACP_ROUTE_REVERSE : AACP_ROUTE_HIJACK,local_host,phone);
+        assert(length);notice[4]=0x11;
+        aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,notice,(uint16_t)length);
+        route_source(local_host,0);pc_play_for(650);
+        assert(!aacp_audio_owned() && !route_claims);
+        route_source(NULL,0);pc_play_for(AUTO_IDLE_SETTLE_MS-1);assert(!route_claims);
+        pc_play_for(1);
+        if (scenario==UNRELATED_MEDIA) { assert(!route_claims && !routing.pending); continue; }
+        assert(route_claims==1 && !aacp_audio_owned());
+        route_owned(true);route_steps();
+        assert(aacp_audio_owned() && handoff_completions==1);
+    }
+}
+
 static void test_pause_soon_after_same_phone_media_snapshot(void) {
     const uint8_t phone[]={20,21,22,23,24,25}, other[]={30,31,32,33,34,35};
     for (unsigned interrupt=0;interrupt<4;++interrupt) {
@@ -1759,6 +1833,25 @@ static void test_source_none_is_known_without_ownership(void) {
     assert(sends==before && ownership_changes==changes);
     assert(aacp_takeover_request(peer)); // A fresh explicit request is allowed after the call ends.
 }
+static void test_update_protects_named_media_before_first_device_list(void) {
+    const uint8_t phone[6]={20,21,22,23,24,25}, other[6]={30,31,32,33,34,35}, invalid[6]={255,255,255,255,255,255};
+    fixture();ready();
+    route_source(NULL,2);route_source(invalid,2);
+    assert(!aacp_other_host_audio_active());
+    route_source(phone,2);
+    assert(!routing_peer_listed() && routing.remote==REMOTE_UNKNOWN && aacp_other_host_audio_active());
+    route_source(NULL,0);route_source(other,0);route_source(invalid,0);
+    assert(aacp_other_host_audio_active());
+    route_source(phone,0);assert(!aacp_other_host_audio_active());
+    route_source(phone,2);route_source(other,2);route_source(phone,0);
+    assert(aacp_other_host_audio_active());
+    route_source(local_host,2);assert(!aacp_other_host_audio_active());
+    route_source(phone,2);route_devices(true);assert(aacp_other_host_audio_active());
+    route_source(NULL,0);assert(!aacp_other_host_audio_active());
+    route_source(other,2);route_devices(true);assert(!aacp_other_host_audio_active());
+    route_source(other,2);route_devices(false);assert(!aacp_other_host_audio_active());
+    route_source(phone,2);aacp_disconnect();assert(!aacp_other_host_audio_active());
+}
 static void test_foreign_call_protects_current_peer(void) {
     const uint8_t phone[6]={20,21,22,23,24,25};
     fixture();ready();route_devices(true);
@@ -1766,6 +1859,7 @@ static void test_foreign_call_protects_current_peer(void) {
     unsigned requests=connect_requests;
     uint32_t revision=routing_revision;
     assert(foreign_call && !aacp_audio_owned() && routing.relinquished);
+    assert(aacp_other_host_audio_active());
     assert(!aacp_takeover_request(peer) && !aacp_takeover_pending(peer));
     assert(connect_requests==requests && routing_revision==revision && !aacp_tx_count);
     route_owned(true);assert(!aacp_audio_owned());
@@ -1790,6 +1884,7 @@ static void test_foreign_call_protects_current_peer(void) {
     aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,list,25);assert(foreign_call);
     route_devices(false);
     assert(!foreign_call && !aacp_audio_owned() && !routing.pending);
+    assert(!aacp_other_host_audio_active());
     route_owned(true);route_steps();assert(!aacp_audio_owned() && !route_claims);
     assert(aacp_takeover_request(peer));route_steps();route_owned(true);aacp_poll();assert(aacp_audio_owned());
 
@@ -2116,6 +2211,26 @@ static void test_preopen_l2cap_is_retired_only_after_the_stack_completes(void) {
     aacp_disconnect();model_channel_pool=false;
 }
 int main(void) {
+    fixture();ready();
+    const uint8_t update_role_packet[]={4,0,4,0,8,0,2,0,0,0};
+    uint8_t update_packet[]={4,0,4,0,0x4f,0,6,0,0,0,0,0,0,1};
+    assert(!aacp_update_mtu(peer));
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,(uint8_t*)update_role_packet,sizeof(update_role_packet));
+    assert(aacp_update_mtu(peer)==remote_mtu);
+    unsigned cancelled=update_cancelled;
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,(uint8_t*)update_role_packet,sizeof(update_role_packet));
+    assert(update_cancelled==cancelled);
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid+1,update_packet,sizeof(update_packet));
+    assert(!update_ingress);
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,update_packet,sizeof(update_packet));
+    assert(update_ingress==1);
+    update_test_bond=false;assert(!aacp_update_mtu(peer));update_test_bond=true;
+    fixture_security=0;assert(!aacp_update_mtu(peer));fixture_security=LEVEL_2;
+    uint8_t changed_role[]={4,0,4,0,8,0,1,0,0,0};
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,changed_role,sizeof(changed_role));
+    assert(update_cancelled==cancelled+1);aacp_disconnect();assert(!aacp_update_mtu(peer));
+    test_case_information_is_current_and_read_only();
+    test_phone_takeover_after_media_keeps_release_evidence();
     test_pause_soon_after_same_phone_media_snapshot();
     test_solicited_source_snapshot_and_topology();
     test_cold_bud_idle();
@@ -2133,6 +2248,7 @@ int main(void) {
     test_routing_send_rechecks_intent();
     test_takeover_intent_survives_passive_reports();
     test_source_none_is_known_without_ownership();
+    test_update_protects_named_media_before_first_device_list();
     test_foreign_call_protects_current_peer();
     test_foreign_call_cancels_queued_takeover();
     test_foreign_call_resets_with_control_peer();

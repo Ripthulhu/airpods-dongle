@@ -117,6 +117,8 @@ phone_worker_queue_snapshot_t phone_worker_queue_snapshot(void) {
     return (phone_worker_queue_snapshot_t){async_worker && worker_pending ? 1u : 0u, worker_output_ready};
 }
 void phone_worker_reset(void) {codec_resets++;worker_pending=false;}
+static unsigned input_gaps;
+void phone_worker_mark_input_gap(void) {++input_gaps;}
 bool phone_worker_submit(const uint8_t*payload,size_t length,uint8_t count) {
     decode_calls++;received_length=length;received_frames=count;
     assert(length<=sizeof(received_payload));memcpy(received_payload,payload,length);
@@ -792,7 +794,7 @@ static void test_accepted_media_byte_counters(void) {
         assert(!phone.packets && !phone.payload_bytes && !phone.media_bytes);
         phone_sink_poll();assert(phone.decoded_frames==240);
         unsigned char before[sizeof(phone)];memcpy(before,&phone,sizeof(phone));
-        phone_sink_report();assert(memcmp(before,&phone,sizeof(phone))==0);
+        phone_sink_report(printf);assert(memcmp(before,&phone,sizeof(phone))==0);
     }
 }
 
@@ -839,6 +841,37 @@ static void test_read_only_phone_diagnostics(void) {
 
 static void packet_timestamp(uint8_t *packet, uint32_t timestamp) {
     for(unsigned i=0;i<4;++i)packet[4+i]=(uint8_t)(timestamp>>(24u-8u*i));
+}
+static void test_one_packet_gap_keeps_pcm(void) {
+    for (unsigned lhdc = 0; lhdc < 2; ++lhdc) {
+        if (lhdc) lhdc_playing_async();
+        else { fixture(true); playing(false); async_worker = true; }
+        uint8_t packet[64];
+        unsigned samples = phone.rtp_frame_samples;
+        unsigned size = lhdc ? lhdc_rtp(packet, 65534, 254, 1, 4) : rtp(packet, 65534);
+        packet_timestamp(packet, UINT32_MAX - samples + 1);
+        media_handler(phone.seid, packet, size);
+        phone_sink_poll();
+        unsigned frames = pcm_frames, drops = pcm_drops, marks = input_gaps;
+        assert(frames && !worker_pending);
+        size = lhdc ? lhdc_rtp(packet, 0, 0, 1, 4) : rtp(packet, 0);
+        packet_timestamp(packet, samples); // One packet lost across sequence and timestamp wrap.
+        media_handler(phone.seid, packet, size);
+        assert(worker_pending && input_gaps == marks+1 && pcm_frames == frames && pcm_drops == drops);
+        media_handler(phone.seid, packet, size); // Duplicate.
+        phone_sink_poll();
+        assert(input_gaps == marks+1 && pcm_frames > frames);
+        size = lhdc ? lhdc_rtp(packet, 2, 2, 1, 4) : rtp(packet, 2);
+        packet_timestamp(packet, 48000); // Even one lost sequence can mark a much longer break.
+        media_handler(phone.seid, packet, size);
+        assert(pcm_drops == drops+1 && !pcm_frames && input_gaps == marks+1);
+        phone_sink_poll();
+        size = lhdc ? lhdc_rtp(packet, 4, 4, 1, 4) : rtp(packet, 4);
+        packet_timestamp(packet, 48000+2*samples);
+        ++packet[11]; // New SSRC even at the expected one-packet offset.
+        media_handler(phone.seid, packet, size);
+        assert(pcm_drops == drops+2 && !pcm_frames && input_gaps == marks+1);
+    }
 }
 static void test_phone_gap_diagnostics(void) {
     fixture(true);playing(true);async_worker=true;
@@ -1537,6 +1570,7 @@ int main(void) {
     test_bluetooth_route_excludes_usb_audio();
     test_call_profile_resume();
     test_phone_gap_diagnostics();
+    test_one_packet_gap_keeps_pcm();
     test_rtp_timestamp_diagnostics();
     test_output_recovery_keeps_phone_stream();
     test_queue_congestion_preserves_pending_audio();

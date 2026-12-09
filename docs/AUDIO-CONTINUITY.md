@@ -160,13 +160,16 @@ profile, volume, codec preference or paired identity is changed by diagnostics.
 
 ## Buffering and scheduling
 
-At 48 kHz, ELD encodes 480-frame units. USB startup retains at most 1,440 frames;
-normal clock adaptation targets 960 remaining frames after a read. The running
-queue may temporarily reach 3,840 frames to absorb send backpressure, an encoded
-unit and scheduler phase. The original 2,880-frame cap lacked this processing
-headroom in the measured hardware run. This is a capacity limit, not a permanent
-80 ms prefill. Fallback codecs reserve at least
-this capacity and extend it when four codec units exceed 40 ms. Larger stalls reconcile PCM loss
+At 48 kHz, ELD encodes 480-frame units. USB startup retains at most 1,440 frames.
+During playback, clock adaptation targets 960 remaining frames (20 ms) after a
+read. The base high-water mark is 3,840 frames. A running ELD stream can retain
+one extra unit during a burst. With Game Mode off, the microphone closed and
+150 ms receiver buffering confirmed, it can retain a second unit (4,800 frames
+total) while the most recent accepted send is under 80 ms old and the stream
+has earned trim credit. This gives the encoder time to drain buffered music
+when a radio send grant arrives late. The ordinary USB trim allowance still
+requires a send within 40 ms. Fallback codecs extend the base high-water mark
+when four codec units exceed 2,880 frames. Larger stalls reconcile PCM loss
 and elapsed sample debt in one counted recovery. Lost source time now triggers
 the existing confirmed Suspend/Start path rather than silently continuing the
 old receiver stream. Both codec state and media clocks reset at the confirmed
@@ -265,12 +268,26 @@ storage and uses normal 42-byte paging; command 10 remains the settings lease.
 
 | Offset | Contents |
 | --- | --- |
-| 0, 1, 2, 3 | Version 1, event size 16, event count 0..24, reserved 0 |
+| 0, 1, 2, 3 | Version 1, event size 16, event count, flags. Bit 0 of byte 3 reserves the final slot for the latest hard USB restart decision. Earlier firmware sets byte 3 to zero. |
 | 4..27 | Six u32: snapshot microseconds, event serial, PCM used, sample debt, Game phase, RTP timestamp |
 | 28 | Bit 7 indicates USB recovery diagnostics are available. Bits 0, 1 and 2 record the conditions at the last hard USB timeline recovery: actual USB PCM loss, deadline debt above the active hard limit, and stale send, respectively. Multiple bits can be set. |
 | 29..31 | One counter per condition in the same order, each modulo 256 since boot. These counts survive event history rollover. Older firmware returns zero for bytes 28..31. |
 | 32..127 | Twenty-four u32 statistics below |
-| 128..511 | Up to 24 chronological events: u32 microseconds, kind, argument A, argument B |
+| 128..495 | Up to 23 chronological events, each with u32 microseconds, kind, argument A and argument B |
+| 496..511 | With flag bit 0 set, the last hard USB restart decision. Otherwise this space can hold a 24th chronological event. |
+
+The decision is captured under the PCM lock immediately before the restart trims
+the FIFO. It survives event rollover and ordinary reads. A later hard USB restart
+replaces it. A zero reason mask at byte 28 means there has been no such restart
+since boot. Relay recoveries leave it in place.
+
+| Offset | Decision data |
+| --- | --- |
+| 496..499 | Pico decision timestamp in µs, wrapping at u32 |
+| 500..507 | Four little-endian u16 frame counts in order: retained PCM, due samples, input already discarded, earned trim credit. A value of 65,535 is saturated. |
+| 508, 509 | Age of last accepted local submit and age of the oldest AU in the currently buffered packet, from its encode-job start. Each is in whole ms, capped at 254. A value of 255 means no timestamp. |
+| 510 | Packet state: 0 empty, 1 prepared, 2 awaiting send grant, 3 awaiting explicit retry |
+| 511 | Game Mode phase in the low six bits, requested at bit 6, local packet pacing adjustment pending or running at bit 7 |
 
 Statistics, in order: USB packets; USB frames; maximum USB arrival gap in us;
 bad USB packets; short USB reads; startup discarded frames; active discarded
@@ -295,7 +312,7 @@ least 40 ms during steady, owned AAC-ELD playback, excluding pauses and
 reconnects. The controller can return several credits together. Only a receiver
 measurement can establish when the corresponding audio was delivered.
 Microseconds and counters wrap
-modulo u32. History retains the last 24 events across serial wrap. No audio
+modulo u32. History retains its chronological order across serial wrap. No audio
 payloads, Bluetooth keys or personal profiles are exported.
 
 ### Single late USB packet

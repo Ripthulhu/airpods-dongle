@@ -213,14 +213,14 @@ bool bt_volume_usb_ready(void) {
     return !bt_volume_host_managed() && bt_volume_usb_owned() && !usb_volume_relay.readback_pending &&
         usb_volume_relay.set_revision==usb_volume_set_revision();
 }
-void bt_volume_report(void) {
-    printf("[VOLUME] usb=%lu active=%u playback=%u mic=%u set=%lu session=%lu receipt=%lu sent=%lu relay=0 waiting=0 owned=%u anchor=0 restoring=0 readback=%u epoch=%lu\n",
+void bt_volume_report(diagnostic_write_t write, unsigned row) {
+    if (row == 0) write("[VOLUME] usb=%lu active=%u playback=%u mic=%u set=%lu session=%lu receipt=%lu sent=%lu relay=0 waiting=0 owned=%u anchor=0 restoring=0 readback=%u epoch=%lu\n",
         (unsigned long)usb_media_generation(),(unsigned)usb_host_active(),(unsigned)get_usb_streaming(),
         (unsigned)usb_mic_requested(),(unsigned long)usb_volume_set_revision(),(unsigned long)usb_volume_set_generation(),
         (unsigned long)usb_volume_set_receipt(),(unsigned long)usb_media_volume_sent(),
         (unsigned)bt_volume_usb_owned(),(unsigned)usb_volume_relay.readback_pending,
         (unsigned long)usb_volume_relay.physical_generation);
-    printf("[VOLUME] cid=%04x selected=%u known=%u confirmed=%u pending=%u inflight=%u desired=%u attempts=%u target_up=%lu target_down=%lu changed=%lu interim=%lu ack=%lu target_set=%lu target_known=%u target_level=%u\n",
+    else if (row == 1) write("[VOLUME] cid=%04x selected=%u known=%u confirmed=%u pending=%u inflight=%u desired=%u attempts=%u target_up=%lu target_down=%lu changed=%lu interim=%lu ack=%lu target_set=%lu target_known=%u target_level=%u\n",
         (unsigned)sink_volume.cid,(unsigned)sink_volume.selected,(unsigned)sink_volume.known,(unsigned)sink_volume.confirmed,
         (unsigned)sink_volume.pending,(unsigned)sink_volume.inflight,(unsigned)sink_volume.desired,(unsigned)sink_volume.attempts,
         (unsigned long)volume_operations_up,(unsigned long)volume_operations_down,(unsigned long)volume_changed_reports,

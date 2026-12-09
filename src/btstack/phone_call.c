@@ -298,8 +298,8 @@ bool phone_call_init(void) {
     return true;
 }
 
-void phone_call_report(void) {
-    printf("[CALL] acl=%04x sco=%04x codec=%u requested=%u ready=%u rx=%lu tx=%lu malformed=%lu bad=%lu mic_frames=%lu\n",
+void phone_call_report(diagnostic_write_t write) {
+    write("[CALL] acl=%04x sco=%04x codec=%u requested=%u ready=%u rx=%lu tx=%lu malformed=%lu bad=%lu mic_frames=%lu\n",
            call.acl, call.sco, call.codec, (unsigned)phone_call_audio_requested(),
            (unsigned)bridge_call_ready(), (unsigned long)call.received, (unsigned long)call.sent,
            (unsigned long)call.malformed, (unsigned long)call.bad_frames,

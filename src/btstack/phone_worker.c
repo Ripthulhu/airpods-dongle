@@ -115,6 +115,10 @@ void phone_worker_reset(void) {
     phone_worker_wake();
 }
 
+void phone_worker_mark_input_gap(void) {
+    if (phone_worker_ready()) owned->input_gap_pending = true;
+}
+
 bool phone_worker_submit(const uint8_t *payload, size_t length, uint8_t sbc_frames) {
     if (!phone_worker_ready() || payload == NULL || length == 0 || length > PHONE_CODEC_MAX_PAYLOAD)
         return false;
@@ -206,7 +210,7 @@ bool phone_worker_step(void) {
         worker->worker_generation = generation;
     }
     if (slot->generation == generation) {
-        // Keep valid queued audio; reset only where a rejected input left a gap.
+        // Keep valid queued audio; reset where a missing or rejected input left a gap.
         if (slot->reset_before) phone_codec_reset();
         worker->output_frames = 0;
         worker->output_ok = true;

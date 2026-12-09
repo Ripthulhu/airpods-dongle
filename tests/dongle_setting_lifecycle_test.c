@@ -5,6 +5,12 @@
 #undef main
 #include "../src/tinyusb/dongle_features.c"
 #include "../src/tinyusb/dongle_rpc.c"
+bool airpods_update_active(void) {return false;}
+void airpods_update_poll(void) {}
+uint8_t airpods_update_request(uint8_t client,bool cdc,const uint8_t *p,uint16_t n,uint8_t *out,uint16_t cap,uint16_t *len) {
+    assert(!cdc);
+    (void)client;(void)p;(void)n;(void)out;(void)cap;(void)len;return DONGLE_RPC_ERROR_UNSUPPORTED;
+}
 
 uint32_t save_and_disable_interrupts(void) {return 0;}
 void restore_interrupts(uint32_t value) {(void)value;}
@@ -17,6 +23,9 @@ dongle_att_result_t dongle_att_take(uint8_t *p,uint16_t cap,uint16_t *n) {
 }
 uint8_t dongle_playback_configure(uint8_t c,uint8_t r,uint32_t b) {(void)c;(void)r;(void)b;return DONGLE_UNSUPPORTED;}
 uint8_t dongle_playback_game_mode(bool e) {(void)e;return DONGLE_UNSUPPORTED;}
+uint8_t dongle_playback_restart_audio(bool start,uint32_t id,uint8_t out[8]) {
+    (void)start;(void)id;(void)out;return DONGLE_UNSUPPORTED;
+}
 uint16_t dongle_playback_status(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
 uint16_t dongle_routing_snapshot(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
 uint8_t dongle_routing_request(uint8_t a,uint32_t r,uint32_t token) {(void)a;(void)r;(void)token;return DONGLE_UNSUPPORTED;}

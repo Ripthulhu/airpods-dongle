@@ -3,6 +3,7 @@
 #define AIRPODS_PLAYBACK_ADJUST_H
 #include <stdbool.h>
 #include <stdint.h>
+#include "playback_game_target.h"
 
 #define PLAYBACK_ADJUST_CATCH_UP_UNITS 4u
 
@@ -50,6 +51,10 @@ static inline void playback_adjust_request(playback_adjust_t *s, uint16_t delay,
     uint32_t ms = delay / 10u;
     uint32_t drift = ms > target ? ms - target : target - ms;
     if (drift > 500u) { s->failed = true; return; }
+#if AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL
+    // At 15 ms the buds anchor the receiver clock. Keep feeding at 10 ms when draining.
+    if (target == PLAYBACK_GAME_TARGET_MS && ms > target) return;
+#endif
     if (target != 150 && drift > 10) drift -= 10;
     if (!drift) return;
     s->pending = true; s->target = target;

@@ -253,6 +253,31 @@ class AudioDiagnosticsTests(unittest.TestCase):
             'counts_mod_256': {'usb_pcm_drop': 255, 'deadline_debt': 2, 'stale_send': 0},
         })
 
+    def test_pinned_usb_recovery_decision(self):
+        data = bytearray(512)
+        data[:4] = bytes((1, 16, 23, 1))
+        data[28] = 0x80
+        self.assertIsNone(diagnostics.decode_trace(data)['usb_timeline_recovery']['decision'])
+        data[28] = 0x81
+        struct.pack_into('<I4H4B', data, 496, 0, 4800, 3552, 11, 480, 55, 42, 2, 0xC6)
+        result = diagnostics.decode_trace(data)
+        self.assertEqual(len(result['events']), 23)
+        self.assertEqual(result['usb_timeline_recovery']['decision'],
+                         dict(time_us_wrapped=0, retained_pcm_frames=4800, due_frames=3552,
+                              already_dropped_frames=11, trim_credit_frames=480,
+                              last_accepted_submit_age_ms=55, queued_packet_age_ms=42,
+                              packet_state='waiting_for_grant', game_phase=6, game_requested=True,
+                              adjusting=True))
+        data[508:511] = bytes((254, 255, 0))
+        decision = diagnostics.decode_trace(data)['usb_timeline_recovery']['decision']
+        self.assertEqual(decision['last_accepted_submit_age_ms'], 254)
+        self.assertIsNone(decision['queued_packet_age_ms'])
+        data[2] = 24
+        with self.assertRaises(RuntimeError):
+            diagnostics.decode_trace(data)
+        data[3] = 0  # Old firmware can legitimately fill all 24 slots.
+        self.assertEqual(len(diagnostics.decode_trace(data)['events']), 24)
+
     def test_profiling_restores_game_mode_after_capture_failure(self):
         original = dict(game_requested=True, audio_flags=10,
                         trace=dict(stats=dict(ble_scan_requested=1)))

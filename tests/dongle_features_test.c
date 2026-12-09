@@ -94,6 +94,17 @@ uint8_t dongle_playback_configure(uint8_t codec,uint8_t mode,uint32_t bitrate) {
     assert(codec==3 && mode==1 && bitrate==174000);profile_writes++;return result;
 }
 uint8_t dongle_playback_game_mode(bool enabled) {assert(enabled);game_writes++;return result;}
+static unsigned restart_writes, restart_reads;
+uint8_t dongle_playback_restart_audio(bool start, uint32_t request_id, uint8_t out[8]) {
+    assert(request_id == UINT32_C(0xa1b2c3d4));
+    if (start) ++restart_writes;
+    else ++restart_reads;
+    if (result != DONGLE_ACCEPTED) return result;
+    const uint8_t status[] = {1, start ? 1 : 4, 2, 0};
+    memcpy(out, status, sizeof(status));
+    dongle_put32(out + sizeof(status), request_id);
+    return result;
+}
 uint16_t dongle_playback_status(uint8_t *out,uint16_t cap) {
     if(cap<20)return 0;
     memset(out,0,20);out[0]=1;return 20;
@@ -302,5 +313,19 @@ int main(void) {
     assert(dongle_features_request(1,info,1,info,8,&n)==0 && n==6 && info[0]==1 &&
         info[1]==AIRPODS_DONGLE_VERSION_MAJOR && info[2]==AIRPODS_DONGLE_VERSION_MINOR &&
         (info[3]|info[4]<<8)==AIRPODS_DONGLE_VERSION_PATCH && info[5]==AIRPODS_DONGLE_VARIANT);
+    uint8_t restart[8] = {DONGLE_FEATURE_RESTART_AUDIO, 1, 0xd4, 0xc3, 0xb2, 0xa1};
+    assert(dongle_features_request(1,restart,6,out,64,&n)==7 && !n);
+    assert(dongle_features_request(0,restart,5,out,64,&n)==1 && !n);
+    assert(dongle_features_request(0,restart,6,out,7,&n)==1 && !n);
+    restart[1]=2;
+    assert(dongle_features_request(0,restart,6,out,64,&n)==1 && !n && !restart_writes);
+    restart[1]=0;
+    result=DONGLE_BUSY;
+    assert(dongle_features_request(0,restart,6,out,64,&n)==2 && !n && restart_reads==1);
+    result=DONGLE_ACCEPTED;
+    assert(dongle_features_request(0,restart,6,out,64,&n)==0 && n==8 && out[1]==4 && out[2]==2);
+    restart[1]=1;
+    assert(dongle_features_request(0,restart,6,restart,sizeof(restart),&n)==0 && n==8);
+    assert(restart_writes==1 && restart_reads==2 && restart[1]==1 && dongle_u32(restart+4)==UINT32_C(0xa1b2c3d4));
     puts("typed features: validation, exact integer values, aliased buffers, bounded responses and result mapping passed");
 }

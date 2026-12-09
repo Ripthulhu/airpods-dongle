@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "playback_eld.h"
+#include "playback_game_target.h"
 #include "../tinyusb/dongle_protocol_spec.h"
 
 typedef struct { uint8_t codec, rate_mode; uint32_t bitrate; } playback_options_t;
@@ -87,10 +88,16 @@ enum { GAME_HANDOFF_NONE, GAME_HANDOFF_RETURNED, GAME_HANDOFF_RESTORE, GAME_HAND
 typedef struct {
     bool requested, changed, failed, restore_failed, active;
     bool waiting_tx, waiting_report, low_latency_confirmed, restore_admitting, initial_normal;
+    bool low_sent, repairing_receiver;
     uint8_t phase, handoff;
     uint16_t target;
     uint32_t active_since, sent_since, tx_revision, report_revision, usb_start_revision;
 } playback_game_t;
+static inline uint16_t playback_game_transport_budget_ms(const playback_game_t *s) {
+    if (s->low_sent) return PLAYBACK_GAME_TRANSPORT_BUDGET_MS;
+    if (!s->changed) return 150u;
+    return s->target == PLAYBACK_GAME_TARGET_MS ? PLAYBACK_GAME_TRANSPORT_BUDGET_MS : s->target;
+}
 // One post-priming USB check; TX/report/adjustment remain in playback_game_t.
 typedef struct {
     uint32_t session, usb_revision, tx_revision, since;
@@ -123,9 +130,9 @@ static inline void playback_game_queued(playback_game_t *s, uint16_t target,
     s->initial_normal=target==150 && !s->requested && !s->changed && !s->target;
     s->restore_admitting=false;
     s->target=target; s->changed=true; s->waiting_tx=true; s->waiting_report=false;
-    if (target!=60) s->low_latency_confirmed=false;
+    if (target!=PLAYBACK_GAME_TARGET_MS) s->low_latency_confirmed=false;
     s->sent_since=now; s->tx_revision=tx_revision;
-    s->phase=target==60 ? GAME_PENDING : GAME_RESTORING;
+    s->phase=target==PLAYBACK_GAME_TARGET_MS ? GAME_PENDING : GAME_RESTORING;
 }
 static inline void playback_game_observe_send(playback_game_t *s, uint32_t now,
                                                uint32_t tx_revision, uint16_t last,
@@ -133,14 +140,30 @@ static inline void playback_game_observe_send(playback_game_t *s, uint32_t now,
     if (!s->waiting_tx || tx_revision==s->tx_revision || last!=s->target) return;
     s->waiting_tx=false; s->waiting_report=true; s->sent_since=now;
     s->report_revision=report_revision;
-    s->phase=s->target==60 ? GAME_SENT : GAME_RESTORING;
+    if (last==PLAYBACK_GAME_TARGET_MS) s->low_sent=true;
+    s->phase=s->target==PLAYBACK_GAME_TARGET_MS ? GAME_SENT : GAME_RESTORING;
 }
 static inline void playback_game_session_lost(playback_game_t *s) {
+    if (s->low_sent || (s->waiting_tx && s->target==PLAYBACK_GAME_TARGET_MS)) {
+        // Only a low target actually sent on the old link can survive loss of that link.
+        *s=(playback_game_t){.requested=s->requested,.changed=s->low_sent,.low_sent=s->low_sent,
+            .repairing_receiver=s->low_sent,
+            .phase=s->low_sent ? GAME_RESTORING : s->requested ? GAME_PENDING : GAME_OFF};
+        return;
+    }
     s->handoff=GAME_HANDOFF_NONE;
     s->low_latency_confirmed=s->restore_admitting=false;
     s->waiting_tx=s->waiting_report=false;
     if (s->changed) s->phase=GAME_RESTORING;
     else { s->target=0; s->phase=s->requested ? GAME_PENDING : GAME_OFF; }
+}
+static inline bool playback_game_fresh_report(const playback_game_t *s, uint32_t revision,
+                                              uint16_t delay, uint32_t arrival) {
+    if (!s->waiting_report || revision==s->report_revision || !delay || delay==UINT16_MAX ||
+        (uint32_t)(arrival-s->sent_since)>=2000u) return false;
+    // The buds report their current delay in tenths of a millisecond. It may
+    // differ from the requested buffer, but a >500 ms correction is implausible.
+    return delay <= (s->target+500u)*10u;
 }
 static inline uint16_t playback_game_queue_restore(playback_game_t *s, uint32_t now) {
     s->phase=GAME_RESTORING;
@@ -152,21 +175,28 @@ static inline uint16_t playback_game_queue_restore(playback_game_t *s, uint32_t 
     s->phase=GAME_FAILED;
     return 0;
 }
-// Returns a bounded 60/150-ms command; transport acceptance is recorded separately.
+// Selects the configured Game Mode target or normal buffering; transport acceptance is recorded separately.
 static inline uint16_t playback_game_step(playback_game_t *s, bool available,
                                            bool eligible, bool active, uint32_t now,
-                                           uint32_t report_revision, uint16_t delay) {
+                                           bool fresh_report) {
     if (active && !s->active) s->active_since=now;
     s->active=active;
-    if (s->waiting_report && (uint32_t)(now-s->sent_since)<2000 &&
-        report_revision!=s->report_revision && delay && delay!=UINT16_MAX) {
+    if (fresh_report) {
         s->waiting_report=false;
-        s->low_latency_confirmed=s->target==60;
+        s->low_latency_confirmed=s->target==PLAYBACK_GAME_TARGET_MS;
         if (s->target==150) {
-            s->changed=false;
+            s->changed=s->low_sent=false;
             // Keep an enable failure visible only while the user still wants Game Mode.
-            if (!s->requested) s->failed=false;
+            if (!s->requested) {
+                s->failed=false;
+                s->handoff=GAME_HANDOFF_NONE;
+            }
             s->phase=s->failed ? GAME_FAILED : s->requested ? GAME_PENDING : GAME_OFF;
+            if (s->repairing_receiver) {
+                s->repairing_receiver=false;
+                s->active=false;
+                return 0;
+            }
         } else s->phase=GAME_CONFIRMED;
     }
     if ((s->waiting_tx || s->waiting_report) && (uint32_t)(now-s->sent_since)>=2000) {
@@ -178,7 +208,7 @@ static inline uint16_t playback_game_step(playback_game_t *s, bool available,
     if (s->changed && (!s->requested || !active || !eligible || s->failed || s->phase==GAME_RESTORING)) {
         if (s->restore_failed) return 0;
         // A queued/uncertain target must be restored even when capture cancels it.
-        if (s->target==60) s->waiting_tx=s->waiting_report=false;
+        if (s->target==PLAYBACK_GAME_TARGET_MS) s->waiting_tx=s->waiting_report=false;
         s->phase=GAME_RESTORING;
         return available && !s->waiting_tx && !s->waiting_report ? playback_game_queue_restore(s,now) : 0;
     }
@@ -192,6 +222,6 @@ static inline uint16_t playback_game_step(playback_game_t *s, bool available,
     }
     if (!eligible) { s->phase=GAME_UNSUPPORTED; return 0; }
     s->phase=GAME_PENDING;
-    return available && active && (uint32_t)(now-s->active_since)>=500 ? 60 : 0;
+    return available && active && (uint32_t)(now-s->active_since)>=500 ? PLAYBACK_GAME_TARGET_MS : 0;
 }
 #endif

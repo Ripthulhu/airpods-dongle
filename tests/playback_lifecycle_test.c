@@ -3,6 +3,9 @@
 #include "../src/btstack/a2dp_priority.h"
 #include <stdio.h>
 #include <string.h>
+static void playback_restart_channel_changed(void) {}
+static bool playback_restart_pending(void) {return false;}
+static bool playback_restart_signal(unsigned signal,bool local,bool accepted) {(void)signal;(void)local;(void)accepted;return false;}
 #include "../src/btstack/playback_options.h"
 #include "../src/btstack/playback_adjust.h"
 #include "../src/btstack/playback_continuity.h"
@@ -44,8 +47,11 @@ void bt_hci_priority_transition(enum priority_reason reason) {
 }
 static uint8_t address[6], profile_peer[6], game_peer[6], connected_address[6];
 static uint8_t cur_active_device[6];
+static struct { struct { uint16_t l2cap_media_cid; } *local_stream_endpoint; } sc;
 static uint8_t cur_codec, cur_capability;
 static uint32_t now, profile_since, game_session, delay_revision, actual_bitrate;
+// This fixture delivers each synthetic report immediately before polling.
+#define delay_arrived_ms now
 static uint32_t reconnect_since, reconnect_delay = 1000;
 static uint16_t reported_delay, aaceld_frame_sequence;
 static struct { bool baseline; } rtp_source_wait;
@@ -153,6 +159,8 @@ static uint32_t aacp_control_session(void) { return control_session; }
 static uint32_t aacp_receive_buffer_serial(void) { return buffer_serial; }
 static uint16_t aacp_receive_buffer_last(void) { return buffer_target; }
 static bool aacp_control_ready(void) { return game_ready; }
+static bool bt_hci_selected_bond(const uint8_t peer[6]) {return !memcmp(peer,address,6);}
+static bool aacp_secure_control_peer(const uint8_t peer[6]) {return game_ready && !memcmp(peer,address,6);}
 static bool aacp_model_known(void) {return model_known;}
 static bool playback_game_eligible(void) { return game_eligible; }
 static uint8_t aacp_receive_buffer(uint16_t target) {
@@ -226,7 +234,6 @@ void avdtp_source_establish_stream(void);
 static void bt_hci_airpods_flush_timeout(bool enabled) {(void)enabled;}
 #include "playback_lifecycle.inc"
 #define UNUSED(x) (void)(x)
-static struct { struct { uint16_t l2cap_media_cid; } *local_stream_endpoint; } sc;
 static uint16_t avdtp_subevent_streaming_connection_established_get_avdtp_cid(const uint8_t *p) {
     return (uint16_t)p[3] | (uint16_t)p[4] << 8;
 }
@@ -283,6 +290,19 @@ static void media_failure_fixture(void) {
     playback_idle_phase=PLAYBACK_RUNNING;
     playback_game=(playback_game_t){0};game_ready=game_eligible=false;
     connects=disconnects=avrcp_schedules=0;reconnect_delay=1000;
+}
+
+static void receiver_repair_follows_selected_pair(void) {
+    media_failure_fixture();
+    memcpy(game_peer,address,6);game_session=control_session;
+    playback_game=(playback_game_t){.low_sent=true,.changed=true,.restore_failed=true,
+        .requested=true,.target=150,.phase=GAME_FAILED};
+    media_established(70,address,0,14);
+    assert(playback_game.repairing_receiver && !playback_game.restore_failed);
+    // Both pair slots can have an ACL. Selecting a different pair discards the old obligation.
+    address[5]^=1;dongle_playback_poll();
+    assert(playback_game.requested && !playback_game.changed && !playback_game.repairing_receiver);
+    assert(!playback_game.waiting_tx && !playback_game.waiting_report);
 }
 
 static void startup_rejection_cannot_leave_connected_but_silent_output(void) {
@@ -518,7 +538,9 @@ static void game_receipts_follow_actual_send(void) {
         playback_game=(playback_game_t){0};
         profile_pending=profile_reconnect=a2dp_connect_pending=false;
         a2dp_is_connected_flag=true;
-        game_ready=game_eligible=is_usb_streaming=true; media_tracker.streaming=false;
+        // The relay prepares the target while suspended, including deferred control sends.
+        game_ready=game_eligible=phone_opened=true;
+        is_usb_streaming=media_tracker.streaming=false;
         memcpy(game_peer,address,6); game_session=1;
         buffer_serial=delay_revision=0; reported_delay=1500; buffer_result=0;
         send_synchronously=synchronous!=0; now=100;
@@ -553,6 +575,7 @@ static void game_receipts_follow_actual_send(void) {
     buffer_result=0; dongle_playback_poll();
     assert(playback_game.phase==GAME_SENT);
     // A fresh live report starts a bounded rate adjustment, without a reconnect.
+    phone_opened=false;is_usb_streaming=true;
     playback_game=(playback_game_t){0}; media_tracker.streaming=true;
     playback_game_request(&playback_game,true);
     now+=10000; dongle_playback_poll(); now+=500; dongle_playback_poll();
@@ -622,9 +645,13 @@ static void standalone_boot_waits_for_explicit_connect_in_normal_mode(void) {
     assert(!playback_game.changed && !playback_game.waiting_report && playback_game.phase==GAME_OFF);
     assert(dongle_playback_game_mode(true)==DONGLE_ACCEPTED);
     now+=500;dongle_playback_poll();
+    assert(!playback_game.changed && !playback_game.waiting_report && buffer_target==150);
+    is_usb_streaming=media_tracker.streaming=true;dongle_playback_poll();
+    now+=500;dongle_playback_poll();
     assert(playback_game.waiting_report && buffer_target==60);
     ++delay_revision; reported_delay=600; ++now; dongle_playback_poll();
     assert(playback_game.phase==GAME_CONFIRMED);
+    is_usb_streaming=media_tracker.streaming=false;
 }
 static void game_waits_for_encoder_warmup(void) {
     playback_game=(playback_game_t){0};playback_game_request(&playback_game,true);
@@ -772,6 +799,8 @@ static void microphone_prepares_normal_buffer_and_binds_repair(bool call) {
     dongle_playback_poll(); assert(buffer_target==150 && playback_game.waiting_report);
     assert(playback_game.requested && !dongle_playback_mic_ready());
     uint32_t sent=playback_game.sent_since;
+    ++delay_revision; reported_delay=7000; now=sent+300; dongle_playback_poll();
+    assert(playback_game.waiting_report && !dongle_playback_mic_ready());
     ++delay_revision; reported_delay=1500; now=sent+499; dongle_playback_poll();
     assert(!dongle_playback_mic_ready());
     ++now; dongle_playback_poll(); assert(dongle_playback_mic_ready());
@@ -1105,5 +1134,6 @@ int main(int argc,char **argv) {
     handover_release_preserves_pairing_and_requires_a_current_intent();
     handover_restores_game_mode_only_on_its_original_owner();
     reconnect_policy_is_verified_and_respects_manual_release();
+    receiver_repair_follows_selected_pair();
     puts("playback lifecycle: passive boot, bounded explicit reconnect, unchanged incoming/profile recovery and Pair cancellation passed");
 }

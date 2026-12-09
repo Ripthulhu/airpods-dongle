@@ -58,6 +58,7 @@ CAPABILITIES = {
     'usb_host_volume_authority': 128,
     'active_audio_runtime_update': 256,
     'explicit_routing_handover': 512,
+    'airpods_update_transport': 1024,
 }
 COMPONENTS = {'left': 1, 'right': 2, 'case': 4}
 LISTENING_MODES = {'unknown': 0, 'off': 1, 'anc': 2, 'transparency': 3, 'adaptive': 4}
@@ -141,6 +142,8 @@ FEATURES = {
     'reconnect_policy': 23,
     'read_firmware_version': 24,
     'diagnostic_a2dp_priority': 25,
+    'airpods_update_transport': 26,
+    'restart_audio': 27,
 }
 SETTINGS_LEASE_ACTIONS = {'acquire': 0, 'renew': 1, 'release': 2}
 RECONNECT_POLICIES = {'manual': 0, 'automatic': 1}
@@ -153,6 +156,7 @@ CACHED_REPORTS = {
     'ear_state': 5,
     'settings_snapshot': 6,
     'equalizer': 7,
+    'case_information': 8,
 }
 CACHED_REPORT_ENVELOPE_FIELDS = {'age_milliseconds': (0, 4), 'revision': (4, 4)}
 INPUT_OWNERSHIPS = {'idle': 0, 'usb': 1, 'phone': 2}
@@ -179,6 +183,25 @@ LAYOUTS = {
         'groups': {},
         'flag_groups': (),
         'constants': {'maximum_enabled': 1},
+    },
+    'restart_audio': {
+        'size': 6,
+        'request': True,
+        'fields': {'feature': (0, 1), 'action': (1, 1), 'request_id': (2, 4)},
+        'signed': (),
+        'groups': {'action': {'query': 0, 'start': 1}},
+        'flag_groups': (),
+        'constants': {},
+    },
+    'restart_audio_status': {
+        'size': 8,
+        'request': False,
+        'version': 1,
+        'fields': {'version': (0, 1), 'phase': (1, 1), 'source': (2, 1), 'reserved': (3, 1), 'request_id': (4, 4)},
+        'signed': (),
+        'groups': {'phase': {'idle': 0, 'waiting_suspend': 1, 'waiting_start': 2, 'priming': 3, 'submitted': 4, 'cancelled': 5, 'unconfirmed': 6}},
+        'flag_groups': (),
+        'constants': {},
     },
     'audio_profile': {
         'size': 20,
@@ -257,6 +280,8 @@ AACP_OPCODES = {
     'ear_state': 6,
     'control_command': 9,
     'device_metadata': 29,
+    'case_information_request': 34,
+    'case_information_report': 35,
     'key_report': 49,
     'pme': 83,
     'equalizer': 99,

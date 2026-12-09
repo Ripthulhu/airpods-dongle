@@ -40,7 +40,7 @@ void l2cap_disconnect(uint16_t cid) { last_closed = cid; closes++; }
 void l2cap_request_can_send_now_event(uint16_t cid) { assert(cid != 0); }
 uint16_t l2cap_get_remote_mtu_for_local_cid(uint16_t cid) { assert(cid == att_cid); return remote_mtu; }
 uint8_t l2cap_send(uint16_t cid, uint8_t *p, uint16_t n) {
-    assert(cid == att_cid && n > 0 && p == tx); sends++; return send_error;
+    assert(cid == att_cid && n > 0 && p == storage.att.tx); sends++; return send_error;
 }
 static void event(uint8_t event, uint16_t cid) {
     uint8_t p[] = {event, 2, (uint8_t)cid, (uint8_t)(cid >> 8)};
@@ -74,7 +74,12 @@ int main(void) {
     assert(!dongle_att_request(read, sizeof(read)) && connects == 0);
     ready = true;
     assert(!dongle_att_request((uint8_t[]){0x52,0,0,1}, 4));
+    uint8_t *update_space=dongle_att_acquire_update_storage();
+    assert(update_space && !dongle_att_request(read,sizeof(read)));
+    memset(update_space,0x3c,2*DONGLE_ATT_MAX);
+    dongle_att_release_update_storage();
     begin();
+    assert(!dongle_att_acquire_update_storage());
     assert(!dongle_att_request(read, sizeof(read)));
     reply((uint8_t[]){0x1b,1,0,8}, 4);
     assert(dongle_att_take(out, sizeof(out), &length) == DONGLE_ATT_WAIT);

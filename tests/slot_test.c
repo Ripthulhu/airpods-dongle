@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <assert.h>
+#include <setjmp.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include "../src/diagnostic_report.h"
 #include "../src/slot_storage.c"
 
 uint8_t legacy_flash[PICO_FLASH_SIZE_BYTES];
@@ -49,7 +52,68 @@ static void expect_mac(bool left, const uint8_t expected[6]) {
     else read_slot2_mac(mac);
     assert(memcmp(mac, expected, 6) == 0);
 }
+typedef struct { uint32_t terminal_generation; } bootsel_request_t;
+static jmp_buf entered_bootrom;
+static unsigned usb_ticks, radio_stops, storage_messages, report_replies;
+static void cyw43_arch_deinit(void) { ++radio_stops; }
+static void tinyusb_task(void) { assert(radio_stops == 1); ++usb_ticks; }
+static uint32_t debug_cdc_terminal_generation(void) { return usb_ticks >= 10 ? 7 : 6; }
+static bool debug_cdc_terminal_connected(void) { return usb_ticks >= 10; }
+static bool debug_cdc_output_pending(void) { return usb_ticks < 15; }
+static bool debug_cdc_report_ready(void) { return usb_ticks == 20; }
+static int report_write(const char *format, ...) {
+    va_list args;
+    char row[128];
+    va_start(args, format);
+    vsnprintf(row, sizeof(row), format, args);
+    va_end(args);
+    assert(strstr(row, "USB recovery"));
+    ++report_replies;
+    return 0;
+}
+static void debug_cdc_report_poll(bool (*emit)(char, unsigned, diagnostic_write_t)) {
+    assert(emit('t', 0, report_write));
+}
+static uint32_t get_absolute_time(void) { return usb_ticks; }
+static uint32_t to_ms_since_boot(uint32_t time) { return time; }
+static void sleep_ms(unsigned ms) { assert(ms == 1 && usb_ticks < 30); }
+static bool bootsel_request_poll(bootsel_request_t *state, uint32_t now) {
+    state->terminal_generation = debug_cdc_terminal_generation();
+    return now == 25;
+}
+static void bootsel_enter_if_current(uint32_t generation) {
+    assert(generation == 7 && usb_ticks == 25);
+    longjmp(entered_bootrom, 1);
+}
+static int storage_status(const char *line) {
+    assert(strstr(line, "USB recovery") && !debug_cdc_output_pending());
+    ++storage_messages;
+    return 0;
+}
+#define puts storage_status
+#include "main_pairing_storage.inc"
+#undef puts
+static void test_storage_recovery(void) {
+    reset();
+    require_pairing_storage(); // Healthy empty store starts normally.
+    assert(!usb_ticks && !radio_stops && !stores);
+    for (unsigned bad = 0; bad < 2; ++bad) {
+        reset();
+        length = 14; value[0] = bad ? 1 : 2; value[1] = bad ? 3 : 1;
+        memcpy(value+2, first, 6); memcpy(value+8, second, 6);
+        uint8_t before[sizeof(value)];
+        memcpy(before, value, sizeof(value));
+        usb_ticks = radio_stops = storage_messages = report_replies = 0;
+        if (!setjmp(entered_bootrom)) {
+            require_pairing_storage();
+            assert(false); // Invalid records must never fall through to radio startup.
+        }
+        assert(radio_stops == 1 && storage_messages == 1 && report_replies == 1 && !stores);
+        assert(!memcmp(before, value, sizeof(value)));
+    }
+}
 int main(void) {
+    test_storage_recovery();
     const uint8_t empty[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     reset();
     assert(read_uint8_last_flash() == 1 && stores == 0);

@@ -96,6 +96,7 @@ pub mod control {
         pub const USB_HOST_VOLUME_AUTHORITY: u16 = 128;
         pub const ACTIVE_AUDIO_RUNTIME_UPDATE: u16 = 256;
         pub const EXPLICIT_ROUTING_HANDOVER: u16 = 512;
+        pub const AIRPODS_UPDATE_TRANSPORT: u16 = 1024;
     }
 
     pub mod listening_mode {
@@ -221,6 +222,8 @@ pub mod feature {
     pub const RECONNECT_POLICY: u8 = 23;
     pub const READ_FIRMWARE_VERSION: u8 = 24;
     pub const DIAGNOSTIC_A2DP_PRIORITY: u8 = 25;
+    pub const AIRPODS_UPDATE_TRANSPORT: u8 = 26;
+    pub const RESTART_AUDIO: u8 = 27;
 }
 
 pub mod settings_lease_action {
@@ -247,6 +250,7 @@ pub mod cached_slot {
     pub const EAR_STATE: u8 = 5;
     pub const SETTINGS_SNAPSHOT: u8 = 6;
     pub const EQUALIZER: u8 = 7;
+    pub const CASE_INFORMATION: u8 = 8;
 }
 
 pub mod input_ownership {
@@ -458,6 +462,46 @@ pub mod set_game_mode {
     pub const ENABLED_OFFSET: usize = 1;
     pub const ENABLED_SIZE: usize = 1;
     pub const MAXIMUM_ENABLED: u8 = 1;
+}
+
+pub mod restart_audio {
+    pub const REQUEST_SIZE: usize = 6;
+    pub const FEATURE_OFFSET: usize = 0;
+    pub const FEATURE_SIZE: usize = 1;
+    pub const ACTION_OFFSET: usize = 1;
+    pub const ACTION_SIZE: usize = 1;
+    pub const REQUEST_ID_OFFSET: usize = 2;
+    pub const REQUEST_ID_SIZE: usize = 4;
+    pub mod action {
+        pub const QUERY: u8 = 0;
+        pub const START: u8 = 1;
+    }
+
+}
+
+pub mod restart_audio_status {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 8;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const PHASE_OFFSET: usize = 1;
+    pub const PHASE_SIZE: usize = 1;
+    pub const SOURCE_OFFSET: usize = 2;
+    pub const SOURCE_SIZE: usize = 1;
+    pub const RESERVED_OFFSET: usize = 3;
+    pub const RESERVED_SIZE: usize = 1;
+    pub const REQUEST_ID_OFFSET: usize = 4;
+    pub const REQUEST_ID_SIZE: usize = 4;
+    pub mod phase {
+        pub const IDLE: u8 = 0;
+        pub const WAITING_SUSPEND: u8 = 1;
+        pub const WAITING_START: u8 = 2;
+        pub const PRIMING: u8 = 3;
+        pub const SUBMITTED: u8 = 4;
+        pub const CANCELLED: u8 = 5;
+        pub const UNCONFIRMED: u8 = 6;
+    }
+
 }
 
 pub mod audio_profile {

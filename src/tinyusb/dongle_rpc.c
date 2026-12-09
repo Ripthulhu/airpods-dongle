@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "dongle_rpc.h"
+#include "airpods_update.h"
 #include "dongle_protocol.h"
 #include "dongle_control.h"
 #include "dongle_features.h"
@@ -46,10 +47,15 @@ static void fail(unsigned client, uint8_t why) {
     c->dirty=true;
 }
 bool dongle_rpc_busy(void) {
-    if(lease_owner>=0)return true;
+    if(lease_owner>=0 || airpods_update_active())return true;
     for (unsigned i=0;i<DONGLE_CLIENT_COUNT;i++)
         if (clients[i].phase==ASSEMBLING || clients[i].phase==RUNNING) return true;
     return false;
+}
+bool dongle_rpc_usb_current(uint32_t generation) {
+    const rpc_client_t *c=&clients[DONGLE_CLIENT_USB];
+    return c->online && c->seen_epoch==c->epoch && c->target==generation &&
+           dongle_control_client_generation(DONGLE_CLIENT_USB)==generation;
 }
 static bool lease_current(uint32_t now) {
     return lease_owner>=0 && clients[lease_owner].online &&
@@ -130,13 +136,22 @@ static void handle(unsigned client,const uint8_t *p,uint32_t now) {
     if (op==DONGLE_RPC_OPERATION_COMMIT_TRANSACTION && seq==c->sequence && !size && !offset && !length) {
         if(c->phase!=ASSEMBLING)return;
         if(c->received!=c->total){fail(client,MALFORMED);return;}
-        if(transport_owner>=0){fail(client,BUSY);return;}
+        bool update_request=c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST &&
+                            c->payload[0]==DONGLE_FEATURE_AIRPODS_UPDATE_TRANSPORT;
+        bool update_probe=update_request && c->total==2 && c->payload[1]==0;
+        if(transport_owner>=0 && !update_probe){fail(client,BUSY);return;}
+        bool version_read=c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST &&
+                          c->payload[0]==DONGLE_FEATURE_READ_FIRMWARE_VERSION;
+        if ((update_request && !update_probe && lease_owner>=0) || (airpods_update_active() && !update_request &&
+            !version_read && c->operation!=DONGLE_RPC_OPERATION_READ_CACHED_REPORT)) {fail(client,BUSY);return;}
         if(c->operation==DONGLE_RPC_OPERATION_SEND_ATT_REQUEST || c->operation==DONGLE_RPC_OPERATION_SEND_AACP_PACKET){
             if(lease_owner!=(int)client || !lease_current(now)){fail(client,lease_owner<0?STALE:BUSY);return;}
             lease_touched=now;
         }else if(c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST && lease_owner>=0 &&
             (c->payload[0]==DONGLE_FEATURE_WRITE_SETTING || c->payload[0]==DONGLE_FEATURE_CONFIGURE_AUDIO_PROFILE ||
              c->payload[0]==DONGLE_FEATURE_SET_GAME_MODE || c->payload[0]==DONGLE_FEATURE_REQUEST_ROUTING_HANDOVER ||
+             (c->payload[0]==DONGLE_FEATURE_RESTART_AUDIO && c->total==DONGLE_RESTART_AUDIO_REQUEST_SIZE &&
+              c->payload[DONGLE_RESTART_AUDIO_OFFSET_ACTION]==DONGLE_RESTART_AUDIO_ACTION_START) ||
              (c->payload[0]==DONGLE_FEATURE_RECONNECT_POLICY && c->total>1))){fail(client,BUSY);return;}
         if(c->operation!=DONGLE_RPC_OPERATION_READ_CACHED_REPORT && c->operation!=DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST &&
             (usb_mic_requested() || aacp_mic_active())){fail(client,BUSY);return;}
@@ -148,15 +163,19 @@ static void handle(unsigned client,const uint8_t *p,uint32_t now) {
             transport_owner=(int)client;
             if(!aacp_research_send(c->payload,c->total))fail(client,TRANSPORT);
         }else if(c->operation==DONGLE_RPC_OPERATION_READ_CACHED_REPORT && c->total==1 &&
-            c->payload[0]>=DONGLE_CACHED_REPORT_MODEL_METADATA && c->payload[0]<=DONGLE_CACHED_REPORT_EQUALIZER){
+            c->payload[0]>=DONGLE_CACHED_REPORT_MODEL_METADATA && c->payload[0]<=DONGLE_CACHED_REPORT_CASE_INFORMATION){
             c->total=aacp_research_cached(c->payload[0],c->payload,sizeof(c->payload));
             c->phase=COMPLETE; c->page=0;
         }else if(c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST){
             uint16_t count=0;
             bool setting=c->payload[0]==DONGLE_FEATURE_WRITE_SETTING;
             if(setting)transport_owner=(int)client;
-            uint8_t result=c->payload[0]==DONGLE_FEATURE_SETTINGS_WORKFLOW_LEASE ? lease_request(client,c->payload,c->total,c->payload,&count,now) :
-                dongle_features_request((uint8_t)client,c->payload,c->total,c->payload,sizeof(c->payload),&count);
+            uint8_t result;
+            if (update_request)
+                result=airpods_update_request((uint8_t)client,false,c->payload,c->total,c->payload,sizeof(c->payload),&count);
+            else if (c->payload[0]==DONGLE_FEATURE_SETTINGS_WORKFLOW_LEASE)
+                result=lease_request(client,c->payload,c->total,c->payload,&count,now);
+            else result=dongle_features_request((uint8_t)client,c->payload,c->total,c->payload,sizeof(c->payload),&count);
             if(result)fail(client,result);
             else if(!setting){c->total=count;c->phase=COMPLETE;c->page=0;}
         }else fail(client,UNSUPPORTED);
@@ -179,6 +198,7 @@ static void handle(unsigned client,const uint8_t *p,uint32_t now) {
     memcpy(c->payload+offset,payload,length);c->received+=length;c->touched=now;c->dirty=true;
 }
 void dongle_rpc_poll(void) {
+    airpods_update_poll();
     uint32_t now=btstack_run_loop_get_time_ms();
     if(lease_owner>=0 && !lease_current(now)){
         unsigned owner=(unsigned)lease_owner;

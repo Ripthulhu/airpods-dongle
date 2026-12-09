@@ -195,6 +195,10 @@
    return usb_mic_request_wanted(&mic_request);
  }
 
+ uint32_t usb_mic_request_generation(void) {
+   return atomic_load_explicit(&mic_request.desired, memory_order_acquire);
+ }
+
  bool usb_host_active(void) {
    return usb_audio_available() && atomic_load_explicit(&usb_host_available, memory_order_acquire);
  }

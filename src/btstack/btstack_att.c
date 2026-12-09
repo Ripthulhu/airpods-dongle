@@ -11,7 +11,11 @@
 #define ATT_PSM 0x001f
 #define ATT_TIMEOUT_MS 3000u
 static uint16_t att_cid, tx_length, rx_length;
-static uint8_t tx[DONGLE_ATT_MAX], rx[DONGLE_ATT_MAX];
+static union {
+    struct { uint8_t tx[DONGLE_ATT_MAX], rx[DONGLE_ATT_MAX]; } att;
+    uint8_t update[2 * DONGLE_ATT_MAX];
+} storage;
+static bool updating;
 static bd_addr_t peer;
 static uint32_t session, started;
 static bool opened, pending, sent;
@@ -32,6 +36,14 @@ static void fail(void) {
 }
 void dongle_att_cancel(void) { close_channel(); result = DONGLE_ATT_WAIT; }
 
+uint8_t *dongle_att_acquire_update_storage(void) {
+    if (updating || pending || result != DONGLE_ATT_WAIT) return NULL;
+    close_channel();
+    updating = true;
+    return storage.update;
+}
+void dongle_att_release_update_storage(void) { updating = false; }
+
 static bool same_peer(void) {
     bd_addr_t address;
     return aacp_control_session() == session && aacp_control_address(address) &&
@@ -51,13 +63,13 @@ static bool valid_request(const uint8_t *p, uint16_t n) {
 }
 bool dongle_att_request(const uint8_t *p, uint16_t n) {
     dongle_att_poll();
-    if (pending || result != DONGLE_ATT_WAIT || !valid_request(p, n)) return false;
+    if (updating || pending || result != DONGLE_ATT_WAIT || !valid_request(p, n)) return false;
     bd_addr_t address;
     if (!aacp_control_address(address)) return false;
     if (att_cid && (!same_peer() || memcmp(peer, address, sizeof(peer)))) close_channel();
     memcpy(peer, address, sizeof(peer));
     session = aacp_control_session();
-    memcpy(tx, p, n);
+    memcpy(storage.att.tx, p, n);
     tx_length = n;
     rx_length = 0;
     pending = true;
@@ -85,13 +97,14 @@ dongle_att_result_t dongle_att_take(uint8_t *out, uint16_t capacity, uint16_t *l
             result = DONGLE_ATT_WAIT;
             return DONGLE_ATT_FAILED;
         }
-        memcpy(out, rx, rx_length);
+        memcpy(out, storage.att.rx, rx_length);
         if (length) *length = rx_length;
     }
     if (value != DONGLE_ATT_WAIT) { result = DONGLE_ATT_WAIT; rx_length = 0; }
     return value;
 }
 static bool matches_response(const uint8_t *p, uint16_t n) {
+    const uint8_t *tx = storage.att.tx;
     if (n == 5 && p[0] == 1 && p[1] == tx[0]) return true;
     switch (tx[0]) {
         case 0x06: return p[0] == 0x07;
@@ -102,6 +115,7 @@ static bool matches_response(const uint8_t *p, uint16_t n) {
     }
 }
 static bool guarded_write_ready(void) {
+    const uint8_t *tx = storage.att.tx;
     // The host's confirmed self-check request is a one-byte ASCII '1' Write
     // Request. Recheck at the radio boundary, including after send retries.
     if (tx_length != 4 || tx[0] != 0x12 || tx[3] != '1') return true;
@@ -119,7 +133,7 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *p, uint16_t 
         if (!same_peer() || n == 0 || n > DONGLE_ATT_MAX) { fail(); return; }
         if (n >= 3 && p[0] == 0x1b && little_endian_read_16(p, 1)) return;
         if (!pending || !sent || !matches_response(p, n)) { fail(); return; }
-        memcpy(rx, p, n);
+        memcpy(storage.att.rx, p, n);
         rx_length = n;
         pending = false;
         result = DONGLE_ATT_DONE;
@@ -149,12 +163,12 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *p, uint16_t 
                 (uint32_t)(btstack_run_loop_get_time_ms()-started)>=ATT_TIMEOUT_MS ||
                 tx_length > l2cap_get_remote_mtu_for_local_cid(att_cid) ||
                 !guarded_write_ready()) { fail(); return; }
-            if (l2cap_send(att_cid, tx, tx_length) != ERROR_CODE_SUCCESS) {
+            if (l2cap_send(att_cid, storage.att.tx, tx_length) != ERROR_CODE_SUCCESS) {
                 l2cap_request_can_send_now_event(att_cid);
                 return;
             }
             sent = true;
-            if (tx[0] == 0x52) { pending = false; result = DONGLE_ATT_DONE; }
+            if (storage.att.tx[0] == 0x52) { pending = false; result = DONGLE_ATT_DONE; }
             break;
         case L2CAP_EVENT_CHANNEL_CLOSED:
             if (n >= 4 && att_cid && l2cap_event_channel_closed_get_local_cid(p) == att_cid) {

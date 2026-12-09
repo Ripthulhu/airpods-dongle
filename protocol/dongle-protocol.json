@@ -72,7 +72,8 @@
         {"name": "battery_observation_flags", "value": 64},
         {"name": "usb_host_volume_authority", "value": 128},
         {"name": "active_audio_runtime_update", "value": 256},
-        {"name": "explicit_routing_handover", "value": 512}
+        {"name": "explicit_routing_handover", "value": 512},
+        {"name": "airpods_update_transport", "value": 1024}
       ],
       "battery_unknown": 255,
       "age_unknown": 4294967295,
@@ -203,7 +204,9 @@
     {"name": "reserved_output_continuity", "value": 22, "reserved": true},
     {"name": "reconnect_policy", "value": 23, "request_size": [1, 2]},
     {"name": "read_firmware_version", "value": 24, "request_size": 1},
-    {"name": "diagnostic_a2dp_priority", "value": 25, "request_size": 1, "clients": ["usb"]}
+    {"name": "diagnostic_a2dp_priority", "value": 25, "request_size": 1, "clients": ["usb"]},
+    {"name": "airpods_update_transport", "value": 26, "clients": ["usb"]},
+    {"name": "restart_audio", "value": 27, "request_size": 6, "clients": ["usb"]}
   ],
   "settings_snapshot_selectors": [{"name": "legacy", "request": [2]}, {"name": "extended", "request": [2, 1], "selector": 1}],
   "reconnect_policies": [{"name": "manual", "value": 0}, {"name": "automatic", "value": 1}],
@@ -215,7 +218,8 @@
     {"name": "pme", "value": 4},
     {"name": "ear_state", "value": 5},
     {"name": "settings_snapshot", "value": 6, "age_revision_envelope": false},
-    {"name": "equalizer", "value": 7}
+    {"name": "equalizer", "value": 7},
+    {"name": "case_information", "value": 8}
   ],
   "settings_snapshot": {
     "version": 1,
@@ -313,6 +317,8 @@
       {"name": "ear_state", "value": 6},
       {"name": "control_command", "value": 9},
       {"name": "device_metadata", "value": 29},
+      {"name": "case_information_request", "value": 34},
+      {"name": "case_information_report", "value": 35},
       {"name": "key_report", "value": 49},
       {"name": "pme", "value": 83},
       {"name": "equalizer", "value": 99}
@@ -320,7 +326,7 @@
     "opcode_offset": 4,
     "control_value_offset": 7,
     "controls": [
-      {"name": "receive_buffer", "value": 11, "comment": "Game Mode receive buffer, milliseconds 60 or 150"},
+      {"name": "receive_buffer", "value": 11, "comment": "AirPods receive buffer target in milliseconds; 15 or 60 for Game Mode and 150 for normal playback"},
       {"name": "hearing_aid", "value": 44},
       {"name": "hearing_assistance_gate", "value": 51}
     ],
@@ -409,6 +415,36 @@
         {"name": "enabled", "offset": 1, "size": 1}
       ],
       "constants": [{"name": "maximum_enabled", "value": 1}]
+    },
+    {
+      "name": "restart_audio",
+      "comment": "Feature 27 request. Restart the owned AAC-ELD output or read a prior request by its nonzero ID.",
+      "feature": "restart_audio",
+      "request_size": 6,
+      "fields": [
+        {"name": "feature", "offset": 0, "size": 1},
+        {"name": "action", "offset": 1, "size": 1},
+        {"name": "request_id", "offset": 2, "size": 4}
+      ],
+      "groups": [{"name": "action", "values": [{"name": "query", "value": 0}, {"name": "start", "value": 1}]}]
+    },
+    {
+      "name": "restart_audio_status",
+      "comment": "Status for the named restart request. Submitted means the first new program packet was accepted by the stack.",
+      "version": 1,
+      "size": 8,
+      "fields": [
+        {"name": "version", "offset": 0, "size": 1},
+        {"name": "phase", "offset": 1, "size": 1},
+        {"name": "source", "offset": 2, "size": 1},
+        {"name": "reserved", "offset": 3, "size": 1},
+        {"name": "request_id", "offset": 4, "size": 4}
+      ],
+      "groups": [{"name": "phase", "values": [
+        {"name": "idle", "value": 0}, {"name": "waiting_suspend", "value": 1},
+        {"name": "waiting_start", "value": 2}, {"name": "priming", "value": 3},
+        {"name": "submitted", "value": 4}, {"name": "cancelled", "value": 5},
+        {"name": "unconfirmed", "value": 6}]}]
     },
     {
       "name": "audio_profile",

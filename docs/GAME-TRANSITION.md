@@ -1,5 +1,44 @@
 # USB Game Mode transitions
 
+## 15 ms receiver target
+
+The default Pico 2 W build requests a 15 ms AirPods receiver target in Game
+Mode and caps motion requests at 50 Hz when head tracking is enabled. It waits for a new delay
+report after writing the target. If that report is above 15 ms, the sender
+continues at 10 ms per packet and leaves the drain to the AirPods. Below-target
+reports use the existing bounded refill. Off still requests 150 ms. The Pico's
+20 ms USB queue target and its 60 ms transport recovery budget are separate.
+
+On an owned USB start with Game Mode enabled, the Pico starts AAC-ELD and
+waits for 500 ms of warm streaming before requesting the low target. An
+accepted AVDTP Suspend retires the previous delay report. If the buds had
+already received the low target, the Pico restores 150 ms on the resumed
+stream and waits for a new report before requesting Game Mode. A player pause
+that leaves AVDTP running retains the confirmed target. Bluetooth relay still
+prepares its target while suspended.
+
+On an automatic phone-to-PC return, the PC can start USB playback before it
+asks the AirPods to restore 150 ms. It confirms the write on that live stream.
+If Game Mode is enabled, the subsequent low-target request keeps the handoff's
+bounded refill and retry behavior.
+
+During ordinary stereo playback with the microphone closed and normal buffering
+confirmed, the Pico can temporarily keep one extra 480-frame audio unit while
+waiting for a Bluetooth send grant. This uses the existing PCM ring and requires
+an accepted send within the preceding 80 ms. The steady USB reserve stays at
+960 frames. A longer stall still invokes stream recovery.
+
+One Pixel 10 Pro XL trial on AirPods firmware 9B47 measured 46.6 fresh poses
+per second with a 15 ms target and a 50 Hz accessory request. That trial used
+the phone controller's low-latency scheduling. The Pico uses its existing .0076
+A2DP priority and requires its own measurement of pose rate, audio continuity
+and end-to-end delay. For a local 60 ms and 30 Hz comparison, configure with
+`-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=OFF`.
+
+In the native USB pipeline fixture, restoring a modeled receiver from 15 ms
+to 150 ms took about 1.2 seconds across two jittered USB runs. The modeled
+receiver stayed fed and the test observed continuous AAC-ELD timestamps.
+
 ## Fixed-PCM packet pacing
 
 Starting with 0.1.74, the release uses fixed-PCM packet pacing for USB AAC-ELD
@@ -7,8 +46,8 @@ and [explicit USB feedback](#asynchronous-usb-playback) through the host's USB
 Audio Class 2 driver.
 
 During a live USB AAC-ELD switch, each packet carries 480 stereo frames at
-the original pitch. A temporary 11 ms interval drains the AirPods' buffer and
-accumulates PCM in the Pico. Switching Off sends a packet every 9 ms to rebuild
+the original pitch. With the 60 ms target, a temporary 11 ms interval drains
+the AirPods' buffer and accumulates PCM in the Pico. Switching Off can send a packet every 9 ms to rebuild
 normal buffering. Each accepted packet advances the media timestamp by 480.
 Both paths return to the ordinary 10 ms cadence.
 

@@ -475,7 +475,7 @@ static void trace_and_reports_remain_passive(void) {
  while(bt_volume_trace_take(row))++rows;
  assert(total>0 && rows>0 && rows<=VOLUME_TRACE_EVENTS && rows<=total);
  volume_sync_t saved=sink_volume;uint8_t state[sizeof(usb_volume_relay)];memcpy(state,&usb_volume_relay,sizeof(state));
- bt_volume_report();assert(!memcmp(&saved,&sink_volume,sizeof(saved)) && !memcmp(state,&usb_volume_relay,sizeof(state)));
+ bt_volume_report(printf,0);bt_volume_report(printf,1);assert(!memcmp(&saved,&sink_volume,sizeof(saved)) && !memcmp(state,&usb_volume_relay,sizeof(state)));
  assert_native_volume();
 }
 int main(void) {

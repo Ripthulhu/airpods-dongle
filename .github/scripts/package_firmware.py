@@ -17,13 +17,15 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIGURATION = {"PICO_BOARD": "pico2_w", "CMAKE_BUILD_TYPE": "Release", "AIRPODS_USB_FLOAT": "ON",
                  "AIRPODS_HEAD_TRACKING": "ON", "AIRPODS_MIC_QUEUE_TIMING": "OFF",
                  "AIRPODS_PIXEL_PACKET_PACING": "ON", "AIRPODS_USB_EXPLICIT_FEEDBACK": "ON",
+                 "AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL": "ON",
                  "AIRPODS_EXPERIMENTAL_RADIO0076": "ON", "AIRPODS_ENABLE_BLUETOOTH_CALLS": "OFF",
                  "AACELD_CBR_BANDWIDTH": "20000"}
 FIRMWARE = {"airpods_dongle.uf2", "airpods_dongle.bin", "airpods_dongle.elf", "airpods_dongle.elf.map", "memory-check.json"}
 PAYLOADS = FIRMWARE | {"COMMIT.txt", "COMPILER.txt", "BUILD.json", "SOURCES.json", "source.tar.gz", "airpods-cli.zip", "THIRD-PARTY-NOTICES.txt"}
 # The CLI ZIP: airpods.py and every module it imports, plus its documentation and licences.
 CLI_FILES = ("tools/airpods.py", "tools/audio_diagnostics.py", "tools/airpods_att.py", "tools/airpods_hearing.py",
-             "tools/dongle_protocol.py", "docs/CLI.md", "LICENSE", "LICENSE.Apache-2.0")
+             "tools/airpods_catalog.py", "tools/airpods_update.py", "tools/airpods_update_usb.py", "tools/airpods_uarp.py",
+             "tools/dongle_protocol.py", "docs/CLI.md", "docs/USB-CONTROL.md", "LICENSE", "LICENSE.Apache-2.0")
 SDK_NOTICES = ("LICENSE.TXT", "src/rp2_common/cmsis/stub/CMSIS/LICENSE.txt", "src/rp2_common/pico_printf/LICENSE",
                "src/rp2_common/pico_btstack/LICENSE.RP", "lib/btstack/LICENSE", "lib/tinyusb/LICENSE",
                "lib/cyw43-driver/LICENSE", "lib/cyw43-driver/LICENSE.RP")
@@ -89,6 +91,12 @@ def validate_images(uf2, binary):
             not any(data[len(binary):]), "UF2 payload does not match BIN")
 
 
+def validate_source_identity(binary, commit):
+    stamps = re.findall(rb"APDG_SOURCE:([0-9a-f]{40}|unverified):GAME_MS:(15|60)\x00", binary)
+    target = b"15" if CONFIGURATION["AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL"] == "ON" else b"60"
+    require(stamps == [(commit.encode("ascii"), target)], "Firmware was not built from this clean commit and Game Mode configuration")
+
+
 def validate_memory(directory):
     memory = json.loads((directory / "memory-check.json").read_text())
     require(memory.get("passed") is True and memory.get("hardware_tested") is False, "Offline memory gate did not pass")
@@ -127,6 +135,7 @@ def package(root, build, sdk):
             Path(cache["PICO_SDK_PATH"]).resolve() == sdk.resolve(), "CMake build belongs to a different source/SDK")
     sources = json.loads((root / "SOURCES.json").read_text())
     require(git(sdk, "rev-parse", "HEAD") == sources["pico_sdk"]["revision"], "SDK revision differs from pinned source")
+    validate_source_identity((build / "airpods_dongle.bin").read_bytes(), commit)
     output = build / "artifact"
     output.mkdir(exist_ok=True)
     require(not any(output.iterdir()) and not output.is_symlink(), "Refusing to overwrite an existing artifact directory")
@@ -144,7 +153,7 @@ def package(root, build, sdk):
     with zipfile.ZipFile(output / "airpods-cli.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name in CLI_FILES:
             archive.writestr(zipfile.ZipInfo("airpods-cli/" + name), (root / name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
-        archive.writestr(zipfile.ZipInfo("airpods-cli/README.md"), "# AirPods command line\n\nPython 3.10+, no extra packages. From this directory run `python tools/airpods.py help`. See docs/CLI.md.\n")
+        archive.writestr(zipfile.ZipInfo("airpods-cli/README.md"), "# AirPods command line\n\nRequires Python 3.10+. From this directory run `python tools/airpods.py help`. AirPods firmware installation also needs pyserial. See docs/CLI.md.\n")
         archive.writestr(zipfile.ZipInfo("airpods-cli/COMMIT.txt"), commit + "\n")
     frozen = json.loads((root / "src/radio0076/frozen.json").read_text())
     require(all(digest(root / "src/radio0076" / name) == value for name, value in frozen.items()), "Frozen radio inputs changed")
@@ -178,6 +187,7 @@ def validate_package(directory, commit, release_version):
             "Release source/version does not match the build")
     require(receipt["configuration"] == CONFIGURATION and receipt["hardware_tested"] is False, "Unexpected release configuration")
     require(receipt["files"] == {key: value for key, value in hashes.items() if key != "BUILD.json"}, "Build receipt does not bind complete payload")
+    validate_source_identity((directory / "airpods_dongle.bin").read_bytes(), commit)
     validate_memory(directory)
     return {name: (digest(directory / name), (directory / name).stat().st_size) for name in PAYLOADS | {"SHA256SUMS"}}
 
@@ -190,7 +200,8 @@ def self_test():
         (root / "CMakeCache.txt").write_text("PICO_BOARD:STRING=pico2_w\nAIRPODS_USB_FLOAT:BOOL=ON\n")
         assert cache_values(root / "CMakeCache.txt")["PICO_BOARD"] == "pico2_w"
         assert release_configuration(CONFIGURATION) == CONFIGURATION
-        for key in ("AIRPODS_MIC_QUEUE_TIMING", "AIRPODS_PIXEL_PACKET_PACING", "AIRPODS_USB_EXPLICIT_FEEDBACK"):
+        for key in ("AIRPODS_MIC_QUEUE_TIMING", "AIRPODS_PIXEL_PACKET_PACING", "AIRPODS_USB_EXPLICIT_FEEDBACK",
+                    "AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL"):
             opposite = "OFF" if CONFIGURATION[key] == "ON" else "ON"
             for value in (None, opposite):
                 cache = dict(CONFIGURATION)
@@ -204,7 +215,8 @@ def self_test():
                     pass
                 else:
                     raise AssertionError(f"Unverified release option accepted: {key}={value}")
-        binary = b"firmware fixture"
+        commit = "a" * 40
+        binary = b"firmware fixture\x00APDG_SOURCE:" + commit.encode("ascii") + b":GAME_MS:15\x00"
         block = bytearray(512)
         struct.pack_into("<8I", block, 0, 0x0a324655, 0x9e5d5157, 0x2000, 0x10000000, 256, 0, 1, 0xe48bff59)
         block[32:32 + len(binary)] = binary
@@ -221,7 +233,6 @@ def self_test():
                 raise AssertionError("Unsafe UF2 accepted")
         (root / "CMakeLists.txt").unlink()
         (root / "CMakeCache.txt").unlink()
-        commit = "a" * 40
         for name in PAYLOADS:
             (root / name).write_bytes(b"release fixture")
         (root / "airpods_dongle.uf2").write_bytes(block)
@@ -239,6 +250,30 @@ def self_test():
             (root / "SHA256SUMS").write_text("".join(f"{digest(root / name)}  {name}\n" for name in sorted(PAYLOADS)))
         seal()
         assert len(validate_package(root, commit, "0.1.62")) == 13
+        # A fresh package manifest must not legitimize an old binary from another HEAD.
+        source_b = "b" * 40
+        (root / "COMMIT.txt").write_text(source_b + "\n")
+        receipt = json.loads((root / "BUILD.json").read_text())
+        receipt["commit"] = source_b
+        receipt["files"]["COMMIT.txt"] = digest(root / "COMMIT.txt")
+        (root / "BUILD.json").write_text(json.dumps(receipt))
+        (root / "SHA256SUMS").write_text("".join(f"{digest(root / name)}  {name}\n" for name in sorted(PAYLOADS)))
+        try:
+            validate_package(root, source_b, "0.1.62")
+        except ValueError as error:
+            assert "was not built from this clean commit" in str(error)
+        else:
+            raise AssertionError("Stale firmware relabeled for a new checkout")
+        (root / "COMMIT.txt").write_text(commit + "\n")
+        seal()
+        for stale_build in (binary.replace(b":GAME_MS:15", b":GAME_MS:60"),
+                            binary.replace(commit.encode("ascii"), b"unverified")):
+            try:
+                validate_source_identity(stale_build, commit)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("An unverified or 60 ms build passed release admission")
         for wrong in ({**memory, "usb_explicit_feedback": False},
                       {k: v for k, v in memory.items() if k != "usb_explicit_feedback"}):
             (root / "memory-check.json").write_text(json.dumps(wrong))

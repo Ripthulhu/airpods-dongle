@@ -95,6 +95,7 @@ internal object DongleControlProtocol {
             const val USB_HOST_VOLUME_AUTHORITY = 128
             const val ACTIVE_AUDIO_RUNTIME_UPDATE = 256
             const val EXPLICIT_ROUTING_HANDOVER = 512
+            const val AIRPODS_UPDATE_TRANSPORT = 1024
         }
 
         const val BATTERY_UNKNOWN = 255
@@ -254,6 +255,10 @@ internal object DongleControlProtocol {
         const val READ_FIRMWARE_VERSION = 24
         /** Accepted only from the USB client. */
         const val DIAGNOSTIC_A2DP_PRIORITY = 25
+        /** Accepted only from the USB client. */
+        const val AIRPODS_UPDATE_TRANSPORT = 26
+        /** Accepted only from the USB client. */
+        const val RESTART_AUDIO = 27
     }
 
     object SettingsLeaseAction {
@@ -280,6 +285,7 @@ internal object DongleControlProtocol {
         const val EAR_STATE = 5
         const val SETTINGS_SNAPSHOT = 6
         const val EQUALIZER = 7
+        const val CASE_INFORMATION = 8
     }
 
     object InputOwnership {
@@ -502,6 +508,48 @@ internal object DongleControlProtocol {
         const val FEATURE_OFFSET = 0
         const val ENABLED_OFFSET = 1
         const val MAXIMUM_ENABLED = 1
+    }
+
+    /**
+     * Feature 27 request. Restart the owned AAC-ELD output or read a prior request by its nonzero
+     * ID.
+     */
+    object RestartAudio {
+        const val REQUEST_SIZE = 6
+        const val FEATURE_OFFSET = 0
+        const val ACTION_OFFSET = 1
+        const val REQUEST_ID_OFFSET = 2
+        const val REQUEST_ID_SIZE = 4
+
+        object Action {
+            const val QUERY = 0
+            const val START = 1
+        }
+    }
+
+    /**
+     * Status for the named restart request. Submitted means the first new program packet was
+     * accepted by the stack.
+     */
+    object RestartAudioStatus {
+        const val SIZE = 8
+        const val VERSION = 1
+        const val VERSION_OFFSET = 0
+        const val PHASE_OFFSET = 1
+        const val SOURCE_OFFSET = 2
+        const val RESERVED_OFFSET = 3
+        const val REQUEST_ID_OFFSET = 4
+        const val REQUEST_ID_SIZE = 4
+
+        object Phase {
+            const val IDLE = 0
+            const val WAITING_SUSPEND = 1
+            const val WAITING_START = 2
+            const val PRIMING = 3
+            const val SUBMITTED = 4
+            const val CANCELLED = 5
+            const val UNCONFIRMED = 6
+        }
     }
 
     /**
