@@ -71,7 +71,8 @@ static void queued(uint8_t client) {
     const uint8_t setting[]={1,0x0d,2,0,0,0};
     command(client,7,setting,sizeof(setting));command(client,6,NULL,0);
     assert(clients[client].phase==RUNNING && transport_owner==client);
-    assert(aacp_tx_count==1 && aacp_tx_queue[aacp_tx_head].data==setting_tx);
+    aacp_pkt_t packet=aacp_tx_get(aacp_tx_head);
+    assert(aacp_tx_count==1 && packet.data==setting_tx && packet.len==sizeof(setting_tx));
 }
 int main(void) {
     for(uint8_t client=0;client<DONGLE_CLIENT_COUNT;++client){
