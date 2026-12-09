@@ -1,17 +1,43 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
+static void *test_rx_calloc(size_t count, size_t size);
+static void test_rx_free(void *allocation);
+#define calloc test_rx_calloc
+#define free test_rx_free
 #include "../src/tinyusb/airpods_update.c"
+#undef calloc
+#undef free
 
 static const uint8_t address[6]={1,2,3,4,5,6};
 static uint32_t now=10,session=71,gen=19;
 static uint16_t mtu=1691,out_len;
 static unsigned schedules,submissions;
 static bool bonded=true,busy,other_host_active,owned,refuse,disconnect_during_send;
+static bool allocation_fails, att_unavailable;
+static void *live_rx;
+static unsigned allocation_attempts,allocations,frees,acquisitions,releases;
 static bool cdc_connected, via_cdc;
 static uint32_t cdc_generation;
 static uint8_t tx_store[1024],request[512],out[512],expected[1024];
 static unsigned expected_len;
+static void *test_rx_calloc(size_t count, size_t size) {
+    assert(count==UARP_RX_BYTES && size==1 && owned && !airpods_update_active() && !live_rx);
+    ++allocation_attempts;
+    if (allocation_fails) return NULL;
+    live_rx=calloc(count,size);
+    assert(live_rx);
+    ++allocations;
+    return live_rx;
+}
+static void test_rx_free(void *allocation) {
+    // Retirement is visible before releasing storage; a late callback cannot read it.
+    assert(allocation && allocation==live_rx && owned && !airpods_update_active() && !update.rx);
+    free(allocation);
+    live_rx=NULL;
+    ++frees;
+}
 uint32_t btstack_run_loop_get_time_ms(void) {return now;}
 uint32_t aacp_control_session(void) {return session;}
 bool aacp_control_address(uint8_t p[6]) {memcpy(p,address,6);return bonded;}
@@ -24,8 +50,14 @@ uint32_t debug_cdc_terminal_generation(void) {return cdc_generation;}
 bool debug_cdc_arm_update(uint32_t token,uint32_t *epoch) {
     assert(token && owned);if(!cdc_connected)return false;*epoch=cdc_generation;return true;
 }
-uint8_t *dongle_att_acquire_update_storage(void) {if(owned)return NULL;owned=true;return tx_store;}
-void dongle_att_release_update_storage(void) {assert(owned); owned=false;}
+uint8_t *dongle_att_acquire_update_storage(void) {
+    if(owned || att_unavailable)return NULL;
+    owned=true;++acquisitions;return tx_store;
+}
+void dongle_att_release_update_storage(void) {
+    assert(owned && !live_rx && !update.rx && !airpods_update_active());
+    owned=false;++releases;
+}
 void aacp_update_schedule(void) {++schedules;}
 bool aacp_update_submit(uint8_t *p,uint16_t n) {
     assert(owned && n==expected_len && !memcmp(expected,p,n));
@@ -46,7 +78,7 @@ static uint32_t start(void) {
     assert(!open_request() && out_len==10 && out[0]==1 && get_le16(out+5)==1024 &&
            get_le16(out+7)==1024 && out[9]==8);
     uint32_t token=dongle_u32(out+1);
-    assert(token && owned);
+    assert(token && owned && live_rx==update.rx && airpods_update_active());
     dongle_put32(request+2,token);return token;
 }
 static void frame(uint8_t *p,uint16_t n,bool downstream) {
@@ -77,6 +109,51 @@ static void check_received(uint32_t seq,uint8_t *p,uint16_t n) {
     dongle_put32(request+6,seq+1);assert(command(UARP_ACK,10)==DONGLE_RPC_ERROR_STALE);
     dongle_put32(request+6,seq);assert(!command(UARP_ACK,10) && !command(UARP_ACK,10));
 }
+static void test_rx_allocation_lifetime(void) {
+    assert(!live_rx && !airpods_update_active() && allocations==frees && acquisitions==releases);
+    unsigned attempts=allocation_attempts;
+    att_unavailable=true;
+    assert(open_request()==DONGLE_RPC_ERROR_BUSY && !owned && !live_rx);
+    att_unavailable=false;
+    assert(allocation_attempts==attempts);
+
+    uint32_t previous_token=update.token,previous_counter=token_counter;
+    uint8_t previous_fault=update.fault;
+    unsigned prior_acquisitions=acquisitions,prior_frees=frees;
+    allocation_fails=true;
+    assert(open_request()==DONGLE_RPC_ERROR_BUSY && !out_len && !owned && !live_rx && !airpods_update_active());
+    allocation_fails=false;
+    assert(allocation_attempts==attempts+1 && acquisitions==prior_acquisitions+1 && acquisitions==releases);
+    assert(frees==prior_frees && update.token==previous_token && token_counter==previous_counter && update.fault==previous_fault);
+
+    uint8_t packet[32];frame(packet,sizeof(packet),false);
+    for(unsigned i=0;i<32;++i) {
+        uint32_t token=start();
+        assert(!update.count && !update.used && !update.rx_ack);
+        airpods_update_receive(packet,sizeof(packet));
+        assert(update.count==1 && update.used==sizeof(packet));
+        assert(!command(UARP_CLOSE,6) && !owned && !live_rx && allocations==frees && acquisitions==releases);
+        unsigned released=frees;
+        airpods_update_cancel();airpods_update_poll();airpods_update_receive(packet,sizeof(packet));
+        assert(!airpods_update_can_send() && frees==released && !live_rx);
+        dongle_put32(request+2,token);
+        assert(command(UARP_STATUS,6)==DONGLE_RPC_ERROR_STALE && frees==released);
+    }
+
+    uint32_t token=start();void *retained=live_rx;unsigned released=frees;
+    airpods_update_receive(packet,sizeof(packet));
+    dongle_put32(request+2,token+1u);
+    assert(command(UARP_CLOSE,6)==DONGLE_RPC_ERROR_STALE);
+    dongle_put32(request+2,token);
+    via_cdc=true;
+    assert(command(UARP_STATUS,6)==DONGLE_RPC_ERROR_BUSY);
+    assert(command(UARP_CLOSE,6)==DONGLE_RPC_ERROR_UNSUPPORTED);
+    via_cdc=false;
+    assert(command(UARP_READ,11)==DONGLE_RPC_ERROR_MALFORMED);
+    assert(owned && airpods_update_active() && live_rx==retained && frees==released);
+    check_received(1,packet,sizeof(packet));
+    assert(!command(UARP_CLOSE,6) && !live_rx && allocations==frees && acquisitions==releases);
+}
 int main(void) {
     assert(!command(0,2) && out_len==5 && dongle_u32(out+1)==session && !owned);
     assert(airpods_update_request(1,false,request,2,out,sizeof(out),&out_len)==DONGLE_RPC_ERROR_UNSUPPORTED);
@@ -86,6 +163,8 @@ int main(void) {
     assert(open_request()==DONGLE_RPC_ERROR_BUSY && !owned);
     assert(!command(0,2) && out_len==5 && dongle_u32(out+1)==session);
     other_host_active=false;
+    assert(!allocation_attempts && !owned);
+    test_rx_allocation_lifetime();
     uint32_t original=start();
     assert(open_request()==DONGLE_RPC_ERROR_BUSY);
     dongle_put32(request+2,original);
@@ -142,6 +221,7 @@ int main(void) {
     via_cdc=true;assert(!command(UARP_STATUS,6) && command(UARP_CLOSE,6)==DONGLE_RPC_ERROR_UNSUPPORTED);
     stage(1);++cdc_generation;
     assert(!airpods_update_can_send() && !owned && submissions==2);
+    assert(!live_rx && !update.rx && allocations==frees && acquisitions==releases);
     puts("UARP transport: pinned peer, retry, wrapped FIFO, ACK, MTU, role/session loss, lease and nested framing passed");
     return 0;
 }

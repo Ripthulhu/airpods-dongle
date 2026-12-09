@@ -7,21 +7,21 @@
 #include "../btstack/btstack_att.h"
 #include "../btstack/btstack_avdtp_source.h"
 #include "btstack_run_loop.h"
+#include <stdlib.h>
 
 enum { UARP_TX_BYTES = DONGLE_ATT_MAX * 2, UARP_RX_BYTES = 1024, UARP_RX_DEPTH = 8 };
 enum { UARP_OPEN = 1, UARP_STATUS, UARP_SEND, UARP_READ, UARP_ACK, UARP_CLOSE, UARP_ARM_CDC };
 enum { UARP_LEASE_MS = 5000, UARP_SEND_TIMEOUT_MS = 3000, UARP_MAX_SESSION_MS = 3600000 };
 static uint32_t token_counter;
 static struct {
-    uint8_t *tx;
-    uint32_t token, generation, channel_session, finalized, staged, rx_ack, started, touched, staged_at;
+    uint8_t *tx, *rx;
+    uint32_t token, generation, channel_session, finalized, staged, rx_ack, started, touched, staged_at, cdc_epoch;
     uint16_t total, filled, max_tx, rx_sizes[UARP_RX_DEPTH], read_at, used;
-    uint32_t cdc_epoch;
     uint8_t peer[6], head, count, fault;
     bool cdc_armed;
-    uint8_t rx[UARP_RX_BYTES];
 } update;
-_Static_assert(sizeof(update) + sizeof(token_counter) <= 1200, "Updater must fit the measured audio RAM margin");
+// Keep the full RX capacity only while an idle-audio update session owns it.
+_Static_assert(sizeof(update) + sizeof(token_counter) <= 128, "Inactive updater state must stay small");
 
 static uint16_t get_le16(const uint8_t *p) { return p[0] | ((uint16_t)p[1] << 8); }
 static uint16_t get_be16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
@@ -40,8 +40,10 @@ bool airpods_update_active(void) { return update.tx != NULL; }
 static bool update_audio_busy(void) { return dongle_audio_busy() || aacp_other_host_audio_active(); }
 static void stop(uint8_t reason) {
     if (!update.tx) return;
-    update.tx = NULL;
+    uint8_t *rx = update.rx;
+    update.tx = update.rx = NULL;
     update.fault = reason;
+    free(rx);
     dongle_att_release_update_storage();
 }
 void airpods_update_cancel(void) { stop(DONGLE_RPC_ERROR_STALE); }
@@ -67,8 +69,13 @@ static uint8_t open_session(const uint8_t *p, uint16_t n, uint8_t *out, uint16_t
     if (mtu < 14) return DONGLE_RPC_ERROR_UNSUPPORTED;
     uint8_t *tx = dongle_att_acquire_update_storage();
     if (!tx) return DONGLE_RPC_ERROR_BUSY;
+    uint8_t *rx = calloc(UARP_RX_BYTES, sizeof(*rx));
+    if (!rx) {
+        dongle_att_release_update_storage();
+        return DONGLE_RPC_ERROR_BUSY;
+    }
     memset(&update,0,sizeof(update));
-    update.tx = tx;
+    update.rx = rx;
     update.max_tx = mtu < UARP_TX_BYTES ? mtu : UARP_TX_BYTES;
     update.token = token_counter = next_number(token_counter);
     update.generation = gen;
@@ -77,6 +84,7 @@ static uint8_t open_session(const uint8_t *p, uint16_t n, uint8_t *out, uint16_t
     memcpy(update.peer,p+3,6);
     out[0]=1; dongle_put32(out+1,update.token); put_le16(out+5,update.max_tx);
     put_le16(out+7,UARP_RX_BYTES); out[9]=UARP_RX_DEPTH; *len=10;
+    update.tx = tx; // Publish ownership only after both buffers and metadata exist.
     return 0;
 }
 static uint8_t send_chunk(const uint8_t *p, uint16_t n) {

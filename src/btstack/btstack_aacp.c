@@ -165,7 +165,21 @@ typedef struct {
 #define AACP_MIC_QUIET_MS 500
 #define AACP_MIC_DRAIN_MS 2000
 #define AACP_MIC_PREPARE_TIMEOUT_MS 1000
-static aacp_pkt_t aacp_tx_queue[AACP_TX_QUEUE_LEN];
+// Separate arrays avoid the two padding bytes in every 32-bit queue entry.
+// Keep all eight slots and full 16-bit lengths, with naturally aligned pointers.
+static struct {
+    const uint8_t *data[AACP_TX_QUEUE_LEN];
+    uint16_t len[AACP_TX_QUEUE_LEN];
+} aacp_tx_queue;
+_Static_assert(sizeof(aacp_tx_queue)==AACP_TX_QUEUE_LEN*(sizeof(const uint8_t *)+sizeof(uint16_t)),
+               "The command queue must not retain per-entry padding");
+static aacp_pkt_t aacp_tx_get(unsigned slot) {
+    return (aacp_pkt_t){aacp_tx_queue.data[slot],aacp_tx_queue.len[slot]};
+}
+static void aacp_tx_set(unsigned slot, aacp_pkt_t packet) {
+    aacp_tx_queue.data[slot]=packet.data;
+    aacp_tx_queue.len[slot]=packet.len;
+}
 static uint8_t aacp_tx_head, aacp_tx_count;
 static uint8_t research_tx[512];
 static uint32_t research_since;
@@ -485,7 +499,7 @@ static bool aacp_tx_enqueue(const uint8_t *data, uint16_t len) {
     if (aacp_cid == 0 || !aacp_connected || aacp_tx_count == AACP_TX_QUEUE_LEN)
         return false;
     uint8_t slot = (uint8_t)((aacp_tx_head + aacp_tx_count) % AACP_TX_QUEUE_LEN);
-    aacp_tx_queue[slot] = (aacp_pkt_t){ data, len };
+    aacp_tx_set(slot,(aacp_pkt_t){ data, len });
     if (aacp_tx_count++ == 0) aacp_tx_since_ms = btstack_run_loop_get_time_ms();
     l2cap_request_can_send_now_event(aacp_cid);
     return true;
@@ -505,7 +519,7 @@ static bool aacp_startup_enqueue(bool legacy) {
         aacp_tx_count>AACP_TX_QUEUE_LEN-count-2u) return false;
     if (!aacp_tx_count) aacp_tx_since_ms=btstack_run_loop_get_time_ms();
     for (unsigned i=0;i<count;++i)
-        aacp_tx_queue[(aacp_tx_head+aacp_tx_count+i)%AACP_TX_QUEUE_LEN]=packets[i];
+        aacp_tx_set((aacp_tx_head+aacp_tx_count+i)%AACP_TX_QUEUE_LEN,packets[i]);
     aacp_tx_count=(uint8_t)(aacp_tx_count+count);
     if (legacy) { aacp_init_retried=true; aacp_init_sent=false; }
     l2cap_request_can_send_now_event(aacp_cid);
@@ -517,9 +531,9 @@ static void routing_cancel(void) {
     bud_activity.collecting=bud_activity.local_none=bud_activity.claiming=false;
     unsigned kept = 0;
     for (unsigned i = 0; i < aacp_tx_count; ++i) {
-        aacp_pkt_t packet = aacp_tx_queue[(aacp_tx_head + i) % AACP_TX_QUEUE_LEN];
+        aacp_pkt_t packet = aacp_tx_get((aacp_tx_head + i) % AACP_TX_QUEUE_LEN);
         if (packet.data != routing.tx)
-            aacp_tx_queue[(aacp_tx_head + kept++) % AACP_TX_QUEUE_LEN] = packet;
+            aacp_tx_set((aacp_tx_head + kept++) % AACP_TX_QUEUE_LEN,packet);
     }
     aacp_tx_count = (uint8_t)kept;
     routing.pending = routing.queued = routing.confirmed = false;
@@ -530,9 +544,9 @@ static void routing_cancel(void) {
 void aacp_receive_buffer_cancel(void) {
     unsigned kept = 0;
     for (unsigned i = 0; i < aacp_tx_count; ++i) {
-        aacp_pkt_t packet = aacp_tx_queue[(aacp_tx_head + i) % AACP_TX_QUEUE_LEN];
+        aacp_pkt_t packet = aacp_tx_get((aacp_tx_head + i) % AACP_TX_QUEUE_LEN);
         if (packet.data != receive_buffer_tx)
-            aacp_tx_queue[(aacp_tx_head + kept++) % AACP_TX_QUEUE_LEN] = packet;
+            aacp_tx_set((aacp_tx_head + kept++) % AACP_TX_QUEUE_LEN,packet);
     }
     aacp_tx_count = (uint8_t)kept;
 }
@@ -991,7 +1005,7 @@ uint8_t aacp_receive_buffer(uint16_t milliseconds) {
     if ((milliseconds==PLAYBACK_GAME_TARGET_MS && (aacp_mic_requested() || aacp_mic_active())) ||
         aacp_tx_count>=AACP_TX_QUEUE_LEN-2) return DONGLE_BUSY;
     for (unsigned i=0;i<aacp_tx_count;++i)
-        if (aacp_tx_queue[(aacp_tx_head+i)%AACP_TX_QUEUE_LEN].data==receive_buffer_tx) return DONGLE_BUSY;
+        if (aacp_tx_get((aacp_tx_head+i)%AACP_TX_QUEUE_LEN).data==receive_buffer_tx) return DONGLE_BUSY;
     if (l2cap_get_remote_mtu_for_local_cid(aacp_cid)<sizeof(receive_buffer_tx)) return DONGLE_UNSUPPORTED;
     memcpy(receive_buffer_tx,AACP_CONTROL_COMMAND_HEADER,AACP_CONTROL_COMMAND_HEADER_SIZE);
     receive_buffer_tx[AACP_CONTROL_COMMAND_OFFSET_IDENTIFIER]=AACP_CONTROL_RECEIVE_BUFFER;
@@ -1054,9 +1068,9 @@ uint8_t aacp_setting_write(uint8_t id, uint32_t value) {
 void aacp_setting_cancel(void) {
     unsigned kept=0;
     for (unsigned i=0;i<aacp_tx_count;++i) {
-        aacp_pkt_t packet=aacp_tx_queue[(aacp_tx_head+i)%AACP_TX_QUEUE_LEN];
+        aacp_pkt_t packet=aacp_tx_get((aacp_tx_head+i)%AACP_TX_QUEUE_LEN);
         if (packet.data==setting_tx) continue;
-        aacp_tx_queue[(aacp_tx_head+kept++)%AACP_TX_QUEUE_LEN]=packet;
+        aacp_tx_set((aacp_tx_head+kept++)%AACP_TX_QUEUE_LEN,packet);
     }
     aacp_tx_count=(uint8_t)kept;
     setting_pending=false;
@@ -1080,7 +1094,7 @@ bool aacp_control_anc(uint8_t mode) {
         (mode != DONGLE_LISTENING_MODE_ANC && mode != DONGLE_LISTENING_MODE_TRANSPARENCY)) return false;
     // Keep capacity for microphone STOP and recovery even if a host floods controls.
     for (unsigned i = 0; i < aacp_tx_count; ++i) {
-        const uint8_t *p = aacp_tx_queue[(aacp_tx_head + i) % AACP_TX_QUEUE_LEN].data;
+        const uint8_t *p = aacp_tx_get((aacp_tx_head + i) % AACP_TX_QUEUE_LEN).data;
         if (p == control_anc || p == control_transparency) return false;
     }
     if (aacp_tx_count >= AACP_TX_QUEUE_LEN - 2) return false;
@@ -1090,9 +1104,9 @@ bool aacp_control_anc(uint8_t mode) {
 void aacp_research_cancel(void) {
     unsigned kept = 0;
     for (unsigned i = 0; i < aacp_tx_count; ++i) {
-        aacp_pkt_t packet = aacp_tx_queue[(aacp_tx_head + i) % AACP_TX_QUEUE_LEN];
+        aacp_pkt_t packet = aacp_tx_get((aacp_tx_head + i) % AACP_TX_QUEUE_LEN);
         if (packet.data == research_tx) continue;
-        aacp_tx_queue[(aacp_tx_head + kept++) % AACP_TX_QUEUE_LEN] = packet;
+        aacp_tx_set((aacp_tx_head + kept++) % AACP_TX_QUEUE_LEN,packet);
     }
     aacp_tx_count = (uint8_t)kept;
     research_pending = false;
@@ -1191,7 +1205,7 @@ static void research_cache(const uint8_t *p, uint16_t n) {
 
 static bool aacp_mic_start_queued(void) {
     for (unsigned i = 0; i < aacp_tx_count; ++i) {
-        if (aacp_tx_queue[(aacp_tx_head + i) % AACP_TX_QUEUE_LEN].data == aacp_mic_start_bytes)
+        if (aacp_tx_get((aacp_tx_head + i) % AACP_TX_QUEUE_LEN).data == aacp_mic_start_bytes)
             return true;
     }
     return false;
@@ -1202,9 +1216,9 @@ static void aacp_drop_mic_commands(void) {
     aacp_mic_start_waiting_for_reset = false;
     uint8_t kept = 0;
     for (unsigned i = 0; i < aacp_tx_count; ++i) {
-        aacp_pkt_t p = aacp_tx_queue[(aacp_tx_head + i) % AACP_TX_QUEUE_LEN];
+        aacp_pkt_t p = aacp_tx_get((aacp_tx_head + i) % AACP_TX_QUEUE_LEN);
         if (p.data == aacp_mic_start_bytes || p.data == aacp_mic_stop_bytes) continue;
-        aacp_tx_queue[(aacp_tx_head + kept++) % AACP_TX_QUEUE_LEN] = p;
+        aacp_tx_set((aacp_tx_head + kept++) % AACP_TX_QUEUE_LEN,p);
     }
     aacp_tx_count = kept;
 }
@@ -1345,7 +1359,7 @@ void aacp_mic_stop(void) {
 
 static void aacp_handle_can_send_now(void) {
     if (!aacp_connected || aacp_tx_count == 0) return;
-    aacp_pkt_t p = aacp_tx_queue[aacp_tx_head];
+    aacp_pkt_t p = aacp_tx_get(aacp_tx_head);
     uint32_t now=btstack_run_loop_get_time_ms();
     bool resubscribe=source_read.queued && p.data==aacp_request_notifications;
     if ((p.data==aacp_request_source || resubscribe) && (routing.pending || aacp_audio_owned() ||

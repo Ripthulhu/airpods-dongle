@@ -24,6 +24,7 @@ November date would incorrectly list several existing features as missing.
 | Detailed battery read | Typed feature 28 returns a versioned, current-session snapshot. The CLI exposes `battery` and `battery --json`. | Existing NTPods remains compatible. Detailed DEOC/OBC presentation needs an optional companion consumer. |
 | 15 ms Game Mode admission | A fresh above-target report can select the existing zero-clock-work drain path before the finite-correction limit is applied. | Valid high reports no longer fail activation solely because they exceed 500 ms of hypothetical correction. |
 | RTP numbering after delayed work | Do not admit a new outer-number skip while the source clock still owes a complete retained AAC-ELD unit. | Delayed work can catch up its original PCM without also advancing packet numbers for the same delay. |
+| Firmware RAM | Allocate the updater's 1 KiB receive ring only for an open update session, and remove padding from the command queue. | Preserve full buffer sizes and the existing 64 KiB audio runtime reserve. |
 
 ### Service closure
 
@@ -111,6 +112,24 @@ Source: [LibrePods AAC-ELD recovery findings](https://github.com/Ripthulhu/libre
 Dongle details: [Game Mode](GAME-TRANSITION.md) and
 [RTP handling](AUDIO-CONTINUITY.md#rtp-numbering-after-a-usb-audio-source-delay).
 
+### Firmware memory budget
+
+The first ARM build linked successfully but failed the existing codec heap
+gate. The firmware now retains only updater bookkeeping while no update
+session is open. An accepted session allocates its full 1 KiB receive ring;
+allocation failure releases the ATT storage lease without publishing a token
+or active session. Terminal cancellation releases the ring, while recoverable
+request errors preserve the valid session. Its eight-packet queue and wire
+limits are unchanged.
+
+The main loop also checks updater retirement before microphone and phone
+codec preparation when audio intent is already visible. This is prompt
+cleanup, not a guarantee that every retained codec allocation is absent
+during an update. The 64 KiB reserve for other runtime use remains unchanged.
+Separating the command queue's pointers and lengths removes another 16 bytes
+of ARM structure padding without reducing its eight entries or 16-bit lengths.
+Both motion configurations must still pass the actual linked-firmware probe.
+
 ## Features requiring coordinated firmware and companion work
 
 ### Custom stem actions and scrolling
@@ -118,6 +137,7 @@ Dongle details: [Game Mode](GAME-TRANSITION.md) and
 LibrePods now has one owner for default actions, foreground-app overrides,
 camera shutter actions and swipe scrolling. Its custom-action eligibility
 requires the local audio route and no call; playback need not be active.
+Its new end-to-end swipe scrolling remains experimental pending phone testing.
 The dongle already forwards native AVRCP media controls without a playback
 requirement. Its existing native press/hold preferences are different from
 LibrePods' new host-owned classified gestures.
@@ -157,8 +177,9 @@ A complete dongle/NTPods port needs the following pieces together:
 4. Restoration on host loss, lease expiry, calls, audio handoff or a new
    connection. Peer service-close still permits only its close response.
 5. Session-bound partial-write progress: do not publish an executable mapping
-   until both control words match the intended policy, and do not let an old
-   connection retire a new owner's plan.
+   until all required writes for the intended policy have completed on that
+   session, and do not let an old connection retire a new owner's plan.
+   Successful submission is not an accessory readback acknowledgment.
 
 Android accessibility and camera code cannot execute on the Pico. NTPods needs
 its own Windows action implementation and settings. This firmware does not
@@ -191,6 +212,15 @@ Source: [charging-override findings and implementation contract](https://github.
 
 ### Audio telemetry and battery-health assets
 
+LibrePods decodes supported Pro 3 battery-health MTIC records into
+per-component cycle counts, reported capacity, charging duration and
+historical temperatures, plus the case's wireless-charging share. These
+fields are separate from present charge percentage and DEOC/OBC policy
+status. Decoding requires an exact model, event and payload layout. Missing
+fields remain unavailable; bud side comes from the record rather than the
+current primary relay. NTPods still needs this collector, decoder and
+presentation. Reported capacity alone does not establish a health percentage.
+
 LibrePods adds bounded MTIC asset retention and audio-diagnostic decoding.
 The reviewed audio event `0x00110001` has a specific 451-byte layout. Unknown
 records must remain bounded and retain their source/session metadata; missing
@@ -204,7 +234,29 @@ without copying Android's 128 KiB per-asset and 1 MiB archive caps into Pico
 RAM. Keep per-packet parsing/logging out of the realtime sender. The current
 bridge requires idle audio, which matters when collecting stream-end offers.
 
-Source: [audio telemetry enablement](https://github.com/Ripthulhu/librepods/blob/73f42eb2f7c440fd612980b3bdceef9b072344e5/docs/airpods-pro3-9b47/audio-enablement.md).
+Sources: [battery-health layouts](https://github.com/Ripthulhu/librepods/blob/73f42eb2f7c440fd612980b3bdceef9b072344e5/android/core/src/main/kotlin/me/kavishdevar/librepods/core/bluetooth/aacp/MticBatteryHealth.kt),
+[per-component health state](https://github.com/Ripthulhu/librepods/blob/73f42eb2f7c440fd612980b3bdceef9b072344e5/android/core/src/main/kotlin/me/kavishdevar/librepods/core/data/apple/BatteryHealth.kt),
+[normal-session collection](https://github.com/Ripthulhu/librepods/blob/73f42eb2f7c440fd612980b3bdceef9b072344e5/android/PROTOCOL.md),
+[audio telemetry enablement](https://github.com/Ripthulhu/librepods/blob/73f42eb2f7c440fd612980b3bdceef9b072344e5/docs/airpods-pro3-9b47/audio-enablement.md).
+
+### Charging-case firmware updates
+
+The dongle already has the UARP bridge and host CLI for updating the two
+Pro 3 earbuds, A3063/A3064. LibrePods additionally implements A3122 case-only
+updating, including Apple's personalization/signing exchange and a fresh
+case active-version check. The documented Android run confirmed a case
+upgrade from 8B41 to 9B47 after reconnecting; this is evidence for that
+workflow, not a validation of a future dongle port.
+
+The dongle CLI can report the case version but does not install its firmware.
+Porting the case's ROSE/STFW flow and presenting the updater in NTPods remain
+separate work. The case requests selected byte ranges, and receipt of a
+signing challenge or an accepted install request does not establish that the
+target build is installed. Preserve the active-version recheck.
+
+Sources: [LibrePods update workflow](https://github.com/Ripthulhu/librepods/blob/73f42eb2f7c440fd612980b3bdceef9b072344e5/android/README.md#airpods-firmware-updates),
+[case transfer, signing and verification](https://github.com/Ripthulhu/librepods/blob/73f42eb2f7c440fd612980b3bdceef9b072344e5/android/PROTOCOL.md),
+[current dongle updater](../tools/airpods_update.py) and [CLI limits](CLI.md).
 
 ## Firmware research that is not a completed feature
 

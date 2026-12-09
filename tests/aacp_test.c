@@ -287,8 +287,13 @@ static void test_startup_wire_and_service_acceptance(void) {
     fixture();connect_open();
     const uint8_t *order[]={aacp_handshake,aacp_set_feature_flags,aacp_request_notifications,
                             aacp_request_capabilities,aacp_request_keys};
+    const uint16_t lengths[]={sizeof(aacp_handshake),sizeof(aacp_set_feature_flags),
+        sizeof(aacp_request_notifications),sizeof(aacp_request_capabilities),sizeof(aacp_request_keys)};
     assert(aacp_tx_count==5 && aacp_tx_count<=AACP_TX_QUEUE_LEN-2);
-    for(unsigned i=0;i<5;++i)assert(aacp_tx_queue[(aacp_tx_head+i)%AACP_TX_QUEUE_LEN].data==order[i]);
+    for(unsigned i=0;i<5;++i) {
+        aacp_pkt_t packet=aacp_tx_get((aacp_tx_head+i)%AACP_TX_QUEUE_LEN);
+        assert(packet.data==order[i] && packet.len==lengths[i]);
+    }
     service_response(aacp_cid,3);
     assert(aacp_got_control && !aacp_control_ready()); // Peer acceptance cannot replace local setup.
     for(unsigned i=0;i<4;++i) {
@@ -354,7 +359,17 @@ static void test_startup_fallback_is_bounded_and_preserves_queue_room(void) {
     fixture();connect_open();drain();
     now=AACP_INIT_RETRY_MS-1;aacp_poll();assert(!aacp_init_retried && !aacp_tx_count);
     ++now;aacp_poll();assert(aacp_init_retried && aacp_tx_count==4);
-    assert(aacp_tx_queue[aacp_tx_head].data==aacp_handshake_legacy);
+    const aacp_pkt_t retry[]={
+        {aacp_handshake_legacy,sizeof(aacp_handshake_legacy)},
+        {aacp_set_feature_flags,sizeof(aacp_set_feature_flags)},
+        {aacp_request_notifications,sizeof(aacp_request_notifications)},
+        {aacp_request_capabilities,sizeof(aacp_request_capabilities)}
+    };
+    assert(aacp_tx_head==5); // This complete fallback batch crosses the ring boundary.
+    for(unsigned i=0;i<4;++i) {
+        aacp_pkt_t packet=aacp_tx_get((aacp_tx_head+i)%AACP_TX_QUEUE_LEN);
+        assert(packet.data==retry[i].data && packet.len==retry[i].len);
+    }
     drain();assert(legacy_init_sends==1 && capability_sends==2 && !aacp_got_control);
     ++now;aacp_poll();assert(!aacp_tx_count && legacy_init_sends==1);
     service_response(aacp_cid,2);assert(aacp_control_ready());
@@ -1190,9 +1205,15 @@ static void test_typed_setting_owner_lifecycle(void) {
     assert(aacp_setting_write(0x0d,2)==DONGLE_ACCEPTED);
     assert(aacp_tx_enqueue(aacp_mic_stop_bytes,sizeof(aacp_mic_stop_bytes)));
     assert(aacp_tx_enqueue(aacp_request_notifications,sizeof(aacp_request_notifications)));
+    static const uint8_t bulk[512]={4,0,4,0,0xfe,0};
+    assert(aacp_tx_enqueue(bulk,sizeof(bulk)));
     aacp_setting_cancel();
-    assert(aacp_tx_count==3 && aacp_tx_queue[aacp_tx_head].data==control_anc);
-    assert(aacp_tx_queue[0].data==aacp_mic_stop_bytes && aacp_tx_queue[1].data==aacp_request_notifications);
+    assert(aacp_tx_count==4 && aacp_tx_get(aacp_tx_head).data==control_anc);
+    assert(aacp_tx_get(0).data==aacp_mic_stop_bytes && aacp_tx_get(1).data==aacp_request_notifications);
+    assert(aacp_tx_get(aacp_tx_head).len==sizeof(control_anc));
+    assert(aacp_tx_get(0).len==sizeof(aacp_mic_stop_bytes));
+    assert(aacp_tx_get(1).len==sizeof(aacp_request_notifications));
+    assert(aacp_tx_get(2).data==bulk && aacp_tx_get(2).len==sizeof(bulk));
     drain();assert(setting_sends==1 && stops==1);
 }
 static void test_hold_cycle_wire_and_assignments(void) {
@@ -1927,7 +1948,7 @@ static void test_foreign_call_cancels_queued_takeover(void) {
         unsigned claims=route_claims,media=route_media,hijacks=route_hijacks;
         route_source(phone,1);
         assert(foreign_call && !routing.pending && !routing.queued && !routing.confirmed && !aacp_audio_owned());
-        assert(aacp_tx_count==1 && aacp_tx_queue[aacp_tx_head].data==aacp_request_notifications);
+        assert(aacp_tx_count==1 && aacp_tx_get(aacp_tx_head).data==aacp_request_notifications);
         drain();route_owned(true);route_steps();assert(!aacp_audio_owned() && !aacp_takeover_request(peer));
         route_source(phone,2);route_steps();
         assert(!foreign_call && !routing.pending && !aacp_audio_owned());
@@ -2008,7 +2029,7 @@ static void test_routing_send_rechecks_intent(void) {
             } else {
                 assert(!routing.pending && !routing.queued && routing.relinquished && sends==before);
             }
-            assert(aacp_tx_count==1 && aacp_tx_queue[aacp_tx_head].data==aacp_request_notifications);
+            assert(aacp_tx_count==1 && aacp_tx_get(aacp_tx_head).data==aacp_request_notifications);
             assert(can_send_requests==requests+1);
             event(L2CAP_EVENT_CAN_SEND_NOW,aacp_cid);
             assert(!aacp_tx_count && sends==before+1);

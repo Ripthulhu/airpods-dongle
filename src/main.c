@@ -48,6 +48,7 @@
 #include "tinyusb/debug_cdc.h"
 #include "tinyusb/dongle_control.h"
 #include "tinyusb/dongle_rpc.h"
+#include "tinyusb/airpods_update.h"
 #include "pico_w_led.h"
 #include "slot_storage.h"
 #include "button_gesture.h"
@@ -728,6 +729,9 @@ int main() {
         phone_call_poll();
         usb_audio_set_route(get_a2dp_connected_flag(), phone_sink_usb_exclusion_requested() ||
                                                      phone_call_usb_exclusion_requested());
+        // Retire updater storage on observed audio intent before codec preparation.
+        // The later RPC poll still handles commands, transport changes and leases.
+        airpods_update_poll();
         runtime_watch_set(WATCH_MIC);
         if (aacp_mic_update_owner(usb_mic_take_request(&mic_wanted))) {
             // Preserve coalesced close/open revisions even when the final request stays true.
