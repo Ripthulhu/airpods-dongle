@@ -25,6 +25,8 @@ static bool model_channel_pool;
 static struct {uint16_t cid;uint8_t state;} channel_pool[11]; // 1 pending, 2 open, 3 stranded before ACL.
 static unsigned connects, disconnects, sends, starts, stops, decoded, resets;
 static unsigned modern_init_sends,legacy_init_sends,capability_sends;
+static unsigned close_response_attempts,close_response_sends;
+static bool expect_peer_retirement;
 static unsigned setting_sends;
 static unsigned accessory_events;
 void dongle_playback_accessory_event(const uint8_t *p,uint16_t n) {(void)p;(void)n;++accessory_events;}
@@ -66,7 +68,13 @@ static unsigned ownership_changes, route_claims, route_media, route_hijacks, can
 static unsigned handoff_completions;
 void dongle_playback_handoff_returned(void) { ++handoff_completions; }
 void gap_local_bd_addr(bd_addr_t address) {memcpy(address,local_host,6);}
-void dongle_playback_ownership_changed(bool owned) {(void)owned;++ownership_changes;}
+void dongle_playback_ownership_changed(bool owned) {
+    if (expect_peer_retirement) {
+        assert(!owned && !aacp_cid && !aacp_control_ready() && !aacp_session);
+        assert(!settings.profile && !control_readback.anc);
+    }
+    ++ownership_changes;
+}
 static unsigned connect_requests;
 void dongle_playback_connect_requested(void) {++connect_requests;}
 
@@ -105,7 +113,15 @@ void dongle_playback_receive_buffer_sent(uint32_t sent_at) {
 }
 uint16_t l2cap_get_remote_mtu_for_local_cid(uint16_t cid) { assert(cid != 0); return remote_mtu; }
 uint8_t l2cap_send(uint16_t cid, uint8_t *data, uint16_t len) {
-    assert(cid == aacp_cid && len != 0);
+    assert(len != 0);
+    if (closing_aacp_cid && cid==closing_aacp_cid) {
+        static const uint8_t response[]={3,0,4,0,0,0};
+        assert(len==sizeof(response) && !memcmp(data,response,sizeof(response)));
+        assert(!aacp_cid && !aacp_connected && !aacp_session && !aacp_tx_count);
+        assert(!aacp_control_ready() && !aacp_audio_owned() && !aacp_mic_active());
+        ++close_response_attempts;
+        if (send_result==0) ++close_response_sends;
+    } else assert(cid == aacp_cid);
     if (send_result != 0) return send_result;
     sends++;
     if (data==aacp_handshake) ++modern_init_sends;
@@ -196,6 +212,7 @@ static void quiet_after_stop(void) {
     }
 }
 static void fixture(void) {
+    expect_peer_retirement=false;
     program_stamp=0;
     standby_watch=false;
     model_channel_pool=false;
@@ -210,6 +227,7 @@ static void fixture(void) {
     last_disconnected = 0;
     connects = disconnects = sends = starts = stops = decoded = resets = 0;
     modern_init_sends=legacy_init_sends=capability_sends=0;
+    close_response_attempts=close_response_sends=0;
     setting_sends = 0;
     ownership_changes=route_claims=route_media=route_hijacks=can_send_requests=handoff_completions=0;
     atomic_store(&audio_authority,true); // Existing capture fixtures assume a resolved sole host.
@@ -2210,6 +2228,125 @@ static void test_preopen_l2cap_is_retired_only_after_the_stack_completes(void) {
     assert(now>600000);ready();assert(aacp_control_ready());
     aacp_disconnect();model_channel_pool=false;
 }
+static void peer_close(uint16_t cid) {
+    uint8_t request[]={2,0,4,0,0,0};
+    aacp_packet_handler(L2CAP_DATA_PACKET,cid,request,sizeof(request));
+}
+static void test_peer_close_retires_before_the_only_response(void) {
+    fixture();ready();model_report_for("A3063","9B47");
+    uint8_t hearing[]={4,0,4,0,9,0,0x2c,1,1,0,0},out[512];
+    uint8_t battery[]={4,0,4,0,4,0,1,4,1,80,1,0};
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,hearing,sizeof(hearing));
+    aacp_packet_handler(L2CAP_DATA_PACKET,aacp_cid,battery,sizeof(battery));
+    assert(aacp_research_cached(2,out,sizeof(out)) && control_readback.known[0]);
+    assert(aacp_setting_write(0x0d,2)==DONGLE_ACCEPTED);
+    assert(aacp_research_send(hearing,sizeof(hearing)));
+    request_capture();assert(aacp_mic_start_queued());
+    uint16_t cid=aacp_cid;
+    uint32_t session=aacp_control_session();
+    unsigned before=sends,cancelled=update_cancelled,ingress=update_ingress;
+    expect_peer_retirement=true;
+    peer_close(cid);
+    expect_peer_retirement=false;
+    assert(!aacp_cid && closing_aacp_cid==cid && !aacp_session && !aacp_is_connected());
+    assert(aacp_control_session()!=session && update_cancelled==cancelled+1);
+    assert(!aacp_control_ready() && !aacp_audio_owned() && !aacp_connect_timer.active);
+    assert(!aacp_mic_want && !aacp_mic_start_queued() && !aacp_tx_count);
+    assert(aacp_setting_take()==2 && aacp_research_take()==2);
+    assert(!aacp_research_cached(2,out,sizeof(out)) && !control_readback.known[0]);
+    assert(!settings.profile && !settings.reports[setting_index(0x0d)].known);
+    assert(!aacp_control_anc(3) && aacp_setting_write(0x0d,2)==DONGLE_DISCONNECTED);
+    assert(!aacp_update_submit(hearing,sizeof(hearing)));
+    control(cid);service_response(cid,3);peer_close(cid);
+    uint8_t update[]={4,0,4,0,0x4f,0};
+    aacp_packet_handler(L2CAP_DATA_PACKET,cid,update,sizeof(update));
+    assert(!aacp_control_ready() && !control_readback.anc && update_ingress==ingress);
+    aacp_poll();event(L2CAP_EVENT_CAN_SEND_NOW,cid+1);
+    assert(sends==before && !close_response_attempts && !disconnects);
+    event(L2CAP_EVENT_CAN_SEND_NOW,cid);
+    assert(sends==before+1 && close_response_sends==1 && close_response_attempts==1);
+    assert(!closing_aacp_cid && disconnects==1 && last_disconnected==cid);
+    event(L2CAP_EVENT_CAN_SEND_NOW,cid);event(L2CAP_EVENT_CHANNEL_CLOSED,cid);
+    now+=AACP_CHANNEL_TIMEOUT_MS;aacp_poll();
+    assert(sends==before+1 && !aacp_connect_timer.active && connects==1);
+    ready(); // An explicit new connection can establish a fresh service.
+    assert(aacp_control_ready() && aacp_cid!=cid);
+    event(L2CAP_EVENT_CHANNEL_CLOSED,cid);peer_close(cid);
+    assert(aacp_control_ready() && close_response_sends==1);
+}
+static void test_peer_close_retires_active_microphone_without_stop(void) {
+    fixture();capture();
+    uint16_t cid=aacp_cid;
+    unsigned before=sends;
+    pcm_available=480;
+    assert(aacp_mic_stats_timer.active);
+    peer_close(cid);
+    assert(!aacp_mic_active() && !aacp_mic_running && !aacp_mic_want && !pcm_available);
+    assert(!aacp_mic_stats_timer.active && !aacp_mic_start_waiting_for_reset);
+    uint8_t sdu[29]={4,0,4,0,0x58,0,1,0};sdu[26]=2;sdu[27]=1;sdu[28]=2;
+    aacp_packet_handler(L2CAP_DATA_PACKET,cid,sdu,sizeof(sdu));
+    aacp_poll();event(L2CAP_EVENT_CAN_SEND_NOW,cid);
+    assert(!decoded && !stops && starts==1 && sends==before+1 && close_response_sends==1);
+    assert(!aacp_connect_timer.active && !playback_repairs && !playback_aborts);
+}
+static void test_peer_close_validates_framing_and_preserves_opaque_word(void) {
+    fixture();ready();
+    uint16_t cid=aacp_cid;
+    uint8_t request[7]={2,0,4,0,0xff,0xa5,0};
+    for (unsigned n=0;n<6;++n)
+        aacp_packet_handler(L2CAP_DATA_PACKET,cid,request,(uint16_t)n);
+    aacp_packet_handler(L2CAP_DATA_PACKET,cid,request,sizeof(request));
+    for (unsigned i=0;i<4;++i) {
+        request[i]^=0x80;
+        aacp_packet_handler(L2CAP_DATA_PACKET,cid,request,6);
+        request[i]^=0x80;
+    }
+    aacp_packet_handler(L2CAP_DATA_PACKET,cid+1,request,6);
+    assert(aacp_control_ready() && !closing_aacp_cid && !disconnects && !close_response_attempts);
+    aacp_packet_handler(L2CAP_DATA_PACKET,cid,request,6);
+    event(L2CAP_EVENT_CAN_SEND_NOW,cid);
+    assert(close_response_sends==1 && !aacp_control_ready() && !aacp_connect_timer.active);
+
+    fixture();connect_open();cid=aacp_cid;
+    assert(aacp_tx_count && !aacp_control_ready());
+    peer_close(cid);event(L2CAP_EVENT_CAN_SEND_NOW,cid);
+    assert(close_response_sends==1 && sends==1 && !modern_init_sends && !aacp_tx_count);
+    assert(!aacp_connect_timer.active);
+}
+static void test_peer_close_finishes_on_failure_timeout_and_replacement(void) {
+    fixture();ready();uint16_t cid=aacp_cid;
+    send_result=1;peer_close(cid);event(L2CAP_EVENT_CAN_SEND_NOW,cid);
+    assert(close_response_attempts==1 && !close_response_sends && disconnects==1);
+    assert(!closing_aacp_cid && !aacp_connect_timer.active);
+
+    fixture();ready();cid=aacp_cid;peer_close(cid);
+    now=AACP_SERVICE_CLOSE_MS-1;aacp_poll();assert(closing_aacp_cid==cid && !disconnects);
+    ++now;aacp_poll();assert(!closing_aacp_cid && disconnects==1 && !close_response_attempts);
+    event(L2CAP_EVENT_CAN_SEND_NOW,cid);assert(!close_response_attempts && !aacp_connect_timer.active);
+
+    fixture();ready();cid=aacp_cid;now=UINT32_MAX-99u;peer_close(cid);
+    now=149;aacp_poll();assert(closing_aacp_cid==cid);
+    now=150;event(L2CAP_EVENT_CAN_SEND_NOW,cid); // Expired grants cannot bypass the deadline.
+    assert(!closing_aacp_cid && disconnects==1 && !close_response_attempts);
+
+    fixture();ready();cid=aacp_cid;peer_close(cid);
+    event(L2CAP_EVENT_CHANNEL_CLOSED,cid);event(L2CAP_EVENT_CAN_SEND_NOW,cid);
+    assert(!closing_aacp_cid && !disconnects && !close_response_attempts && !aacp_connect_timer.active);
+
+    fixture();ready();cid=aacp_cid;remote_mtu=5;peer_close(cid);
+    assert(!closing_aacp_cid && disconnects==1 && !close_response_attempts);
+
+    fixture();ready();cid=aacp_cid;peer_close(cid);aacp_disconnect();
+    assert(!closing_aacp_cid && disconnects==1 && !aacp_connect_timer.active);
+    event(L2CAP_EVENT_CAN_SEND_NOW,cid);assert(!close_response_attempts);
+
+    fixture();ready();cid=aacp_cid;peer_close(cid);connect_open();
+    uint16_t replacement=aacp_cid;
+    assert(replacement!=cid && !closing_aacp_cid && disconnects==1);
+    event(L2CAP_EVENT_CAN_SEND_NOW,cid);event(L2CAP_EVENT_CHANNEL_CLOSED,cid);peer_close(cid);
+    assert(!close_response_attempts && aacp_cid==replacement && aacp_tx_count==5);
+    drain();control(replacement);assert(aacp_control_ready());
+}
 int main(void) {
     fixture();ready();
     const uint8_t update_role_packet[]={4,0,4,0,8,0,2,0,0,0};
@@ -2243,6 +2380,10 @@ int main(void) {
     test_startup_rejects_unparsed_readiness();
     test_startup_fallback_is_bounded_and_preserves_queue_room();
     test_startup_retired_channel_cannot_accept_or_retry();
+    test_peer_close_retires_before_the_only_response();
+    test_peer_close_retires_active_microphone_without_stop();
+    test_peer_close_validates_framing_and_preserves_opaque_word();
+    test_peer_close_finishes_on_failure_timeout_and_replacement();
     test_connection_permission_is_peer_bound_and_expires();
     test_recovery_budget_counts_consecutive_failures();
     test_routing_send_rechecks_intent();

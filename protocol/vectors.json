@@ -693,13 +693,14 @@
     {"name": "query reconnect policy", "feature": "reconnect_policy", "payload": "17"},
     {"name": "set reconnect policy automatic", "feature": "reconnect_policy", "payload": "1701"},
     {"name": "read firmware version", "feature": "read_firmware_version", "payload": "18"},
-    {"name": "read routing status", "feature": "read_routing_status", "payload": "14"}
+    {"name": "read routing status", "feature": "read_routing_status", "payload": "14"},
+    {"name": "read raw battery state", "feature": "read_battery_state", "payload": "1c"}
   ],
   "aacp_readback": [
     {
-      "name": "battery report left 95 charging, right 91 not charging, case 62 optimized charging",
+      "name": "battery report left 95 charging, right 91 not charging, case 62 DEOC held",
       "hex": "0400040004000304015f010002015b020008013e0500",
-      "expect": {"listening_mode": "unknown", "battery_percent": [95, 91, 62], "charging_components": 5, "known": [true, true, true]}
+      "expect": {"listening_mode": "unknown", "battery_percent": [95, 91, 62], "charging_components": 1, "known": [true, true, true]}
     },
     {
       "name": "battery report right disconnected",
@@ -724,6 +725,21 @@
     {
       "name": "rejected: truncated battery report",
       "hex": "0400040004000204015f01000201",
+      "expect": {"listening_mode": "unknown", "battery_percent": [255, 255, 255], "charging_components": 0, "known": [false, false, false]}
+    },
+    {
+      "name": "battery report distinguishes DEOC and OBC without active charging",
+      "hex": "04000400040002040150050002014f0600",
+      "expect": {"listening_mode": "unknown", "battery_percent": [80, 79, 255], "charging_components": 0, "known": [true, true, false]}
+    },
+    {
+      "name": "rejected: duplicate known component invalidates whole battery report",
+      "hex": "04000400040002040150010004014f0600",
+      "expect": {"listening_mode": "unknown", "battery_percent": [255, 255, 255], "charging_components": 0, "known": [false, false, false]}
+    },
+    {
+      "name": "rejected: trailing byte after exact battery report",
+      "hex": "04000400040001040150010000",
       "expect": {"listening_mode": "unknown", "battery_percent": [255, 255, 255], "charging_components": 0, "known": [false, false, false]}
     }
   ],
@@ -819,6 +835,10 @@
     {"name": "rejected: response operation from host", "hex": "4150444701810200", "valid": false, "requests": 0}
   ],
   "layouts": [
+    {"name": "raw battery snapshot with separate DEOC and OBC observations", "layout": "battery_state", "hex": "012c03002a0000005005010064000000020000004f0601003200000001000000ffff0000ffffffff00000000", "fields": {"version": 1, "length": 44, "component_count": 3, "control_session": 42, "left_raw_level": 80, "left_raw_status": 5, "left_flags": 1, "left_age_milliseconds": 100, "left_revision": 2, "right_raw_level": 79, "right_raw_status": 6, "right_flags": 1, "right_age_milliseconds": 50, "right_revision": 1, "case_raw_level": 255, "case_raw_status": 255, "case_age_milliseconds": 4294967295}},
+    {"name": "raw DEOC observation", "layout": "battery_state_record", "hex": "500501006400000002000000", "fields": {"raw_level": 80, "raw_status": 5, "flags": ["observed"], "age_milliseconds": 100, "revision": 2}},
+    {"name": "raw OBC observation", "layout": "battery_state_record", "hex": "4f0601003200000001000000", "fields": {"raw_level": 79, "raw_status": 6, "flags": ["observed"], "age_milliseconds": 50, "revision": 1}},
+    {"name": "component never observed", "layout": "battery_state_record", "hex": "ffff0000ffffffff00000000", "fields": {"raw_level": 255, "raw_status": 255, "flags": [], "age_milliseconds": 4294967295}},
     {"name": "configure AAC-ELD variable bitrate 192000", "layout": "configure_audio_profile", "valid": true, "hex": "03030100ee0200", "fields": {"feature": 3, "requested_codec": "aac_eld", "rate_mode": "variable_bitrate", "requested_bitrate": 192000}},
     {"name": "configure automatic codec", "layout": "configure_audio_profile", "valid": true, "hex": "03000000000000", "fields": {"feature": 3, "requested_codec": "automatic", "rate_mode": "constant_bitrate", "requested_bitrate": 0}},
     {"name": "rejected: AAC with variable bitrate", "layout": "configure_audio_profile", "valid": false, "hex": "03020100f40100", "fields": {"feature": 3, "requested_codec": "aac", "rate_mode": "variable_bitrate", "requested_bitrate": 128000}},

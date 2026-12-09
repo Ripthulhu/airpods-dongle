@@ -106,6 +106,7 @@ uint32_t aacp_mic_call_read(int16_t *pcm, uint32_t frames) { return mic_read(AAC
 #define AACP_RETRY_DELAY_MS   3000   // delay between connect retries
 #define AACP_MAX_ATTEMPTS     3      // initial attempt + retries per A2DP session
 #define AACP_INIT_RETRY_MS    3000u
+#define AACP_SERVICE_CLOSE_MS 250u
 
 // Mic lifecycle: the ONLY trigger is the USB alt setting — main.c calls
 // aacp_mic_start()/aacp_mic_stop() when the host opens/closes the recording
@@ -291,6 +292,9 @@ static void control_reset(void) {
     }
 }
 static uint16_t aacp_cid, retiring_aacp_cid;
+// A retired logical service can only send its fixed close response on this CID.
+static uint16_t closing_aacp_cid;
+static uint32_t aacp_close_since_ms;
 static bd_addr_t retiring_aacp_peer;
 static bool aacp_session, aacp_connected, aacp_got_control, aacp_init_sent, aacp_init_retried;
 static bd_addr_t aacp_addr;
@@ -347,8 +351,15 @@ static uint16_t aacp_detach_channel(void) {
     return cid;
 }
 
+static void aacp_finish_peer_close(void) {
+    uint16_t cid=closing_aacp_cid;
+    closing_aacp_cid=0;
+    if (cid) l2cap_disconnect(cid);
+}
+
 // Clear ownership before disconnect: a late event must not revive this channel.
 void aacp_disconnect(void) {
+    aacp_finish_peer_close();
     if (aacp_mic_restore_required && aacp_mic_restore_started)
         aacp_mic_recovery_failed();
     control_reset();
@@ -363,6 +374,28 @@ void aacp_disconnect(void) {
     btstack_run_loop_remove_timer(&aacp_connect_timer);
     aacp_mic_teardown();
     if (cid) l2cap_disconnect(cid);
+}
+
+static void aacp_begin_peer_close(void) {
+    uint16_t cid=aacp_cid;
+    // Revoke ordinary sends before retirement callbacks or sensor reconciliation.
+    aacp_cid=0;
+    aacp_session=aacp_connected=aacp_got_control=false;
+    aacp_disconnect();
+    aacp_mic_want=aacp_mic_start_waiting_for_reset=false;
+    atomic_store_explicit(&mic_owner,AACP_MIC_NONE,memory_order_release);
+    closing_aacp_cid=cid;
+    aacp_close_since_ms=btstack_run_loop_get_time_ms();
+    if (l2cap_get_remote_mtu_for_local_cid(cid)<6) aacp_finish_peer_close();
+    else l2cap_request_can_send_now_event(cid);
+}
+
+static void aacp_send_peer_close(void) {
+    static const uint8_t response[]={3,0,4,0,0,0};
+    // One bounded attempt; a failed write cannot leave a retired service alive.
+    if ((uint32_t)(btstack_run_loop_get_time_ms()-aacp_close_since_ms)<AACP_SERVICE_CLOSE_MS)
+        (void)l2cap_send(closing_aacp_cid,(uint8_t *)response,sizeof(response));
+    aacp_finish_peer_close();
 }
 
 void aacp_media_disconnected(void) {
@@ -1449,6 +1482,11 @@ static bool head_motion_send(uint8_t *packet, uint16_t size) {
 #endif
 
 void aacp_poll(void) {
+    if (closing_aacp_cid) {
+        if ((uint32_t)(btstack_run_loop_get_time_ms()-aacp_close_since_ms)>=AACP_SERVICE_CLOSE_MS)
+            aacp_finish_peer_close();
+        return;
+    }
     // USB IRQs can revoke capture while the main loop still holds cached intent.
     if (aacp_mic_want && !aacp_mic_requested()) aacp_mic_stop();
     aacp_mic_update_progress();
@@ -1651,6 +1689,11 @@ static void aacp_handle_audio_sdu(const uint8_t *sdu, uint16_t size) {
 static void aacp_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size) {
     if (type == L2CAP_DATA_PACKET) {
         if (!aacp_session || !aacp_connected || channel != aacp_cid) return;
+        // Type 2/service 4 is terminal. Its final word is opaque, not an opcode.
+        if (size==6 && packet[0]==2 && !packet[1] && packet[2]==4 && !packet[3]) {
+            aacp_begin_peer_close();
+            return;
+        }
         if (aacp_connect_accepted(packet,size)) {
             aacp_got_control=true;
             aacp_try_mic_start();
@@ -1734,7 +1777,10 @@ static void aacp_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet,
             break;
         }
         case L2CAP_EVENT_CAN_SEND_NOW:
-            if (size >= 4 && aacp_session && aacp_connected &&
+            if (size >= 4 && closing_aacp_cid &&
+                l2cap_event_can_send_now_get_local_cid(packet)==closing_aacp_cid) {
+                aacp_send_peer_close();
+            } else if (size >= 4 && aacp_session && aacp_connected &&
                 l2cap_event_can_send_now_get_local_cid(packet) == aacp_cid) {
                 if (!airpods_update_can_send()) aacp_handle_can_send_now();
                 else if (aacp_tx_count) aacp_update_schedule();
@@ -1742,7 +1788,9 @@ static void aacp_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet,
             break;
         case L2CAP_EVENT_CHANNEL_CLOSED:
             if (size<4) break;
-            if (retiring_aacp_cid && l2cap_event_channel_closed_get_local_cid(packet)==retiring_aacp_cid) {
+            if (closing_aacp_cid && l2cap_event_channel_closed_get_local_cid(packet)==closing_aacp_cid) {
+                closing_aacp_cid=0; // Peer already closed; no response or automatic retry remains.
+            } else if (retiring_aacp_cid && l2cap_event_channel_closed_get_local_cid(packet)==retiring_aacp_cid) {
                 retiring_aacp_cid=0;
                 aacp_schedule_retry();
             } else if (aacp_session && aacp_cid && l2cap_event_channel_closed_get_local_cid(packet)==aacp_cid) {

@@ -24,6 +24,7 @@ FIRMWARE = {"airpods_dongle.uf2", "airpods_dongle.bin", "airpods_dongle.elf", "a
 PAYLOADS = FIRMWARE | {"COMMIT.txt", "COMPILER.txt", "BUILD.json", "SOURCES.json", "source.tar.gz", "airpods-cli.zip", "THIRD-PARTY-NOTICES.txt"}
 # The CLI ZIP: airpods.py and every module it imports, plus its documentation and licences.
 CLI_FILES = ("tools/airpods.py", "tools/audio_diagnostics.py", "tools/airpods_att.py", "tools/airpods_hearing.py",
+             "tools/airpods_battery.py",
              "tools/airpods_catalog.py", "tools/airpods_update.py", "tools/airpods_update_usb.py", "tools/airpods_uarp.py",
              "tools/dongle_protocol.py", "docs/CLI.md", "docs/USB-CONTROL.md", "LICENSE", "LICENSE.Apache-2.0")
 SDK_NOTICES = ("LICENSE.TXT", "src/rp2_common/cmsis/stub/CMSIS/LICENSE.txt", "src/rp2_common/pico_printf/LICENSE",
@@ -348,7 +349,7 @@ def self_test():
         require("settings" in help_text, "Packaged CLI help failed")
         for setting in ("en352-protection", "gain-swipe", "loud-sound-reduction", "game-mode", "eq-low", "hearing-aid", "accommodations-preset", "transparency-tone"):
             require(setting in help_text, f"Packaged CLI is missing {setting}")
-        for command in ("pair", "connect", "disconnect", "reconnect-policy"):
+        for command in ("pair", "connect", "disconnect", "reconnect-policy", "battery"):
             require(command in help_text, f"Packaged CLI is missing {command}")
             command_help = subprocess.check_output([sys.executable, cli, "help", command], text=True)
             require(f" {command}" in command_help, f"Packaged CLI help failed for {command}")

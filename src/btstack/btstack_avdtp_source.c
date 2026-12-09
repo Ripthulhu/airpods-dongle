@@ -1556,8 +1556,11 @@ static bool playback_send_eld_rtp(a2dp_media_sending_context_t *context, uint16_
     uint32_t losses = playback_metrics.pcm_underflows + playback_metrics.pcm_drops;
     bool steady = warm && !phone_opened && !call_opened && !phone_active && encoder_job.sample_rate == 48000u &&
         program && now_ms - (program - 1u) < 20u && playback_eld_steady_route();
+    // Late preparation can leave whole source units queued for catch-up. Those
+    // units still advance the receiver when sent; do not also skip RTP positions
+    // for the same delay. A previously refused header remains immutable below.
     bool fresh = !rtp_source_wait.attempted && steady && now - encoder_job.unit_started <= unit_us &&
-        now_ms - context->send_wait_start <= 1u;
+        now_ms - context->send_wait_start <= 1u && context->samples_ready < PLAYBACK_ELD_FRAME_SAMPLES;
     bool source_late = media_last_sent_us && encoder_job.unit_started - media_last_sent_us > 3u * unit_us;
     if (source_late || rtp_source_wait.skip) {
         bool same_scope = rtp_source_wait.epoch == encoder_job.epoch_at_prepare &&
@@ -3517,9 +3520,14 @@ static void connect_selected_media(const uint8_t addr[6]) {
 void avdtp_source_establish_stream(void) {
     const uint8_t *addr = (const uint8_t *)get_device_addr();
     if (addr == NULL || !peer_address_valid(addr)) return;
-    if (!aacp_takeover_pending(addr) &&
+    bool requested=aacp_takeover_pending(addr);
+    if (!requested &&
         !(profile_pending && !memcmp(profile_peer, addr, 6) &&
           (uint32_t)(btstack_run_loop_get_time_ms() - profile_since) < 15000u)) return;
+    // A peer can close service 4 while retaining A2DP. Only a fresh Connect
+    // intent reopens its control service; a current same-peer session is a no-op.
+    if (requested && a2dp_is_connected_flag && !memcmp(cur_active_device,addr,6))
+        aacp_connect((uint8_t *)addr);
     connect_selected_media(addr);
 }
 

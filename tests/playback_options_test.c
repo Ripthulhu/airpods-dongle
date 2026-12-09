@@ -137,7 +137,11 @@ static void test_game_packet_timing(void) {
     playback_adjust_request(&a, (target - 3) * 10, target);
     assert(a.pending && a.interval == 9 && a.goal_frames == 3u * 48u);
     playback_adjust_request(&a, 10000, target);
+#if AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL
+    assert(!a.failed && !playback_adjust_busy(&a));
+#else
     assert(a.failed && !playback_adjust_busy(&a));
+#endif
     playback_adjust_request(&a, target * 10, 150);
     assert(a.pending && a.interval == 9 && a.goal_frames == (150u - target) * 48u);
 }
@@ -246,6 +250,43 @@ static void test_off_retry_rechecks_normal_buffer(void) {
         assert(!step_with_report(&s,true,true,true,7000,7,1500));
     }
 }
+static void test_game_report_clock_work_budget(void) {
+    // Both finite-correction paths retain their existing wire and work limits.
+    const uint16_t bounded_targets[] = {60,150};
+    for (unsigned i=0;i<sizeof(bounded_targets)/sizeof(*bounded_targets);++i) {
+        uint16_t target=bounded_targets[i],limit=(target+500u)*10u;
+        playback_game_t game={.waiting_report=true,.target=target,.sent_since=100,.report_revision=7};
+        assert(playback_game_fresh_report(&game,8,limit,101));
+        assert(!playback_game_fresh_report(&game,8,limit+1u,101));
+        playback_adjust_t adjust={0};
+        playback_adjust_request(&adjust,limit,target);
+        assert(adjust.pending && !adjust.failed);
+        playback_adjust_request(&adjust,limit+10u,target);
+        assert(!playback_adjust_busy(&adjust) && adjust.failed);
+    }
+#if AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL
+    const uint16_t high_reports[] = {5260,UINT16_MAX-1u};
+    for (unsigned i=0;i<sizeof(high_reports)/sizeof(*high_reports);++i) {
+        uint16_t report=high_reports[i];
+        playback_game_t game={.requested=true};
+        playback_game_queued(&game,PLAYBACK_GAME_TARGET_MS,100,7);
+        playback_game_observe_send(&game,101,8,PLAYBACK_GAME_TARGET_MS,10);
+        assert(!playback_game_fresh_report(&game,10,report,102)); // Cached serial.
+        assert(!playback_game_fresh_report(&game,11,report,100)); // Before the write.
+        assert(!playback_game_fresh_report(&game,11,report,2101)); // Expired receipt.
+        assert(!playback_game_fresh_report(&game,11,0,102));
+        assert(!playback_game_fresh_report(&game,11,UINT16_MAX,102));
+        bool fresh=playback_game_fresh_report(&game,11,report,102);
+        assert(fresh);
+        playback_adjust_t adjust={0};
+        playback_adjust_request(&adjust,report,PLAYBACK_GAME_TARGET_MS);
+        assert(!playback_adjust_busy(&adjust) && !adjust.failed && !adjust.goal_frames);
+        assert(playback_adjust_interval(&adjust)==10);
+        assert(!playback_game_step(&game,true,true,true,102,fresh));
+        assert(game.phase==GAME_CONFIRMED && !game.failed && !game.waiting_report);
+    }
+#endif
+}
 int main(void) {
     // Off shares the same uncertain receiver state as a reconnect until a fresh 150 ms receipt.
     playback_game_t off={.requested=true};
@@ -289,6 +330,7 @@ int main(void) {
     assert(!s.low_sent && !s.repairing_receiver && !s.changed && s.requested);
     assert(playback_game_transport_budget_ms(&s)==150);
     test_game_packet_timing();
+    test_game_report_clock_work_budget();
     test_off_retry_rechecks_normal_buffer();
     test_profiles(); test_eld_wire_ceiling_and_received_configuration(); test_catalog_preflight();
     test_game_confirmation_and_restore(); test_game_faults_wrap_and_session_loss();

@@ -2,6 +2,7 @@
 """Control AirPods through the dongle's existing USB HID interface (Python 3.10+)."""
 import argparse
 from contextlib import nullcontext
+import json
 import secrets
 import struct
 import sys
@@ -12,6 +13,7 @@ from airpods_att import AttSettings, CaseFirmwareUnavailable, Unconfirmed as Att
 import airpods_catalog
 from airpods_hearing import HearingSettings, PARAMETERS
 import airpods_hearing
+from airpods_battery import read_battery_state
 # Setting IDs, value names and encodings are generated from protocol/dongle-protocol.json;
 # model gating stays in firmware.
 from dongle_protocol import EXTENDED_SETTINGS, HOLD_ACTIONS as HOLD, HOLD_MODE_BITS, HOLD_MODE_MINIMUM_SELECTED
@@ -404,6 +406,9 @@ def parser():
     help_command = commands.add_parser('help', help='show commands or help for a setting')
     help_command.add_argument('topic', nargs='?', help='command or setting name')
     commands.add_parser('status', help='show connection, codec and batteries without changing settings')
+    battery = commands.add_parser('battery', help='read detailed AirPods charging states and report ages',
+                                  description='Read current-session AACP battery reports, including Optimized Charge Limit and Optimized Battery Charging. Requires firmware with detailed battery-state support; no settings are changed.')
+    battery.add_argument('--json', action='store_true', help='include raw percentages, status bytes and receipt revisions as JSON')
     commands.add_parser('settings', help='list cached scalar setting values and their report ages')
     pair = commands.add_parser('pair', help='start AirPods pairing or open phone pairing for 120 seconds',
                                description='Pair new AirPods (default), or open the phone pairing window. Pause playback and microphone use first. Use connect for an existing AirPods bond.')
@@ -473,6 +478,9 @@ def main(argv=None):
             print('Codec: ' + {0: 'unknown', 1: 'SBC', 2: 'AAC', 3: 'AAC-ELD'}.get(data[23], 'unknown'))
             for label, raw in zip(('left', 'right', 'case'), data[19:22]):
                 print(f'Battery {label}: ' + (f'{raw}%' if raw <= 100 else 'unknown'))
+        elif args.command == 'battery':
+            batteries = read_battery_state(device, client.generation)
+            print(json.dumps(batteries.as_dict(), indent=2) if args.json else batteries.describe())
         elif args.command in ('get', 'set') and args.setting == 'loud-sound-reduction':
             att = AttSettings(device, client.generation)
             if args.command == 'get':

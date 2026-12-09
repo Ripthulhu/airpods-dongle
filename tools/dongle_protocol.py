@@ -144,6 +144,7 @@ FEATURES = {
     'diagnostic_a2dp_priority': 25,
     'airpods_update_transport': 26,
     'restart_audio': 27,
+    'read_battery_state': 28,
 }
 SETTINGS_LEASE_ACTIONS = {'acquire': 0, 'renew': 1, 'release': 2}
 RECONNECT_POLICIES = {'manual': 0, 'automatic': 1}
@@ -166,6 +167,25 @@ SNAPSHOT_EXTENDED_SELECTOR = 1
 
 # Typed feature layouts: size, version, fields (offset, size), value groups and constants.
 LAYOUTS = {
+    'battery_state': {
+        'size': 44,
+        'request': False,
+        'version': 1,
+        'fields': {'version': (0, 1), 'length': (1, 1), 'component_count': (2, 1), 'reserved': (3, 1), 'control_session': (4, 4), 'left_raw_level': (8, 1), 'left_raw_status': (9, 1), 'left_flags': (10, 1), 'left_reserved': (11, 1), 'left_age_milliseconds': (12, 4), 'left_revision': (16, 4), 'right_raw_level': (20, 1), 'right_raw_status': (21, 1), 'right_flags': (22, 1), 'right_reserved': (23, 1), 'right_age_milliseconds': (24, 4), 'right_revision': (28, 4), 'case_raw_level': (32, 1), 'case_raw_status': (33, 1), 'case_flags': (34, 1), 'case_reserved': (35, 1), 'case_age_milliseconds': (36, 4), 'case_revision': (40, 4)},
+        'signed': (),
+        'groups': {},
+        'flag_groups': (),
+        'constants': {'component_count': 3, 'records_offset': 8},
+    },
+    'battery_state_record': {
+        'size': 12,
+        'request': False,
+        'fields': {'raw_level': (0, 1), 'raw_status': (1, 1), 'flags': (2, 1), 'reserved': (3, 1), 'age_milliseconds': (4, 4), 'revision': (8, 4)},
+        'signed': (),
+        'groups': {'flag': {'observed': 1}},
+        'flag_groups': ('flag',),
+        'constants': {'raw_unknown': 255},
+    },
     'configure_audio_profile': {
         'size': 7,
         'request': True,

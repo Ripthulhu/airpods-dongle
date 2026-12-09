@@ -5,6 +5,14 @@
 
 static unsigned setting_writes, profile_writes, game_writes, starts, stops, polls;
 static unsigned legacy_snapshots,extended_snapshots;
+static dongle_readback_t battery_readback;
+static bool battery_ready;
+static uint32_t battery_session;
+static uint64_t battery_now;
+bool aacp_control_ready(void) {return battery_ready;}
+uint32_t aacp_control_session(void) {return battery_session;}
+const dongle_readback_t *aacp_control_readback(void) {return &battery_readback;}
+uint64_t dongle_uptime_ms(void) {return battery_now;}
 static uint8_t result=DONGLE_ACCEPTED;
 static uint8_t expected_setting_id=0x28;
 static bool diagnostic_scan_paused;
@@ -134,7 +142,62 @@ void dongle_playback_poll(void) {polls++;}
 void dongle_finder_poll(void) {polls++;}
 void dongle_finder_disconnect(uint8_t client) {assert(client<2);stops++;}
 
+static void battery_state_feature(void) {
+    uint8_t request[2] = {28, 0}, out[64];
+    uint16_t length = 99;
+    dongle_readback_clear(&battery_readback);
+    memset(out, 0xa5, sizeof(out));
+    battery_session = 42;
+    battery_ready = false;
+    assert(dongle_features_request(0, request, 1, out, sizeof(out), &length) == DONGLE_RPC_ERROR_DISCONNECTED && !length);
+    assert(out[0] == 0xa5);
+    battery_ready = true;
+    battery_session = 0;
+    assert(dongle_features_request(1, request, 1, out, sizeof(out), &length) == DONGLE_RPC_ERROR_DISCONNECTED && !length);
+    battery_session = 42;
+    assert(dongle_features_request(0, request, 2, out, sizeof(out), &length) == DONGLE_RPC_ERROR_MALFORMED && !length);
+    assert(dongle_features_request(0, request, 1, out, 43, &length) == DONGLE_RPC_ERROR_MALFORMED && !length);
+    assert(!dongle_features_request(0, request, 1, out, sizeof(out), &length) && length == 44);
+    const uint8_t empty[] = {
+        1,44,3,0,42,0,0,0,
+        255,255,0,0,255,255,255,255,0,0,0,0,
+        255,255,0,0,255,255,255,255,0,0,0,0,
+        255,255,0,0,255,255,255,255,0,0,0,0,
+    };
+    assert(!memcmp(out, empty, sizeof(empty)) && out[44] == 0xa5);
+
+    const uint8_t policy_report[] = {4,0,4,0,4,0,2, 4,1,80,5,0, 2,1,79,6,0};
+    dongle_readback_packet(&battery_readback, policy_report, sizeof(policy_report), 100);
+    battery_now = 200;
+    dongle_readback_t before = battery_readback;
+    for (uint8_t client = 0; client < 2; ++client) {
+        out[0] = 28;
+        assert(!dongle_features_request(client, out, 1, out, sizeof(out), &length) && length == 44);
+        assert(out[0] == 1 && out[1] == 44 && out[2] == 3 && !out[3] && dongle_u32(out+4) == 42);
+        assert(out[8] == 80 && out[9] == 5 && out[10] == 1 && !out[11]);
+        assert(out[20] == 79 && out[21] == 6 && out[22] == 1 && !out[23]);
+        assert(dongle_u32(out+12) == 100u+client && dongle_u32(out+16) == 1);
+        assert(dongle_u32(out+24) == 100u+client && dongle_u32(out+28) == 1);
+        assert(!memcmp(out+32, empty+32, 12));
+        assert(!memcmp(&battery_readback, &before, sizeof(before)));
+        ++battery_now;
+    }
+    const uint8_t unknown_report[] = {4,0,4,0,4,0,2, 4,1,88,4,0, 8,1,255,255,0};
+    dongle_readback_packet(&battery_readback, unknown_report, sizeof(unknown_report), 300);
+    battery_now = 350;
+    assert(!dongle_features_request(1, request, 1, out, sizeof(out), &length));
+    assert(out[8] == 88 && out[9] == 4 && out[10] == 1 && dongle_u32(out+12) == 50 && dongle_u32(out+16) == 2);
+    assert(out[32] == 255 && out[33] == 255 && out[34] == 1 && dongle_u32(out+36) == 50 && dongle_u32(out+40) == 1);
+    assert(dongle_u32(out+24) == 250 && dongle_u32(out+28) == 1);
+    battery_now = UINT64_C(1) << 33;
+    assert(!dongle_features_request(0, request, 1, out, sizeof(out), &length));
+    assert(dongle_u32(out+12) == UINT32_MAX-1u && dongle_u32(out+24) == UINT32_MAX-1u && dongle_u32(out+36) == UINT32_MAX-1u);
+    battery_ready = false;
+    assert(dongle_features_request(0, request, 1, out, sizeof(out), &length) == DONGLE_RPC_ERROR_DISCONNECTED && !length);
+}
+
 int main(void) {
+    battery_state_feature();
     uint8_t out[64],p[64]={1,0x28,0xef,0xcd,0xab,0x89};uint16_t n=99;
     uint8_t priority_request[9]={25};
     assert(dongle_features_request(1,priority_request,1,out,64,&n)==7 && !n);

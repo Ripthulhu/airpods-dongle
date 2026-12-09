@@ -10,6 +10,32 @@
 #include "../btstack/phone_sink.h"
 #include "../btstack/volume_authority.h"
 
+static uint8_t battery_state(uint8_t *out, uint16_t *length) {
+    uint32_t session = aacp_control_session();
+    if (!session || !aacp_control_ready()) return DONGLE_RPC_ERROR_DISCONNECTED;
+    const dongle_readback_t *state = aacp_control_readback();
+    uint64_t now = dongle_uptime_ms();
+    memset(out, 0, DONGLE_BATTERY_STATE_SIZE);
+    out[DONGLE_BATTERY_STATE_OFFSET_VERSION] = DONGLE_BATTERY_STATE_VERSION;
+    out[DONGLE_BATTERY_STATE_OFFSET_LENGTH] = DONGLE_BATTERY_STATE_SIZE;
+    out[DONGLE_BATTERY_STATE_OFFSET_COMPONENT_COUNT] = DONGLE_BATTERY_STATE_COMPONENT_COUNT;
+    dongle_put32(out + DONGLE_BATTERY_STATE_OFFSET_CONTROL_SESSION, session);
+    for (unsigned slot = 0; slot < DONGLE_BATTERY_STATE_COMPONENT_COUNT; ++slot) {
+        uint8_t *record = out + DONGLE_BATTERY_STATE_RECORDS_OFFSET + slot * DONGLE_BATTERY_STATE_RECORD_SIZE;
+        bool observed = state->known[slot];
+        record[DONGLE_BATTERY_STATE_RECORD_OFFSET_RAW_LEVEL] = observed ? state->raw_level[slot] :
+            DONGLE_BATTERY_STATE_RECORD_RAW_UNKNOWN;
+        record[DONGLE_BATTERY_STATE_RECORD_OFFSET_RAW_STATUS] = observed ? state->raw_status[slot] :
+            DONGLE_BATTERY_STATE_RECORD_RAW_UNKNOWN;
+        record[DONGLE_BATTERY_STATE_RECORD_OFFSET_FLAGS] = observed ? DONGLE_BATTERY_STATE_RECORD_FLAG_OBSERVED : 0;
+        dongle_put32(record + DONGLE_BATTERY_STATE_RECORD_OFFSET_AGE_MILLISECONDS,
+            dongle_readback_age(state, slot, now));
+        dongle_put32(record + DONGLE_BATTERY_STATE_RECORD_OFFSET_REVISION, observed ? state->revision[slot] : 0);
+    }
+    *length = DONGLE_BATTERY_STATE_SIZE;
+    return 0;
+}
+
 static uint16_t radio_snapshot(uint8_t *out,uint16_t capacity) {
     if(capacity<128)return 0;
     bt_hci_radio_diagnostics_t radio={0};
@@ -177,6 +203,9 @@ uint8_t dongle_features_request(uint8_t client,const uint8_t *p,uint16_t size,
         case DONGLE_FEATURE_READ_FIRMWARE_VERSION:
             if(size!=1)return DONGLE_RPC_ERROR_MALFORMED;
             *length=firmware_info(out,capacity);return *length?0:DONGLE_RPC_ERROR_MALFORMED;
+        case DONGLE_FEATURE_READ_BATTERY_STATE:
+            if(size!=1 || capacity<DONGLE_BATTERY_STATE_SIZE)return DONGLE_RPC_ERROR_MALFORMED;
+            return battery_state(out,length);
         case DONGLE_FEATURE_RESTART_AUDIO: {
             if (client != DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
             if (size != DONGLE_RESTART_AUDIO_REQUEST_SIZE || capacity < DONGLE_RESTART_AUDIO_STATUS_SIZE ||

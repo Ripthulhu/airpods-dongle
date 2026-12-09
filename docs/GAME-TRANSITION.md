@@ -9,6 +9,13 @@ continues at 10 ms per packet and leaves the drain to the AirPods. Below-target
 reports use the existing bounded refill. Off still requests 150 ms. The Pico's
 20 ms USB queue target and its 60 ms transport recovery budget are separate.
 
+The above-target 15 ms path performs no source-clock correction, so it accepts
+a fresh valid delay report even when the hypothetical difference exceeds
+500 ms. The report still has to follow the current target write within the
+existing two-second window. Zero, `0xffff`, stale revisions and pre-write
+reports remain invalid. The 500 ms correction limit still applies to the
+60 ms comparison mode and normal-buffer restoration.
+
 On an owned USB start with Game Mode enabled, the Pico starts AAC-ELD and
 waits for 500 ms of warm streaming before requesting the low target. An
 accepted AVDTP Suspend retires the previous delay report. If the buds had
@@ -168,7 +175,9 @@ short bass-envelope change can remain, although it avoids the former 10% pitch
 bend. Do not describe synthetic pitch checks as listening acceptance.
 
 Delay corrections above 500 ms are rejected before changing the sample clock,
-matching Android's admission bound. The existing ten-second safeguard remains.
+matching Android's finite-work admission bound. This does not reject the
+15 ms above-target path, which leaves that clock unchanged. The existing
+ten-second safeguard remains.
 
 ## Asynchronous USB playback
 

@@ -61,11 +61,57 @@ request, staged and committed exactly like ATT/AACP requests. Its first byte is:
 | 21: authorized handover | action u8 (0 release, 1 acquire), expected intent revision u32, nonzero request nonce u32 | routing snapshot; capability 512 |
 | 23: reconnect policy | query: none; set: mode u8 (0 Manual, 1 Automatic) | version u8=1, effective mode u8 |
 | 24: firmware version | none | version u8=1, major u8, minor u8, patch u16 little-endian, variant u8 (0 standard, 1 experimental radio0076) |
+| 28: battery state | none | 44-byte version-1 AACP battery snapshot; accepted control session required |
 
 Feature 24 reports the running firmware's project version, so a host can tell whether a
 newer release exists without entering BOOTSEL. It is read-only, allowed for every client
 and at any time, and needs no capability bit: older firmware rejects it as unsupported
 (error 7) without changes.
+
+## Detailed battery state
+
+Feature 28 is read-only and available to USB and the bonded-phone control
+transport. It requires the current AACP service to be ready and returns
+disconnected otherwise. Older firmware returns unsupported (RPC error 7).
+The legacy report-2 layout, capability bits and reserved bytes are unchanged.
+
+| Offset | Field |
+| --- | --- |
+| 0–3 | Version 1, total length 44, component count 3, reserved zero |
+| 4–7 | Current nonzero AACP control session, u32 |
+| 8–19 | Left observation |
+| 20–31 | Right observation |
+| 32–43 | Case observation |
+
+Each observation is 12 bytes:
+
+| Record offset | Field |
+| --- | --- |
+| 0 | Raw AACP percentage, 0–100 or 255 unavailable |
+| 1 | Raw AACP status; preserve unknown values |
+| 2 | Flags: bit 0 means reported in this control session; other bits zero |
+| 3 | Reserved zero |
+| 4–7 | Report age in milliseconds, u32 |
+| 8–11 | Nonzero component receipt revision, u32 |
+
+A never-reported component has raw percentage and status 255, flags zero,
+age `0xffffffff` and revision zero. An observed component has a finite age
+(saturating at `0xfffffffe`) and nonzero revision. Identical reports still
+advance that component's revision; omitted components retain their age and
+revision. Control-service retirement clears all observations. Bind a stored
+snapshot to its USB/phone connection, selected pair and AACP session.
+
+Status 1 is active charging, 2 not charging, 4 disconnected, 5 Optimized Charge
+Limit (DEOC), and 6 Optimized Battery Charging (OBC). Status zero remains
+unknown. A raw level of 255 or status 4 makes the component unavailable;
+retain its raw fields for diagnostics. Only status 1 with an available
+percentage sets report-2's charging bit. Policy holds remain present battery
+observations without claiming active charging.
+
+Battery messages require exact framing and valid percentages. Duplicate
+known component records invalidate the entire message before any component
+is changed. The snapshot contains only AACP reports; nearby case broadcasts
+continue to use the existing independent report-2 aggregation.
 
 ## Explicit routing handover
 

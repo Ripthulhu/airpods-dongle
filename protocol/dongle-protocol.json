@@ -206,7 +206,8 @@
     {"name": "read_firmware_version", "value": 24, "request_size": 1},
     {"name": "diagnostic_a2dp_priority", "value": 25, "request_size": 1, "clients": ["usb"]},
     {"name": "airpods_update_transport", "value": 26, "clients": ["usb"]},
-    {"name": "restart_audio", "value": 27, "request_size": 6, "clients": ["usb"]}
+    {"name": "restart_audio", "value": 27, "request_size": 6, "clients": ["usb"]},
+    {"name": "read_battery_state", "value": 28, "request_size": 1}
   ],
   "settings_snapshot_selectors": [{"name": "legacy", "request": [2]}, {"name": "extended", "request": [2, 1], "selector": 1}],
   "reconnect_policies": [{"name": "manual", "value": 0}, {"name": "automatic", "value": 1}],
@@ -342,10 +343,12 @@
       "components": [{"name": "left", "value": 4}, {"name": "right", "value": 2}, {"name": "case", "value": 8}],
       "level_unknown": 255,
       "statuses": [
+        {"name": "unknown", "value": 0, "charging": false, "comment": "Preserve the status-zero full-charge versus unavailable ambiguity."},
         {"name": "charging", "value": 1, "charging": true},
         {"name": "not_charging", "value": 2, "charging": false},
         {"name": "disconnected", "value": 4, "charging": false},
-        {"name": "optimized_charging", "value": 5, "charging": true}
+        {"name": "optimized_charging", "value": 5, "charging": false, "comment": "Dynamic End of Charging / Optimized Charge Limit engaged; not active charging."},
+        {"name": "optimized_battery_charging", "value": 6, "charging": false, "comment": "Optimized Battery Charging engaged; distinct from DEOC and not active charging."}
       ]
     },
     "control_command_size": 11,
@@ -393,6 +396,53 @@
     {"name": "phone", "value": 2, "comment": "Phone music or a call."}
   ],
   "layouts": [
+    {
+      "name": "battery_state",
+      "comment": "Feature 28 response: raw current-session AACP battery observations. Three battery_state_record entries in left, right, case order; no BLE substitution or inferred charge target.",
+      "version": 1,
+      "size": 44,
+      "fields": [
+        {"name": "version", "offset": 0, "size": 1},
+        {"name": "length", "offset": 1, "size": 1},
+        {"name": "component_count", "offset": 2, "size": 1},
+        {"name": "reserved", "offset": 3, "size": 1},
+        {"name": "control_session", "offset": 4, "size": 4},
+        {"name": "left_raw_level", "offset": 8, "size": 1},
+        {"name": "left_raw_status", "offset": 9, "size": 1},
+        {"name": "left_flags", "offset": 10, "size": 1},
+        {"name": "left_reserved", "offset": 11, "size": 1},
+        {"name": "left_age_milliseconds", "offset": 12, "size": 4},
+        {"name": "left_revision", "offset": 16, "size": 4},
+        {"name": "right_raw_level", "offset": 20, "size": 1},
+        {"name": "right_raw_status", "offset": 21, "size": 1},
+        {"name": "right_flags", "offset": 22, "size": 1},
+        {"name": "right_reserved", "offset": 23, "size": 1},
+        {"name": "right_age_milliseconds", "offset": 24, "size": 4},
+        {"name": "right_revision", "offset": 28, "size": 4},
+        {"name": "case_raw_level", "offset": 32, "size": 1},
+        {"name": "case_raw_status", "offset": 33, "size": 1},
+        {"name": "case_flags", "offset": 34, "size": 1},
+        {"name": "case_reserved", "offset": 35, "size": 1},
+        {"name": "case_age_milliseconds", "offset": 36, "size": 4},
+        {"name": "case_revision", "offset": 40, "size": 4}
+      ],
+      "constants": [{"name": "component_count", "value": 3}, {"name": "records_offset", "value": 8}]
+    },
+    {
+      "name": "battery_state_record",
+      "comment": "One raw AACP battery observation, never refreshed by a host read. Observed includes unavailable levels and unknown statuses. Revisions are nonzero per-component receipts within control_session, not write acknowledgements.",
+      "size": 12,
+      "fields": [
+        {"name": "raw_level", "offset": 0, "size": 1},
+        {"name": "raw_status", "offset": 1, "size": 1},
+        {"name": "flags", "offset": 2, "size": 1},
+        {"name": "reserved", "offset": 3, "size": 1},
+        {"name": "age_milliseconds", "offset": 4, "size": 4},
+        {"name": "revision", "offset": 8, "size": 4}
+      ],
+      "groups": [{"name": "flag", "flags": true, "values": [{"name": "observed", "value": 1}]}],
+      "constants": [{"name": "raw_unknown", "value": 255}]
+    },
     {
       "name": "configure_audio_profile",
       "comment": "Feature 3 request; answered with an audio_profile snapshot.",

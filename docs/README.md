@@ -13,7 +13,7 @@ Living reference documents, kept current with the firmware:
 - [PHONE-TRANSPORT.md](PHONE-TRANSPORT.md): the phone Bluetooth bridge, audio ownership and the experimental call path.
 - [CYW43-TRANSPORT.md](CYW43-TRANSPORT.md): the shared CYW43 bus repair carried as SDK patches.
 - [IMPLEMENTATION.md](IMPLEMENTATION.md): reviewed differences from the upstream forks this firmware derives from.
-- [ANDROID-PROTOCOL-PARITY.md](ANDROID-PROTOCOL-PARITY.md): the dongle and Android client protocol comparison.
+- [ANDROID-PROTOCOL-PARITY.md](ANDROID-PROTOCOL-PARITY.md): the current LibrePods comparison, implemented firmware ports and remaining NTPods integration work.
 - [AUDIT.md](AUDIT.md): the phone bridge and NTPods USB audit.
 - [HISTORY.md](HISTORY.md): the earlier README with per-version status and hardware checks.
 - [releases/](releases/): release notes, one file per firmware version.

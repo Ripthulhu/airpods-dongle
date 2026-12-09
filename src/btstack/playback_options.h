@@ -161,6 +161,11 @@ static inline bool playback_game_fresh_report(const playback_game_t *s, uint32_t
                                               uint16_t delay, uint32_t arrival) {
     if (!s->waiting_report || revision==s->report_revision || !delay || delay==UINT16_MAX ||
         (uint32_t)(arrival-s->sent_since)>=2000u) return false;
+#if AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL
+    // A fresh above-target report at 15 ms leaves source cadence unchanged.
+    // The finite-work cap belongs only to paths that actually adjust that clock.
+    if (s->target==PLAYBACK_GAME_TARGET_MS && delay>s->target*10u) return true;
+#endif
     // The buds report their current delay in tenths of a millisecond. It may
     // differ from the requested buffer, but a >500 ms correction is implausible.
     return delay <= (s->target+500u)*10u;

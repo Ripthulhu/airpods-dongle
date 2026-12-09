@@ -140,6 +140,9 @@ static int avdtp_source_connect(uint8_t *peer, uint16_t *cid) {
 }
 static void a2dp_demo_timer_stop(void *p) { (void)p; media_tracker.streaming = is_streaming = false; }
 static void aacp_disconnect(void) {game_ready=false;}
+static unsigned control_connects;
+static uint8_t control_peer[6];
+static void aacp_connect(uint8_t *peer) {++control_connects;memcpy(control_peer,peer,sizeof(control_peer));}
 static struct {uint8_t peer[6];uint16_t cid;uint32_t since;} passive_attempt;
 enum {AVDTP_SIGNALING_CONNECTION_OPENED=1,AVDTP_SIGNALING_CONNECTION_W4_L2CAP_DISCONNECTED};
 typedef struct {uint8_t remote_addr[6];unsigned state;} avdtp_connection_t;
@@ -981,6 +984,34 @@ static void reconnect_policy_fixture(void) {
     policy_storage_ready=policy_write_ok=true;stored_automatic=false;policy_reads=policy_writes=0;
     connects=0;now=0;reconnect_since=0;reconnect_delay=1000;playback_reconnect_policy_load();
 }
+static void explicit_connect_reopens_control_on_retained_media(void) {
+    reconnect_policy_fixture();
+    a2dp_is_connected_flag=true;media_tracker.avdtp_cid=20;
+    memcpy(cur_active_device,address,6);
+    audio_owned=game_ready=false;control_connects=0;
+    routing_state=(aacp_routing_state_t){.revision=1};
+    reconnect_automatic=true;
+    for(unsigned i=0;i<20;++i)playback_reconnect_poll(now+=8000);
+    avdtp_source_establish_stream();
+    assert(!control_connects && !connects && !connection_requested);
+    // An existing profile-recovery permission is not a new takeover request.
+    profile_pending=true;profile_since=now;memcpy(profile_peer,address,6);
+    avdtp_source_establish_stream();
+    assert(!control_connects && !connects);
+    profile_pending=false;
+    assert(dongle_routing_request(1,routing_state.revision,1)==DONGLE_ACCEPTED);
+    assert(control_connects==1 && !memcmp(control_peer,address,6));
+    assert(!connects && a2dp_is_connected_flag && !audio_owned && !game_ready);
+    // A pending new-pair request must wait for the old media peer to retire.
+    cur_active_device[0]^=1;
+    avdtp_source_establish_stream();
+    assert(control_connects==1 && !connects);
+    a2dp_is_connected_flag=false;
+    avdtp_source_establish_stream();
+    assert(control_connects==1 && connects==1 && a2dp_connect_pending);
+    reconnect_policy_fixture();
+    audio_owned=true;
+}
 
 static void reconnect_policy_is_verified_and_respects_manual_release(void) {
     bool automatic=true;
@@ -1087,6 +1118,7 @@ static void passive_profile_survives_long_absence_and_one_lost_sdk_callback(void
     reconnect_policy_fixture();
 }
 int main(int argc,char **argv) {
+    explicit_connect_reopens_control_on_retained_media();
     passive_profile_survives_long_absence_and_one_lost_sdk_callback();
     if(argc==2 && !strcmp(argv[1],"pair_selection_race")) {selected_pair_waits_for_the_old_signaling_release();return 0;}
     if(argc==2 && !strcmp(argv[1],"pair_retirement")) {pairing_cannot_reconnect_an_unsaved_ram_peer();return 0;}

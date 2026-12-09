@@ -478,9 +478,6 @@ static void compare_eld_waits(void) {
                 blocked_until = late_packet.request_us / 1000u + 40;
             } else {
                 advance(40); // USB input continues while the encoder worker is unscheduled.
-#ifdef PLAYBACK_SDK_RTP
-                sdk_expected_offset = 5;
-#endif
             }
             while (eld_packets == 20 && now < 300) step();
             assert(eld_packets == 21 && late_packet.state == LATE_PACKET_CAPTURED);
@@ -491,6 +488,13 @@ static void compare_eld_waits(void) {
                          : (before_prepare >= 40000u && after_ready < 2000u));
             assert(late_packet.encode_end_us - late_packet.encode_start_us == 4000u);
             assert(late_packet.rtp - late_packet.previous_rtp == 480);
+            if (!after) {
+                // This was a late worker, not missing source audio: full old units
+                // remain both in the PCM ring and on the source clock.
+                assert(late_packet.debt_frames>=960 && late_packet.pcm_used>=late_packet.debt_frames);
+                assert(media_tracker.samples_ready>=PLAYBACK_ELD_FRAME_SAMPLES);
+                assert(!rtp_source_wait.skip && !playback_metrics.pcm_underflows);
+            }
             unsigned following = eld_packets;
             while (eld_packets < following + 100 && now < 1500) step();
             assert(eld_packets == following + 100 && eld_units == eld_packets);
@@ -522,6 +526,10 @@ static void sdk_refused_source_wait(enum retry_scope route) {
     blocked_until=now+100;
     while (!send_requested && now<blocked_until) step();
     assert(send_requested && media_tracker.codec_num_frames==1);
+    // Isolate the existing no-debt admission/retry contract. The natural late-worker
+    // cases above retain their debt and must never manufacture this condition.
+    uint32_t deferred_debt=media_tracker.samples_ready;
+    media_tracker.samples_ready=0;
     sdk_check_sequence=true;
     sdk_expected_offset=5;
     send_requested=false;
@@ -529,6 +537,8 @@ static void sdk_refused_source_wait(enum retry_scope route) {
     a2dp_demo_send_media_packet();
     assert(!send_failures && eld_packets==20 && media_tracker.codec_ready_to_send==2);
     assert(rtp_source_wait.attempted && rtp_source_wait.skip==5);
+    // Work accrued after header selection cannot rewrite that refused packet.
+    media_tracker.samples_ready=deferred_debt;
     uint16_t size;
     const uint8_t *wire=rtp_sdk_test_last_packet(&size);
     assert(size>=16 && ((wire[2]<<8)|wire[3])==SDK_RTP_FIRST+19);

@@ -224,6 +224,7 @@ pub mod feature {
     pub const DIAGNOSTIC_A2DP_PRIORITY: u8 = 25;
     pub const AIRPODS_UPDATE_TRANSPORT: u8 = 26;
     pub const RESTART_AUDIO: u8 = 27;
+    pub const READ_BATTERY_STATE: u8 = 28;
 }
 
 pub mod settings_lease_action {
@@ -439,6 +440,81 @@ pub mod setting {
         pub const ID: u8 = 47;
         pub const ON: u32 = 1;
         pub const OFF: u32 = 2;
+    }
+
+}
+
+pub mod battery_state {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 44;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const LENGTH_OFFSET: usize = 1;
+    pub const LENGTH_SIZE: usize = 1;
+    pub const COMPONENT_COUNT_OFFSET: usize = 2;
+    pub const COMPONENT_COUNT_SIZE: usize = 1;
+    pub const RESERVED_OFFSET: usize = 3;
+    pub const RESERVED_SIZE: usize = 1;
+    pub const CONTROL_SESSION_OFFSET: usize = 4;
+    pub const CONTROL_SESSION_SIZE: usize = 4;
+    pub const LEFT_RAW_LEVEL_OFFSET: usize = 8;
+    pub const LEFT_RAW_LEVEL_SIZE: usize = 1;
+    pub const LEFT_RAW_STATUS_OFFSET: usize = 9;
+    pub const LEFT_RAW_STATUS_SIZE: usize = 1;
+    pub const LEFT_FLAGS_OFFSET: usize = 10;
+    pub const LEFT_FLAGS_SIZE: usize = 1;
+    pub const LEFT_RESERVED_OFFSET: usize = 11;
+    pub const LEFT_RESERVED_SIZE: usize = 1;
+    pub const LEFT_AGE_MILLISECONDS_OFFSET: usize = 12;
+    pub const LEFT_AGE_MILLISECONDS_SIZE: usize = 4;
+    pub const LEFT_REVISION_OFFSET: usize = 16;
+    pub const LEFT_REVISION_SIZE: usize = 4;
+    pub const RIGHT_RAW_LEVEL_OFFSET: usize = 20;
+    pub const RIGHT_RAW_LEVEL_SIZE: usize = 1;
+    pub const RIGHT_RAW_STATUS_OFFSET: usize = 21;
+    pub const RIGHT_RAW_STATUS_SIZE: usize = 1;
+    pub const RIGHT_FLAGS_OFFSET: usize = 22;
+    pub const RIGHT_FLAGS_SIZE: usize = 1;
+    pub const RIGHT_RESERVED_OFFSET: usize = 23;
+    pub const RIGHT_RESERVED_SIZE: usize = 1;
+    pub const RIGHT_AGE_MILLISECONDS_OFFSET: usize = 24;
+    pub const RIGHT_AGE_MILLISECONDS_SIZE: usize = 4;
+    pub const RIGHT_REVISION_OFFSET: usize = 28;
+    pub const RIGHT_REVISION_SIZE: usize = 4;
+    pub const CASE_RAW_LEVEL_OFFSET: usize = 32;
+    pub const CASE_RAW_LEVEL_SIZE: usize = 1;
+    pub const CASE_RAW_STATUS_OFFSET: usize = 33;
+    pub const CASE_RAW_STATUS_SIZE: usize = 1;
+    pub const CASE_FLAGS_OFFSET: usize = 34;
+    pub const CASE_FLAGS_SIZE: usize = 1;
+    pub const CASE_RESERVED_OFFSET: usize = 35;
+    pub const CASE_RESERVED_SIZE: usize = 1;
+    pub const CASE_AGE_MILLISECONDS_OFFSET: usize = 36;
+    pub const CASE_AGE_MILLISECONDS_SIZE: usize = 4;
+    pub const CASE_REVISION_OFFSET: usize = 40;
+    pub const CASE_REVISION_SIZE: usize = 4;
+    pub const COMPONENT_COUNT: u8 = 3;
+    pub const RECORDS_OFFSET: u8 = 8;
+}
+
+pub mod battery_state_record {
+    pub const SIZE: usize = 12;
+    pub const RAW_LEVEL_OFFSET: usize = 0;
+    pub const RAW_LEVEL_SIZE: usize = 1;
+    pub const RAW_STATUS_OFFSET: usize = 1;
+    pub const RAW_STATUS_SIZE: usize = 1;
+    pub const FLAGS_OFFSET: usize = 2;
+    pub const FLAGS_SIZE: usize = 1;
+    pub const RESERVED_OFFSET: usize = 3;
+    pub const RESERVED_SIZE: usize = 1;
+    pub const AGE_MILLISECONDS_OFFSET: usize = 4;
+    pub const AGE_MILLISECONDS_SIZE: usize = 4;
+    pub const REVISION_OFFSET: usize = 8;
+    pub const REVISION_SIZE: usize = 4;
+    pub const RAW_UNKNOWN: u8 = 255;
+    pub mod flag {
+        pub const OBSERVED: u8 = 1;
+        pub const UNDEFINED_BITS: u8 = 254;
     }
 
 }

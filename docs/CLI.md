@@ -16,6 +16,8 @@ python tools/airpods.py --help
 python tools/airpods.py help set
 python tools/airpods.py help mode
 python tools/airpods.py status
+python tools/airpods.py battery
+python tools/airpods.py battery --json
 python tools/airpods.py case-firmware
 python tools/airpods.py check-update
 python tools/airpods.py check-update --verify-download
@@ -52,6 +54,7 @@ open during ordinary HID commands. Firmware installation needs the serial port.
 |---|---|
 | `help [COMMAND_OR_SETTING]` | Commands, examples and accepted values; never opens hardware |
 | `status` | Connection, settings readiness, output codec and cached batteries |
+| `battery [--json]` | Current-session AACP percentages, raw charging states, report ages and revisions |
 | `firmware` | Version of the firmware running on the Pico dongle |
 | `case-firmware` | Fresh charging case firmware build reported by the connected AirPods Pro 3 |
 | `check-update [--verify-download]` | Compare the connected AirPods Pro 3 earbud build with Apple's public catalog |
@@ -65,6 +68,19 @@ open during ordinary HID commands. Firmware installation needs the serial port.
 | `settings` | Cached scalar settings, with report age or an explicit unknown value |
 | `get SETTING` | One scalar report, or a guarded live hearing/EQ read |
 | `set SETTING VALUE` | Validate, send once and wait for a fresh matching device report |
+
+`battery` reads the three components' latest AACP reports. It distinguishes
+active charging from **Optimized Charge Limit** (status 5) and **Optimized
+Battery Charging** (status 6). An omitted component keeps its original age;
+an unreported component stays unknown. Unknown status values, including zero,
+are preserved without assuming a full battery. `--json` includes the raw
+percentage, raw status, receipt revision and AACP control session.
+
+This read requires an accepted AirPods control connection and firmware with
+feature 28. Older firmware returns unsupported. It does not subscribe to a new
+stream, change charging preferences, or merge nearby BLE observations into the
+AACP snapshot. The existing `status` command still works with older firmware
+and reports the dongle's ordinary cached battery view.
 
 Use `restart-audio` if AAC-ELD playback keeps glitching while the dongle still
 owns audio. Leave the USB player or Bluetooth relay playing and close the

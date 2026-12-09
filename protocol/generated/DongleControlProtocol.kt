@@ -259,6 +259,7 @@ internal object DongleControlProtocol {
         const val AIRPODS_UPDATE_TRANSPORT = 26
         /** Accepted only from the USB client. */
         const val RESTART_AUDIO = 27
+        const val READ_BATTERY_STATE = 28
     }
 
     object SettingsLeaseAction {
@@ -490,6 +491,72 @@ internal object DongleControlProtocol {
         /** Tone volume is sent as this flag plus a percentage. */
         const val TONE_VOLUME_FLAG = 20480L
         const val MAXIMUM_PERCENT = 100L
+    }
+
+    /**
+     * Feature 28 response: raw current-session AACP battery observations. Three
+     * battery_state_record entries in left, right, case order; no BLE substitution or inferred
+     * charge target.
+     */
+    object BatteryState {
+        const val SIZE = 44
+        const val VERSION = 1
+        const val VERSION_OFFSET = 0
+        const val LENGTH_OFFSET = 1
+        const val COMPONENT_COUNT_OFFSET = 2
+        const val RESERVED_OFFSET = 3
+        const val CONTROL_SESSION_OFFSET = 4
+        const val CONTROL_SESSION_SIZE = 4
+        const val LEFT_RAW_LEVEL_OFFSET = 8
+        const val LEFT_RAW_STATUS_OFFSET = 9
+        const val LEFT_FLAGS_OFFSET = 10
+        const val LEFT_RESERVED_OFFSET = 11
+        const val LEFT_AGE_MILLISECONDS_OFFSET = 12
+        const val LEFT_AGE_MILLISECONDS_SIZE = 4
+        const val LEFT_REVISION_OFFSET = 16
+        const val LEFT_REVISION_SIZE = 4
+        const val RIGHT_RAW_LEVEL_OFFSET = 20
+        const val RIGHT_RAW_STATUS_OFFSET = 21
+        const val RIGHT_FLAGS_OFFSET = 22
+        const val RIGHT_RESERVED_OFFSET = 23
+        const val RIGHT_AGE_MILLISECONDS_OFFSET = 24
+        const val RIGHT_AGE_MILLISECONDS_SIZE = 4
+        const val RIGHT_REVISION_OFFSET = 28
+        const val RIGHT_REVISION_SIZE = 4
+        const val CASE_RAW_LEVEL_OFFSET = 32
+        const val CASE_RAW_STATUS_OFFSET = 33
+        const val CASE_FLAGS_OFFSET = 34
+        const val CASE_RESERVED_OFFSET = 35
+        const val CASE_AGE_MILLISECONDS_OFFSET = 36
+        const val CASE_AGE_MILLISECONDS_SIZE = 4
+        const val CASE_REVISION_OFFSET = 40
+        const val CASE_REVISION_SIZE = 4
+        const val COMPONENT_COUNT = 3
+        const val RECORDS_OFFSET = 8
+    }
+
+    /**
+     * One raw AACP battery observation, never refreshed by a host read. Observed includes
+     * unavailable levels and unknown statuses. Revisions are nonzero per-component receipts within
+     * control_session, not write acknowledgements.
+     */
+    object BatteryStateRecord {
+        const val SIZE = 12
+        const val RAW_LEVEL_OFFSET = 0
+        const val RAW_STATUS_OFFSET = 1
+        const val FLAGS_OFFSET = 2
+        const val RESERVED_OFFSET = 3
+        const val AGE_MILLISECONDS_OFFSET = 4
+        const val AGE_MILLISECONDS_SIZE = 4
+        const val REVISION_OFFSET = 8
+        const val REVISION_SIZE = 4
+        const val RAW_UNKNOWN = 255
+
+        object Flag {
+            const val OBSERVED = 1
+            /** Bits the protocol leaves undefined; they must be clear. */
+            const val UNDEFINED_BITS = 0xfe
+        }
     }
 
     /** Feature 3 request; answered with an audio_profile snapshot. */

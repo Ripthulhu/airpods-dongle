@@ -50,12 +50,16 @@ static inline bool dongle_rpc_header_valid(const uint8_t *p) {
 // Each component retains its own age; omitted slots are not refreshed.
 typedef struct {
     uint8_t anc, battery[3], charging;
+    uint8_t raw_level[3], raw_status[3];
     uint64_t updated[3];
+    uint32_t revision[3];
     bool known[3];
 } dongle_readback_t;
 static inline void dongle_readback_clear(dongle_readback_t *s) {
     memset(s, 0, sizeof(*s));
     memset(s->battery, DONGLE_BATTERY_UNKNOWN, sizeof(s->battery));
+    memset(s->raw_level, DONGLE_BATTERY_UNKNOWN, sizeof(s->raw_level));
+    memset(s->raw_status, UINT8_MAX, sizeof(s->raw_status));
 }
 static inline uint32_t dongle_age_ms(uint64_t now, uint64_t updated) {
     uint64_t age=now-updated;
@@ -65,6 +69,11 @@ static inline uint32_t dongle_age_ms(uint64_t now, uint64_t updated) {
 static inline uint32_t dongle_readback_age(const dongle_readback_t *s, unsigned slot,
                                          uint64_t now) {
     return s->known[slot] ? dongle_age_ms(now,s->updated[slot]) : DONGLE_AGE_UNKNOWN;
+}
+static inline int dongle_battery_slot(uint8_t component) {
+    return component == AACP_BATTERY_COMPONENT_LEFT ? DONGLE_COMPONENT_SLOT_LEFT :
+           component == AACP_BATTERY_COMPONENT_RIGHT ? DONGLE_COMPONENT_SLOT_RIGHT :
+           component == AACP_BATTERY_COMPONENT_CASE ? DONGLE_COMPONENT_SLOT_CASE : -1;
 }
 static inline void dongle_readback_packet(dongle_readback_t *s, const uint8_t *p,
                                          unsigned size, uint64_t now) {
@@ -76,26 +85,34 @@ static inline void dongle_readback_packet(dongle_readback_t *s, const uint8_t *p
         s->anc = p[AACP_CONTROL_COMMAND_OFFSET_VALUE];
     const uint8_t count = p[AACP_BATTERY_OFFSET_COUNT];
     if (p[AACP_OFFSET_OPCODE] != AACP_OPCODE_BATTERY_REPORT || p[5] || !count ||
-        size < AACP_BATTERY_OFFSET_ENTRIES + count * AACP_BATTERY_ENTRY_SIZE) return;
+        size != AACP_BATTERY_OFFSET_ENTRIES + count * AACP_BATTERY_ENTRY_SIZE) return;
     // Validate the entire battery report before changing any slot.
+    unsigned seen = 0;
     for (unsigned i = 0; i < count; ++i) {
-        uint8_t level = p[AACP_BATTERY_OFFSET_ENTRIES + i * AACP_BATTERY_ENTRY_SIZE + AACP_BATTERY_ENTRY_OFFSET_LEVEL_PERCENT];
+        const uint8_t *b = p + AACP_BATTERY_OFFSET_ENTRIES + i * AACP_BATTERY_ENTRY_SIZE;
+        uint8_t level = b[AACP_BATTERY_ENTRY_OFFSET_LEVEL_PERCENT];
         if (level > 100 && level != AACP_BATTERY_LEVEL_UNKNOWN) return;
+        int slot = dongle_battery_slot(b[AACP_BATTERY_ENTRY_OFFSET_COMPONENT]);
+        if (slot < 0) continue;
+        unsigned bit = 1u << slot;
+        if (seen & bit) return;
+        seen |= bit;
     }
     for (unsigned i = 0; i < count; ++i) {
         const uint8_t *b = p + AACP_BATTERY_OFFSET_ENTRIES + i * AACP_BATTERY_ENTRY_SIZE;
         uint8_t component = b[AACP_BATTERY_ENTRY_OFFSET_COMPONENT], status = b[AACP_BATTERY_ENTRY_OFFSET_CHARGE_STATUS];
-        int slot = component == AACP_BATTERY_COMPONENT_LEFT ? DONGLE_COMPONENT_SLOT_LEFT :
-                   component == AACP_BATTERY_COMPONENT_RIGHT ? DONGLE_COMPONENT_SLOT_RIGHT :
-                   component == AACP_BATTERY_COMPONENT_CASE ? DONGLE_COMPONENT_SLOT_CASE : -1;
+        int slot = dongle_battery_slot(component);
         if (slot < 0) continue;
+        s->raw_level[slot] = b[AACP_BATTERY_ENTRY_OFFSET_LEVEL_PERCENT];
+        s->raw_status[slot] = status;
         s->battery[slot] = status == AACP_BATTERY_STATUS_DISCONNECTED ? DONGLE_BATTERY_UNKNOWN :
-                           b[AACP_BATTERY_ENTRY_OFFSET_LEVEL_PERCENT];
+                           s->raw_level[slot];
         s->charging &= (uint8_t)~(1u << slot);
-        if (s->battery[slot] <= 100 && (status == AACP_BATTERY_STATUS_CHARGING ||
-                                        status == AACP_BATTERY_STATUS_OPTIMIZED_CHARGING))
+        // DEOC (5) and OBC (6) describe policy holds, not active charging.
+        if (s->battery[slot] <= 100 && status == AACP_BATTERY_STATUS_CHARGING)
             s->charging |= 1u << slot;
         s->updated[slot] = now;
+        if (++s->revision[slot] == 0) ++s->revision[slot];
         s->known[slot] = true;
     }
 }

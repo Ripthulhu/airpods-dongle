@@ -596,7 +596,40 @@ static void owned_receiver_normal_repair(bool relay) {
     for(unsigned i=0;i<5;++i){now+=500;production_game_poll();}
     assert(requests_150==2 && requests_game==1);
 }
+static void high_game_report_keeps_nominal_source_cadence(void) {
+#if AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL
+    const uint16_t reports[] = {5260,UINT16_MAX-1u};
+    for (unsigned i=0;i<sizeof(reports)/sizeof(*reports);++i) {
+        reset_test();set_usb_streaming(true);
+        playback_game_request(&playback_game,true);
+        production_game_poll();now+=500;production_game_poll();
+        assert(requests_game==1 && playback_game.waiting_report);
+        reported_delay=reports[i];delay_arrived_ms=++now;
+        production_game_poll(); // A high cached value cannot confirm the write.
+        assert(playback_game.waiting_report && !low_latency_flush);
+        ++delay_revision;delay_arrived_ms=playback_game.sent_since-1u;
+        production_game_poll(); // Nor can a new serial with an old receipt time.
+        assert(playback_game.waiting_report && !playback_adjust_busy(&playback_adjust));
+        fresh_report(0);fresh_report(UINT16_MAX);
+        assert(playback_game.waiting_report && !playback_game.failed);
+        fresh_report(reports[i]);
+        assert(playback_game.phase==GAME_CONFIRMED && low_latency_flush);
+        assert(!playback_adjust_busy(&playback_adjust) && !playback_adjust.failed);
+        assert(playback_adjust_interval(&playback_adjust)==10 && !playback_adjust.goal_frames);
+        now+=100;production_game_poll();
+        assert(requests_game==1 && !requests_150 && !playback_game.failed);
+        // Explicit Off still writes normal buffering and requires bounded fresh proof.
+        playback_game_request(&playback_game,false);production_game_poll();
+        assert(requests_150==1 && playback_game.waiting_report);
+        fresh_report(6501);
+        assert(playback_game.waiting_report && !playback_adjust_busy(&playback_adjust));
+        fresh_report(1500);
+        assert(playback_game.phase==GAME_OFF && !playback_game.failed && !low_latency_flush);
+    }
+#endif
+}
 int main(void) {
+    high_game_report_keeps_nominal_source_cadence();
     owned_receiver_normal_repair(false);owned_receiver_normal_repair(true);
     normal_refill_respects_receiver_receipt_and_sender_capacity();
     interrupted_handoff_refill_requires_post_restart_proof();

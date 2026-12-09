@@ -371,8 +371,11 @@ number of encoded samples. This runs automatically in normal and Game Mode.
 
 The next audio unit must start preparation more than 30 ms after the previous
 successful submission. Both packets must belong to the same warmed-up USB
-stream with fresh audio, prompt encoding and prompt submission. Radio queueing,
-missing PCM, handoffs and mode transitions disqualify an interval. The receiver's
+stream with fresh audio, prompt encoding and prompt submission. Any complete
+source unit still owed for catch-up disqualifies a new adjustment: retained
+PCM will advance the receiver when sent and must not also cause skipped RTP
+positions for the same delay. Radio queueing, missing PCM, handoffs and mode
+transitions also disqualify an interval. The receiver's
 existing deadline still applies (60 ms in Game Mode, normally 150 ms). Each independent
 qualifying wait skips one outer number per complete 10 ms between the two
 preparation starts. A refused packet retains its number for retry. The sequence
@@ -393,12 +396,24 @@ Run the comparison against the prepared SDK with this command.
 python3 tools/test_rtp_sdk.py --sdk .sdk/pico-sdk --sanitize
 ```
 
-In the host test, an injected 40 ms wait before encoding and an equal wait
-after packet preparation each produced a 50 ms submission gap. Only the
-pre-encode case skipped five outer numbers. On the PC dongle, a Game Mode
-listening comparison held the encoder for 40.9 ms with ordinary numbering
-and 40.5 ms with the five-number adjustment. The listener heard clean audio
-in both cases. Both runs submitted the next 100 packets in sequence.
+In the pinned-SDK host test, an injected 40 ms wait before encoding and an
+equal wait after packet preparation each produce a 50 ms submission gap.
+USB input continues during the pre-encode delay. Both cases now preserve
+consecutive outer numbers while sending the retained PCM in its original
+order; the next 100 packets retain consecutive Apple counters and media
+timestamps too. Two repeated delays across an encoder refresh cover another
+200 headers. Tests of the older no-debt skip count and refused-header behavior
+isolate that state explicitly.
+
+The dongle does not yet have Android's positive ordinary-PCM-shortage receipt
+for the remaining no-debt skip path. The new guard prevents the demonstrated
+retained-PCM double compensation; it is not full source-gap-policy parity.
+
+The earlier PC-dongle listening comparison held the encoder for 40.9 ms with
+ordinary numbering and 40.5 ms with a five-number adjustment. The listener
+heard clean audio in both short Game Mode runs, with 100 subsequent packets
+in sequence. That observation predates the new admission guard and does not
+replace a listening check of this change.
 
 ## Collection and controlled comparisons
 
