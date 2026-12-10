@@ -176,11 +176,6 @@ static playback_duck_t encoder_duck = {.gain=PLAYBACK_DUCK_UNITY, .target=PLAYBA
 static uint32_t encoder_duck_epoch;
 static uint32_t usb_ingress_frames;
 static playback_late_packet_t late_packet;
-static struct {
-    uint32_t prepared_us, epoch, session, revision, pcm_losses, game_change;
-    uint8_t phase, skip;
-    bool baseline, attempted;
-} rtp_source_wait;
 _Static_assert(sizeof(encoder_job) <= 136, "AAC job must not consume another audio buffer");
 static bool playback_encoder_busy(void) {
     return atomic_load_explicit(&encoder_job.state, memory_order_acquire) != ENCODE_IDLE;
@@ -245,15 +240,15 @@ enum { RESTART_RETRY_WINDOW_MS = 30000u };
 static struct {
     uint32_t id, since, session, ownership, encoder_epoch, mic_generation;
     uint16_t cid, media_cid;
-    uint8_t seid, peer[6], phase, source, awaiting;
-    bool program, stopped;
+    uint8_t seid, peer[6], phase, source, awaiting, peer_signal;
+    bool program, stopped, reconciling;
 } manual_restart;
 static bool playback_restart_pending(void) {
     return manual_restart.phase >= RESTART_SUSPEND && manual_restart.phase <= RESTART_PRIMING;
 }
 static bool playback_restart_blocks_send(void) {
-    return !manual_restart.id &&
-        (manual_restart.phase == RESTART_SUSPEND || manual_restart.phase == RESTART_UNCONFIRMED);
+    return manual_restart.reconciling || (!manual_restart.id &&
+        (manual_restart.phase == RESTART_SUSPEND || manual_restart.phase == RESTART_UNCONFIRMED));
 }
 static bool playback_restart_poll(uint32_t now);
 static bool playback_restart_current(void);
@@ -263,6 +258,7 @@ static void playback_restart_channel_changed(void) {
     if (playback_restart_pending()) manual_restart.phase = RESTART_CANCELLED;
     manual_restart.awaiting = 0;
     manual_restart.stopped = false;
+    manual_restart.reconciling = false;
 }
 
 static void playback_trace_add(unsigned stat, uint32_t value) {
@@ -377,7 +373,6 @@ static void playback_clock_accrue(a2dp_media_sending_context_t *,uint32_t);
 static void playback_clock_switch(a2dp_media_sending_context_t *,uint32_t,uint8_t,uint8_t);
 static void playback_adjust_cancel_stream(a2dp_media_sending_context_t *,uint32_t,uint8_t);
 
-static bool playback_send_eld_rtp(a2dp_media_sending_context_t *context, uint16_t size, bool warm, uint8_t *status);
 static bool playback_usb_duplex_headroom(void);
 
 static void a2dp_demo_send_media_packet(void) {
@@ -407,15 +402,12 @@ static void a2dp_demo_send_media_packet(void) {
     bool probing = late_packet.state == LATE_PACKET_ARMED && cur_codec == 4 && is_usb_streaming &&
         !phone_active && !call_active && context->codec_num_frames == 1;
     if (probing) late_packet.callback_us = time_us_32();
-    uint8_t status;
-    if (cur_codec == 4 && is_usb_streaming && context->codec_num_frames == 1) {
-        if (!playback_send_eld_rtp(context, payload_size, warm, &status)) return;
-    } else {
-        rtp_source_wait.baseline = false;
-        status = a2dp_source_stream_send_media_payload_rtp(
-            context->avdtp_cid, context->local_seid, 0, context->rtp_timestamp,
-            context->codec_storage, payload_size);
-    }
+    // Every prepared AU already represents source time, including padded PCM
+    // shortages. A late timer can leave samples_ready stale while PCM is queued;
+    // elapsed wall time must not also manufacture missing RTP packet positions.
+    uint8_t status = a2dp_source_stream_send_media_payload_rtp(
+        context->avdtp_cid, context->local_seid, 0, context->rtp_timestamp,
+        context->codec_storage, payload_size);
     if (status != ERROR_CODE_SUCCESS) {
         ++playback_metrics.send_failures;
         context->codec_ready_to_send = 2; // Retry from the main loop, not a synchronous can-send callback.
@@ -1547,58 +1539,6 @@ static bool playback_eld_steady_route(void) {
         (playback_game.phase == GAME_OFF || playback_game.phase == GAME_CONFIRMED) &&
         !usb_game_verification.needed && !usb_game_verification.queued;
 }
-static bool playback_send_eld_rtp(a2dp_media_sending_context_t *context, uint16_t size, bool warm, uint8_t *status) {
-    const uint32_t unit_us = PLAYBACK_ELD_FRAME_SAMPLES * 1000000u / 48000u;
-    const uint32_t now = time_us_32();
-    const uint32_t window_us = playback_game_transport_budget_ms(&playback_game) * 1000u;
-    uint32_t program = atomic_load_explicit(&usb_program_stamp, memory_order_acquire);
-    uint32_t now_ms = btstack_run_loop_get_time_ms();
-    uint32_t losses = playback_metrics.pcm_underflows + playback_metrics.pcm_drops;
-    bool steady = warm && !phone_opened && !call_opened && !phone_active && encoder_job.sample_rate == 48000u &&
-        program && now_ms - (program - 1u) < 20u && playback_eld_steady_route();
-    // Late preparation can leave whole source units queued for catch-up. Those
-    // units still advance the receiver when sent; do not also skip RTP positions
-    // for the same delay. A previously refused header remains immutable below.
-    bool fresh = !rtp_source_wait.attempted && steady && now - encoder_job.unit_started <= unit_us &&
-        now_ms - context->send_wait_start <= 1u && context->samples_ready < PLAYBACK_ELD_FRAME_SAMPLES;
-    bool source_late = media_last_sent_us && encoder_job.unit_started - media_last_sent_us > 3u * unit_us;
-    if (source_late || rtp_source_wait.skip) {
-        bool same_scope = rtp_source_wait.epoch == encoder_job.epoch_at_prepare &&
-            rtp_source_wait.session == encoder_job.session && rtp_source_wait.revision == encoder_job.usb_revision &&
-            rtp_source_wait.game_change == playback_game.sent_since && rtp_source_wait.phase == playback_game.phase &&
-            rtp_source_wait.pcm_losses == losses;
-        bool in_window = now - media_last_sent_us <= window_us;
-        uint32_t interval = encoder_job.unit_started - rtp_source_wait.prepared_us;
-        if (fresh && rtp_source_wait.baseline && same_scope && in_window && interval <= 150000u)
-            rtp_source_wait.skip = (uint8_t)(interval / unit_us);
-        // A short refusal retains its header. An expired packet belongs to stream recovery.
-        if (rtp_source_wait.attempted && rtp_source_wait.skip && !(steady && same_scope && in_window)) {
-            playback_transport_stale = true;
-            playback_work_pending = true;
-            return false;
-        }
-    }
-    rtp_source_wait.attempted = true;
-    *status = avdtp_source_stream_send_media_payload_rtp_with_skip(
-        context->avdtp_cid, context->local_seid, 0, context->rtp_timestamp,
-        context->codec_storage, size, rtp_source_wait.skip);
-    // A normal unit with no whole unit still owed reestablishes cadence after a gap.
-    rtp_source_wait.baseline = fresh && *status == ERROR_CODE_SUCCESS && !source_late &&
-        context->samples_ready < PLAYBACK_ELD_FRAME_SAMPLES;
-    if (rtp_source_wait.baseline) {
-        rtp_source_wait.prepared_us = encoder_job.unit_started;
-        rtp_source_wait.epoch = encoder_job.epoch_at_prepare;
-        rtp_source_wait.session = encoder_job.session;
-        rtp_source_wait.revision = encoder_job.usb_revision;
-        rtp_source_wait.game_change = playback_game.sent_since;
-        rtp_source_wait.phase = playback_game.phase;
-        rtp_source_wait.pcm_losses = losses;
-    }
-    if (rtp_source_wait.skip && *status == ERROR_CODE_SUCCESS)
-        PB_EVENT(TRACE_USB_RTP_SKIP, rtp_source_wait.skip, context->rtp_timestamp);
-    return true;
-}
-
 static bool playback_bitrate_eligible(void) {
     return aaceld_variable_allowed && playback_eld_steady_route() && playback_pcm_warm();
 }
@@ -1802,10 +1742,6 @@ static int fill_aac_audio_buffer(a2dp_media_sending_context_t *context) {
         return 0;
     }
     encoder_job.samples = (uint16_t)(frames * aacinf.inputChannels);
-    if (!context->codec_storage_count) {
-        rtp_source_wait.skip = 0;
-        rtp_source_wait.attempted = false;
-    }
     encoder_job.offset = context->codec_storage_count + header;
     encoder_job.capacity = (uint16_t)(context->max_media_payload_size - encoder_job.offset);
     // The timer can accrue more debt while encoding; debit this unit exactly once.
@@ -2827,7 +2763,6 @@ static void media_connection_established(uint8_t *packet, uint16_t size) {
     if (playback_game.low_sent || playback_game.handoff==GAME_HANDOFF_VERIFY_RESTART)
         playback_game_session_lost(&playback_game);
     aaceld_frame_sequence = 1;
-    memset(&rtp_source_wait, 0, sizeof(rtp_source_wait));
     a2dp_is_connected_flag = true;
 
     printf("Streaming connection established, avdtp_cid 0x%02x\n", avdtp_cid);
@@ -3059,14 +2994,19 @@ static void playback_game_usb_suspended(void) {
         .repairing_receiver=restore, .phase=restore ? GAME_RESTORING : GAME_PENDING};
 }
 
-static bool playback_restart_current(void) {
+static bool playback_restart_transport_current(void) {
     const uint8_t *peer = (const uint8_t *)get_device_addr();
-    return playback_restart_source() == manual_restart.source && peer &&
-        usb_mic_request_generation() == manual_restart.mic_generation &&
+    return cur_codec == 4 && a2dp_is_connected_flag && finish_scan_avdtp_codec && peer &&
         !memcmp(peer, manual_restart.peer, 6) && !memcmp(cur_active_device, manual_restart.peer, 6) &&
-        aacp_control_session() == manual_restart.session && aacp_audio_ownership_epoch() == manual_restart.ownership &&
         media_tracker.avdtp_cid == manual_restart.cid && media_tracker.local_seid == manual_restart.seid &&
-        sc.local_stream_endpoint && sc.local_stream_endpoint->l2cap_media_cid == manual_restart.media_cid &&
+        sc.local_stream_endpoint && sc.local_stream_endpoint->l2cap_media_cid == manual_restart.media_cid;
+}
+
+static bool playback_restart_current(void) {
+    return playback_restart_transport_current() && playback_restart_source() == manual_restart.source &&
+        aacp_control_session() == manual_restart.session &&
+        usb_mic_request_generation() == manual_restart.mic_generation &&
+        aacp_audio_ownership_epoch() == manual_restart.ownership &&
         atomic_load_explicit(&encoder_job.epoch, memory_order_relaxed) == manual_restart.encoder_epoch;
 }
 
@@ -3090,6 +3030,8 @@ static void playback_restart_begin(uint32_t id, uint8_t source, uint32_t now, bo
     memcpy(manual_restart.peer, cur_active_device, 6);
     manual_restart.program = false;
     manual_restart.stopped = false;
+    manual_restart.peer_signal = 0;
+    manual_restart.reconciling = false;
     manual_restart.since = now;
     manual_restart.phase = retry ? RESTART_START : RESTART_SUSPEND;
     manual_restart.awaiting = retry ? 0 : AVDTP_SI_SUSPEND;
@@ -3130,6 +3072,20 @@ static void playback_restart_start_sender(void) {
 }
 
 static bool playback_restart_poll(uint32_t now) {
+    if (manual_restart.reconciling) {
+        if (!playback_restart_transport_current()) {
+            if (playback_idle_phase == PLAYBACK_SUSPENDING && playback_idle_transition_since == manual_restart.since) {
+                playback_idle_phase = PLAYBACK_RUNNING; // Retire only this transport's cleanup deadline.
+                playback_peer_suspended = false;
+            }
+            playback_restart_channel_changed();
+        }
+        else if (now - manual_restart.since >= PLAYBACK_TRANSITION_MS) {
+            playback_restart_channel_changed();
+            playback_encoder_failed(&media_tracker);
+            return true;
+        } else return true; // Await the local stop even if a peer signal also arrived.
+    }
     playback_restart_validate(now);
     if (manual_restart.phase == RESTART_START && !manual_restart.awaiting && !playback_encoder_busy()) {
         // A late local Start can have reopened BTstack after our deadline. Its encoder was already reset.
@@ -3165,26 +3121,78 @@ static void playback_restart_program_sent(bool warm) {
 }
 
 static bool playback_restart_signal(uint8_t signal, bool local, bool accepted) {
-    if (!local && accepted) manual_restart.stopped = false;
+    if (!local && accepted) {
+        manual_restart.stopped = false;
+        manual_restart.peer_signal = signal;
+    }
     if (!playback_restart_pending() && !manual_restart.awaiting) return false;
     if (!local) {
         if (playback_restart_pending()) manual_restart.phase = RESTART_CANCELLED;
+        if (accepted && signal == AVDTP_SI_SUSPEND && manual_restart.reconciling)
+            playback_idle_phase = PLAYBACK_RUNNING; // Preserve this as a peer pause below.
         return false; // The peer still owns its unsolicited pause or start.
     }
     if (signal != manual_restart.awaiting) return playback_restart_pending();
     manual_restart.awaiting = 0;
     playback_restart_validate(btstack_run_loop_get_time_ms());
+    if (manual_restart.phase == RESTART_UNCONFIRMED && !playback_restart_current())
+        manual_restart.phase = RESTART_CANCELLED;
+    bool transport_current = playback_restart_transport_current();
+    if (!accepted && manual_restart.reconciling) {
+        playback_restart_channel_changed();
+        if (transport_current) playback_encoder_failed(&media_tracker);
+        return true;
+    }
+    if (accepted && signal == AVDTP_SI_START && manual_restart.phase == RESTART_CANCELLED && transport_current) {
+        // A newer peer Start may already have established a valid current sender.
+        if (manual_restart.peer_signal == AVDTP_SI_START && media_tracker.streaming) return true;
+        // The SDK accepted the old Start although its input/ownership became stale.
+        // Keep the sender stopped; another Start on STREAMING is silently dropped.
+        bool peer_paused = playback_peer_suspended;
+        a2dp_demo_timer_stop(&media_tracker);
+        playback_peer_suspended = peer_paused;
+        manual_restart.stopped = false;
+        manual_restart.reconciling = true;
+        manual_restart.awaiting = AVDTP_SI_SUSPEND;
+        manual_restart.since = btstack_run_loop_get_time_ms();
+        playback_idle_phase = PLAYBACK_SUSPENDING;
+        playback_idle_transition_since = manual_restart.since;
+        if (avdtp_source_suspend(media_tracker.avdtp_cid, media_tracker.local_seid) != ERROR_CODE_SUCCESS) {
+            playback_restart_channel_changed();
+            playback_encoder_failed(&media_tracker);
+        }
+        return true;
+    }
     bool late_stop = accepted && signal == AVDTP_SI_SUSPEND && manual_restart.phase == RESTART_UNCONFIRMED &&
         playback_restart_current();
-    if (!playback_restart_pending() && !late_stop) return !accepted || signal == AVDTP_SI_START;
+    bool cancelled_stop = accepted && signal == AVDTP_SI_SUSPEND && manual_restart.phase == RESTART_CANCELLED &&
+        (!manual_restart.peer_signal || manual_restart.reconciling) && transport_current;
+    if (!playback_restart_pending() && !late_stop && !cancelled_stop) return !accepted || signal == AVDTP_SI_START;
     if (!accepted) {
         manual_restart.phase = RESTART_UNCONFIRMED;
         return true;
     }
     if (signal == AVDTP_SI_SUSPEND) {
+        bool peer_paused = playback_peer_suspended;
         playback_game_usb_suspended();
         bt_hci_priority_transition(PRIORITY_SUSPEND);
         a2dp_demo_timer_stop(&media_tracker);
+        if (cancelled_stop) {
+            // New input or ownership invalidated the old restart, but its local stop
+            // still reached this transport. Let current idle policy authorize a fresh
+            // Start; do not make a resumed USB input wait for another endpoint edge.
+            manual_restart.stopped = false;
+            manual_restart.reconciling = false;
+            if (manual_restart.peer_signal == AVDTP_SI_SUSPEND) {
+                playback_peer_suspended = true;
+                if (!peer_paused) {
+                    critical_section_enter_blocking(&playback_pcm_lock);
+                    playback_peer_suspend_revision = usb_playback_revision;
+                    critical_section_exit(&playback_pcm_lock);
+                }
+            } else playback_idle_phase = PLAYBACK_SUSPENDED;
+            return true;
+        }
         ++manual_restart.encoder_epoch; // Only the invalidation performed by our own stop is allowed.
         manual_restart.stopped = true;
         playback_peer_suspended = true;

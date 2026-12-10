@@ -74,6 +74,7 @@ static uint16_t aaceld_frame_sequence;
 static bool aaceld_variable_allowed;
 static uint32_t now, consumed, emitted, frame_size, sample_frames, send_failures;
 static unsigned encode_calls, eld_packets, eld_units;
+static unsigned rtp_skipped_numbers;
 static uint16_t eld_sequence;
 static bool send_requested, phone_opened, recovery_reset_encoder, suspend_recovery_pending;
 static bool phone_active, phone_output_recovery, phone_buffer_started;
@@ -298,9 +299,10 @@ static unsigned test_submit_rtp(unsigned a, unsigned b, unsigned c, unsigned tim
     assert(!memcmp(packet,rtp+12,length));
     packet=rtp+12;
 #else
-    (void)explicit_skip; (void)skip;
+    (void)explicit_skip;
     if (send_failures) { --send_failures; return 1; }
 #endif
+    rtp_skipped_numbers += skip;
     if (cur_codec == 1) {
         assert(packet[0] >= 1 && packet[0] <= 15);
         assert(length == 1 + packet[0] * frame_size);
@@ -332,24 +334,11 @@ static unsigned a2dp_source_stream_send_media_payload_rtp(unsigned a, unsigned b
     return test_submit_rtp(a,b,marker,timestamp,packet,length,false,0);
 }
 #ifdef PLAYBACK_PIPELINE
-static uint8_t test_submit_eld(uint16_t cid,uint8_t seid,uint8_t marker,uint32_t timestamp,
-    const uint8_t *packet,uint16_t size,uint16_t skip) {
-    return test_submit_rtp(cid,seid,marker,timestamp,packet,size,true,skip);
-}
-#define avdtp_source_stream_send_media_payload_rtp_with_skip test_submit_eld
 static atomic_uint usb_signal_stamp,usb_program_stamp;
 static bool mic_prepare_open,mic_recovery_pending;
 static bool aacp_mic_requested(void) {return mic_usb_receiving;}
 static struct {bool needed,queued;} usb_game_verification;
 #include "playback_eld_rtp.inc"
-#else
-// The small timer/encoder fixtures have no USB ingress model. The pipeline fixture exercises that policy.
-static bool playback_send_eld_rtp(a2dp_media_sending_context_t *context, uint16_t size, bool warm, uint8_t *status) {
-    (void)warm;
-    *status = test_submit_rtp(context->avdtp_cid,context->local_seid,0,context->rtp_timestamp,
-                              context->codec_storage,size,false,0);
-    return true;
-}
 #endif
 static int playback_encoder_failed(a2dp_media_sending_context_t *context) {
     assert(allow_encoder_failure);++encoder_errors;a2dp_demo_timer_stop(context);return -1;
@@ -458,13 +447,12 @@ static void initialize(unsigned codec, unsigned samples, unsigned bytes, unsigne
     sdk_check_sequence=false;
     sdk_expected_offset=0;
 #endif
-    memset(&rtp_source_wait,0,sizeof(rtp_source_wait));
 #ifdef PLAYBACK_PIPELINE
     atomic_store(&usb_program_stamp,0);
 #endif
     memset(&playback_metrics, 0, sizeof(playback_metrics));
     now = consumed = emitted = send_failures = 0;
-    encode_calls=eld_packets=eld_units=0;aaceld_frame_sequence=eld_sequence=4095;
+    encode_calls=eld_packets=eld_units=rtp_skipped_numbers=0;aaceld_frame_sequence=eld_sequence=4095;
     send_requested = false; phone_opened = phone_active = phone_output_recovery = call_active = call_opened = false;
     allow_recovery = synchronous_request = false;
     suspend_recovery_pending=recovery_reset_encoder=false;

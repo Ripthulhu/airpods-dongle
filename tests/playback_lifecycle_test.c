@@ -54,7 +54,6 @@ static uint32_t now, profile_since, game_session, delay_revision, actual_bitrate
 #define delay_arrived_ms now
 static uint32_t reconnect_since, reconnect_delay = 1000;
 static uint16_t reported_delay, aaceld_frame_sequence;
-static struct { bool baseline; } rtp_source_wait;
 enum { PLAYBACK_RUNNING, PLAYBACK_SUSPENDING, PLAYBACK_SUSPENDED, PLAYBACK_STARTING, PLAYBACK_CLAIMING };
 static unsigned playback_idle_phase;
 static bool mic_prepare_open, mic_recovery_pending, mic_recovery_started;
@@ -387,14 +386,11 @@ static void media_open_failure_retires_only_the_current_output(void) {
         a2dp_is_connected_flag=true;a2dp_connect_pending=false;finish_scan_avdtp_codec=true;
         media_tracker.rtp_timestamp=1920;
         aaceld_frame_sequence=5;
-        rtp_source_wait.baseline=true;
         media_established(70,address,0x67,14);assert(disconnects==1 && finish_scan_avdtp_codec);
         assert(media_tracker.rtp_timestamp==1920 && aaceld_frame_sequence==5);
-        assert(rtp_source_wait.baseline);
         media_established(media_tracker.avdtp_cid,address,0,14);
         assert(disconnects==1 && avrcp_schedules==1 && !media_tracker.streaming);
         assert(media_tracker.rtp_timestamp==0 && aaceld_frame_sequence==1);
-        assert(!rtp_source_wait.baseline);
         assert(playback_idle_phase==(audio_owned?PLAYBACK_SUSPENDED:PLAYBACK_RUNNING));
         assert(audio_owned==(active_input!=0)); // Recovery never claims a standby route or sends Play.
     }

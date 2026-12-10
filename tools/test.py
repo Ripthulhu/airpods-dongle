@@ -225,11 +225,10 @@ def playback_lifecycle_sources(directory):
 #include "playback_test_hooks.h"
 '''
     rtp_functions = []
-    for signature in ["static void playback_accessory_signal(", "static bool playback_eld_steady_route(",
-                      "static bool playback_send_eld_rtp("]:
+    for signature in ["static void playback_accessory_signal(", "static bool playback_eld_steady_route("]:
         fn = re.search(r"(?m)^"+re.escape(signature)+r"[^;]*?\{", source)
         if fn is None:
-            raise ValueError("Missing source-wait fixture function: " + signature)
+            raise ValueError("Missing USB route fixture function: " + signature)
         rtp_functions.append(source[fn.start():source.index("\n}", fn.start()) + 2])
     (directory / "playback_eld_rtp.inc").write_text("\n".join(rtp_functions))
     (directory / "playback_timing.inc").write_text(instrumentation+"\n".join(functions))

@@ -14,6 +14,12 @@ The dongle starting point already contains the December audio, motion,
 firmware-update and serial-diagnostic work. Comparing only the branch name's
 November date would incorrectly list several existing features as missing.
 
+The audio follow-up on 10 December also checked LibrePods
+[`23963b9`](https://github.com/Ripthulhu/librepods/tree/23963b9edb260006433498cea80f08b8b966def6).
+Its intervening changes do not replace the native audio recovery implementation.
+The dongle's new recovery regressions and fixes are recorded in the
+[10 December investigation](archive/2026-12-10-game-recovery.md).
+
 ## Ports implemented in this firmware
 
 | Area | Change | Host impact |
@@ -23,7 +29,8 @@ November date would incorrectly list several existing features as missing.
 | Battery parsing | Require exact message length and reject duplicate supported components before changing any observation. Retain raw states 5/6 separately, with per-component ages and revisions. | Report-2 still has its original layout. Only actual status-1 charging sets its charging bit. |
 | Detailed battery read | Typed feature 28 returns a versioned, current-session snapshot. The CLI exposes `battery` and `battery --json`. | Existing NTPods remains compatible. Detailed DEOC/OBC presentation needs an optional companion consumer. |
 | 15 ms Game Mode admission | A fresh above-target report can select the existing zero-clock-work drain path before the finite-correction limit is applied. | Valid high reports no longer fail activation solely because they exceed 500 ms of hypothetical correction. |
-| RTP numbering after delayed work | Do not admit a new outer-number skip while the source clock still owes a complete retained AAC-ELD unit. | Delayed work can catch up its original PCM without also advancing packet numbers for the same delay. |
+| RTP numbering after delayed work | Remove automatic outer-number skips from USB AAC-ELD, including when a late timer makes the source debt appear empty. | Retained and padded audio units use ordinary packet numbering; refused packets retain their identity. |
+| Cancelled audio recovery | Reconcile a late accepted local Suspend on the same media transport after USB input or ownership changes. | Current playback policy can resume an already-reopened USB stream; an old request cannot override a genuine peer pause or a replaced channel. |
 | Firmware RAM | Allocate the updater's 1 KiB receive ring only for an open update session, and remove padding from the command queue. | Preserve full buffer sizes and the existing 64 KiB audio runtime reserve. |
 
 ### Service closure
@@ -92,16 +99,19 @@ fresh report does not ask the Pico to perform a large clock correction. The
 including the 60 ms comparison and normal-buffer restoration. Receipt
 freshness, invalid-value rejection and transition deadlines remain in force.
 
-The RTP port addresses one demonstrated double compensation: an unscheduled
-encoder can leave source units retained for catch-up. Those units will still
-advance the media timeline when sent, so a new outer-number skip must not
-account for the same delay. A previously refused packet retains its chosen
-header across retry.
+The first RTP guard rejected an inferred gap when the source clock already
+owed a complete retained unit. A second reproducer showed that this check
+still trusted a stale timer snapshot: USB could retain several complete units
+while the recorded debt appeared empty. The follow-up removes automatic
+outer-number skips. A previously refused packet retains its chosen header
+across retry, and accepted units advance ordinary RTP numbering.
 
-The dongle still lacks LibrePods' positive ordinary-PCM-shortage receipt for
-the remaining no-debt skip path. This change is not full Android source-gap
-admission parity. The existing no-debt path remains separately tested; a
-future change needs evidence from the Pico's producer and queue lifecycle.
+LibrePods' natural correction requires a positively observed ordinary PCM
+shortage with no retained partial, staged or deferred work. That premise does
+not transfer directly to this firmware. The Pico pads ordinary PCM shortages
+and emits an audio unit, so adding a shortage receipt would risk counting
+already-sent audio time again. The explicit pinned-SDK skip API remains tested,
+but production playback does not infer a skip from elapsed wall time.
 
 The pinned-SDK pipeline tests inject delayed work while USB input continues,
 then verify original sample order, consecutive Apple audio counters and media

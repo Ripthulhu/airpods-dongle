@@ -364,24 +364,26 @@ required companion service or change the default scan policy.
 ### RTP numbering after a USB audio source delay
 
 During steady USB AAC-ELD playback, each packet carries one 10 ms audio unit
-(480 stereo frames at 48 kHz). When the source runs late, the dongle can skip
-outer RTP packet numbers on the first packet after the delay. The AirPods still
-receive consecutive Apple audio units and media timestamps advance by the
-number of encoded samples. This runs automatically in normal and Game Mode.
+(480 stereo frames at 48 kHz). From 0.1.75, production playback uses ordinary
+outer RTP numbering for every accepted packet in normal and Game Mode. A
+source delay alone does not skip packet numbers. Apple audio-unit counters
+remain consecutive and media timestamps advance by the encoded sample count.
+A refused packet retains its number for retry. These counters continue across
+an encoder reset on the same media channel and start over on a new channel.
 
-The next audio unit must start preparation more than 30 ms after the previous
-successful submission. Both packets must belong to the same warmed-up USB
-stream with fresh audio, prompt encoding and prompt submission. Any complete
-source unit still owed for catch-up disqualifies a new adjustment: retained
-PCM will advance the receiver when sent and must not also cause skipped RTP
-positions for the same delay. Radio queueing, missing PCM, handoffs and mode
-transitions also disqualify an interval. The receiver's
-existing deadline still applies (60 ms in Game Mode, normally 150 ms). Each independent
-qualifying wait skips one outer number per complete 10 ms between the two
-preparation starts. A refused packet retains its number for retry. The sequence
-continues across an encoder reset on the same media channel and starts over
-when a new physical channel opens. Event 12 (`usb_rtp_skip`) records the skip
-count and media timestamp on acceptance by the Bluetooth stack.
+The former gap heuristic used elapsed preparation time and the recorded source
+debt to infer a missing unit. Rejecting gaps with a whole source unit still
+owed was insufficient: a delayed audio timer could leave its debt snapshot
+stale while several units of real PCM remained queued. The 10 December
+regression reproduced a five-number skip with no PCM underflow or loss.
+
+LibrePods can observe an incomplete ordinary read that emits no unit. The
+Pico's ordinary shortage path instead pads PCM and still emits a full unit;
+those samples already advance its timeline. The firmware therefore removes
+the inferred-skip policy rather than using PCM underflow as permission to skip.
+The pinned SDK's explicit skip API remains covered by its API tests, but the
+production audio path no longer calls it with a nonzero skip. Event 12
+(`usb_rtp_skip`) stays reserved so older captures retain their meaning.
 
 Event 13 (`usb_duplex_catchup`) records a local catch-up attempt during
 simultaneous USB playback and microphone use after the dongle has sent the
@@ -396,24 +398,18 @@ Run the comparison against the prepared SDK with this command.
 python3 tools/test_rtp_sdk.py --sdk .sdk/pico-sdk --sanitize
 ```
 
-In the pinned-SDK host test, an injected 40 ms wait before encoding and an
-equal wait after packet preparation each produce a 50 ms submission gap.
-USB input continues during the pre-encode delay. Both cases now preserve
-consecutive outer numbers while sending the retained PCM in its original
-order; the next 100 packets retain consecutive Apple counters and media
-timestamps too. Two repeated delays across an encoder refresh cover another
-200 headers. Tests of the older no-debt skip count and refused-header behavior
-isolate that state explicitly.
-
-The dongle does not yet have Android's positive ordinary-PCM-shortage receipt
-for the remaining no-debt skip path. The new guard prevents the demonstrated
-retained-PCM double compensation; it is not full source-gap-policy parity.
+The pinned-SDK host tests inject delayed preparation and delayed submission
+while USB input continues, then check the actual submitted headers and source
+sample order. They also cover delayed timer service with real PCM still queued,
+refused sends and encoder refresh on the same media channel. These tests
+exercise transport accounting; they do not measure acoustic recovery.
 
 The earlier PC-dongle listening comparison held the encoder for 40.9 ms with
 ordinary numbering and 40.5 ms with a five-number adjustment. The listener
 heard clean audio in both short Game Mode runs, with 100 subsequent packets
-in sequence. That observation predates the new admission guard and does not
-replace a listening check of this change.
+in sequence. That observation predates the new regressions and does not
+replace a listening check of this change. See the
+[10 December investigation](archive/2026-12-10-game-recovery.md).
 
 ## Collection and controlled comparisons
 

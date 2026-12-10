@@ -441,6 +441,35 @@ static void delayed_timer_clock(void) {
         assert(!sink_underruns && !playback_trace.stats[TRACE_RECOVERIES]);
     }
 }
+static void deferred_timer_retains_rtp_sequence(void) {
+    fixture(0);
+    encode_cost=4;
+#ifdef PLAYBACK_SDK_RTP
+    sdk_check_sequence=true;
+#endif
+    while(eld_packets<20 && now<300)step();
+    assert(eld_packets==20);
+    while(now<media_tracker.audio_timer.timeout)advance(1);
+    avdtp_audio_timeout_handler(&media_tracker.audio_timer);
+    assert(media_tracker.samples_ready==PLAYBACK_ELD_FRAME_SAMPLES);
+    uint32_t clock_receipt=media_tracker.time_audio_data_sent;
+    // USB keeps supplying PCM while the next audio timer callback is delayed.
+    // The worker can consume its existing credit before that timer catches up.
+    timer_phase=60;
+    advance(40);
+    assert(media_tracker.time_audio_data_sent==clock_receipt);
+    assert(playback_pcm.used>=3u*PLAYBACK_ELD_FRAME_SAMPLES);
+    while(eld_packets<21 && now<320)step();
+    assert(eld_packets==21 && media_tracker.samples_ready==0);
+    assert(media_tracker.time_audio_data_sent==clock_receipt);
+    assert(!playback_metrics.pcm_underflows && !playback_metrics.pcm_drops);
+    assert(!rtp_skipped_numbers);
+    // Once the timer runs, the retained source time is still repaid by real AUs.
+    timer_phase=0;
+    while(eld_packets<121 && now<1500)step();
+    assert(eld_packets==121 && !rtp_skipped_numbers);
+    assert(!playback_metrics.recoveries && !playback_metrics.pcm_underflows && !playback_metrics.pcm_drops);
+}
 static void send_wait_after_encoding(void) {
     fixture(0);encode_cost=8;filter_cost=1;timer_phase=3;
     while(now<1000)step();
@@ -493,7 +522,7 @@ static void compare_eld_waits(void) {
                 // remain both in the PCM ring and on the source clock.
                 assert(late_packet.debt_frames>=960 && late_packet.pcm_used>=late_packet.debt_frames);
                 assert(media_tracker.samples_ready>=PLAYBACK_ELD_FRAME_SAMPLES);
-                assert(!rtp_source_wait.skip && !playback_metrics.pcm_underflows);
+                assert(!rtp_skipped_numbers && !playback_metrics.pcm_underflows);
             }
             unsigned following = eld_packets;
             while (eld_packets < following + 100 && now < 1500) step();
@@ -515,8 +544,8 @@ static void compare_eld_waits(void) {
     }
 }
 #ifdef PLAYBACK_SDK_RTP
-enum retry_scope { RETRY_PROMPT, RETRY_EXPIRED, RETRY_PHONE_OPENED, RETRY_CALL_OPENED };
-static void sdk_refused_source_wait(enum retry_scope route) {
+enum retry_scope { RETRY_PROMPT, RETRY_EXPIRED, RETRY_NEW_ENCODER, RETRY_NEW_SESSION, RETRY_NEW_USB };
+static void sdk_refused_delayed_packet(enum retry_scope route) {
     fixture(0);
     encode_cost=4;
     while (eld_packets<20 && now<300) step();
@@ -526,39 +555,48 @@ static void sdk_refused_source_wait(enum retry_scope route) {
     blocked_until=now+100;
     while (!send_requested && now<blocked_until) step();
     assert(send_requested && media_tracker.codec_num_frames==1);
-    // Isolate the existing no-debt admission/retry contract. The natural late-worker
-    // cases above retain their debt and must never manufacture this condition.
-    uint32_t deferred_debt=media_tracker.samples_ready;
-    media_tracker.samples_ready=0;
+    assert(media_tracker.samples_ready>=PLAYBACK_ELD_FRAME_SAMPLES);
+    uint32_t timestamp=media_tracker.rtp_timestamp;
+    uint16_t apple=aaceld_frame_sequence;
+    uint16_t payload_size=media_tracker.codec_storage_count;
+    uint8_t payload[sizeof(media_tracker.codec_storage)];
+    memcpy(payload,media_tracker.codec_storage,payload_size);
     sdk_check_sequence=true;
-    sdk_expected_offset=5;
     send_requested=false;
     send_failures=1;
     a2dp_demo_send_media_packet();
     assert(!send_failures && eld_packets==20 && media_tracker.codec_ready_to_send==2);
-    assert(rtp_source_wait.attempted && rtp_source_wait.skip==5);
-    // Work accrued after header selection cannot rewrite that refused packet.
-    media_tracker.samples_ready=deferred_debt;
+    assert(media_tracker.rtp_timestamp==timestamp && aaceld_frame_sequence==apple);
+    assert(media_tracker.codec_storage_count==payload_size &&
+           !memcmp(payload,media_tracker.codec_storage,payload_size));
     uint16_t size;
     const uint8_t *wire=rtp_sdk_test_last_packet(&size);
     assert(size>=16 && ((wire[2]<<8)|wire[3])==SDK_RTP_FIRST+19);
     if (route != RETRY_PROMPT) {
-        uint32_t timestamp=media_tracker.rtp_timestamp;
-        uint16_t apple=aaceld_frame_sequence;
-        if (route == RETRY_EXPIRED) advance(playback_game.target + 1u);
-        if (route == RETRY_PHONE_OPENED) phone_opened = true;
-        if (route == RETRY_CALL_OPENED) call_opened = true;
-        a2dp_demo_send_media_packet();
-        assert(eld_packets==20 && playback_transport_stale && playback_work_pending);
+        if (route == RETRY_EXPIRED) {
+            advance(playback_game.target+1u);
+            allow_recovery=true;
+            playback_audio_work(now);
+            assert(!media_tracker.streaming && playback_metrics.recoveries==1);
+        } else {
+            if (route == RETRY_NEW_ENCODER) playback_encoder_invalidate();
+            if (route == RETRY_NEW_SESSION) ++control_session;
+            if (route == RETRY_NEW_USB) ++usb_playback_revision;
+            a2dp_demo_send_media_packet();
+            assert(!media_tracker.codec_storage_count && !media_tracker.codec_ready_to_send);
+            assert(playback_work_pending);
+        }
+        assert(eld_packets==20);
         assert(media_tracker.rtp_timestamp==timestamp && aaceld_frame_sequence==apple);
         assert(((wire[2]<<8)|wire[3])==SDK_RTP_FIRST+19);
-        allow_recovery=true;
-        playback_audio_work(now);
-        assert(!media_tracker.streaming && playback_metrics.recoveries==1);
         return;
     }
-    advance(5); // Retry the same prepared unit after the fresh-submission window has elapsed.
+    advance(5);
     blocked_until=0;
+    a2dp_demo_send_media_packet();
+    assert(eld_packets==21 && media_tracker.rtp_timestamp==timestamp+PLAYBACK_ELD_FRAME_SAMPLES);
+    wire=rtp_sdk_test_last_packet(&size);
+    assert(size==12u+payload_size && !memcmp(wire+12,payload,payload_size));
     while (eld_packets<121 && now<1500) step();
     assert(eld_packets==121 && playback_metrics.send_failures==1 && !playback_metrics.recoveries);
     sdk_check_sequence=false;
@@ -1938,13 +1976,14 @@ static void losing_restore_returns_to_normal_before_receiver_underrun(bool initi
 #endif
 
 int main(void) {
+    deferred_timer_retains_rtp_sequence();
     compare_eld_waits();
 #ifdef PLAYBACK_SDK_RTP
-    sdk_refused_source_wait(RETRY_PROMPT);
-    sdk_refused_source_wait(RETRY_EXPIRED);
-    sdk_refused_source_wait(RETRY_PHONE_OPENED);
-    sdk_refused_source_wait(RETRY_CALL_OPENED);
-    rtp_source_wait_cases();
+    sdk_refused_delayed_packet(RETRY_PROMPT);
+    sdk_refused_delayed_packet(RETRY_EXPIRED);
+    sdk_refused_delayed_packet(RETRY_NEW_ENCODER);
+    sdk_refused_delayed_packet(RETRY_NEW_SESSION);
+    sdk_refused_delayed_packet(RETRY_NEW_USB);
     repeated_source_waits();
     source_wait_cutoff_and_count();
     return 0;
