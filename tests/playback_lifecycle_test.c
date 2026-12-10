@@ -9,7 +9,7 @@ static bool playback_restart_signal(unsigned signal,bool local,bool accepted) {(
 #include "../src/btstack/playback_options.h"
 #include "../src/btstack/playback_adjust.h"
 #include "../src/btstack/playback_continuity.h"
-static playback_continuity_t phone_continuity;
+static playback_continuity_t output_continuity;
 static playback_adjust_t playback_adjust;
 static struct {bool active;} playback_claim;
 static playback_usb_verification_t usb_game_verification;
@@ -853,21 +853,21 @@ static void microphone_prepares_normal_buffer_and_binds_repair(bool call) {
 static void game_changes_reset_continuity_without_packets(void) {
     playback_game=(playback_game_t){0};game_eligible=true;
     unsigned before=priority_mode_changes;
-    phone_continuity=(playback_continuity_t){.armed=true,.deficit_us=80000,.last_us=1000};
-    assert(dongle_playback_game_mode(true)==DONGLE_ACCEPTED && !phone_continuity.armed);
+    output_continuity=(playback_continuity_t){.armed=true,.deficit_us=80000,.last_us=1000};
+    assert(dongle_playback_game_mode(true)==DONGLE_ACCEPTED && !output_continuity.armed);
     assert(priority_mode_changes==before+1);
-    phone_continuity.armed=true;phone_continuity.deficit_us=1000;
-    assert(dongle_playback_game_mode(true)==DONGLE_ACCEPTED && phone_continuity.armed);
+    output_continuity.armed=true;output_continuity.deficit_us=1000;
+    assert(dongle_playback_game_mode(true)==DONGLE_ACCEPTED && output_continuity.armed);
     assert(priority_mode_changes==before+1);
-    assert(dongle_playback_game_mode(false)==DONGLE_ACCEPTED && !phone_continuity.armed);
+    assert(dongle_playback_game_mode(false)==DONGLE_ACCEPTED && !output_continuity.armed);
     assert(priority_mode_changes==before+2);
-    phone_continuity.armed=true;
+    output_continuity.armed=true;
     playback_adjust_cancel(&playback_adjust);
     playback_adjust_cancel_stream(&media_tracker,now,10);
-    assert(phone_continuity.armed); // The ordinary phone poll's no-op cancel is not a reset.
+    assert(output_continuity.armed); // The ordinary phone poll's no-op cancel is not a reset.
     playback_adjust.pending=true;
     playback_adjust_cancel_stream(&media_tracker,now,10);
-    assert(!phone_continuity.armed);
+    assert(!output_continuity.armed);
 }
 
 static void idle_inputs_and_preferences_do_not_reclaim_the_buds(void) {

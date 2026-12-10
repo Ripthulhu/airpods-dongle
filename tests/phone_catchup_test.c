@@ -27,11 +27,11 @@ static void recoverable_radio_waits_keep_source_and_receiver_time(void) {
         assert(media_tracker.streaming && !suspend_recovery_pending && !playback_metrics.recoveries);
         assert(!playback_metrics.pcm_drops && !playback_metrics.pcm_underflows && !playback_transport_stale);
         assert(generated==encoded+playback_pcm.used && playback_pcm.capacity==8192);
-        assert(phone_continuity.deficit_us<150000u);
+        assert(output_continuity.deficit_us<150000u);
         request_wait=0;blocked_until=0;
         unsigned stop=now+500;
         while(now<stop)relay_step();
-        assert(!phone_continuity.deficit_us && playback_pcm.used<5760 && media_tracker.samples_ready<480);
+        assert(!output_continuity.deficit_us && playback_pcm.used<5760 && media_tracker.samples_ready<480);
     }
 }
 static void actual_overflow_and_missing_data_still_recover(void) {

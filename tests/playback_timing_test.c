@@ -27,7 +27,7 @@ static uint16_t reported_delay = 1500;
 static bool inspect_enabled;
 static playback_adjust_t playback_adjust;
 static playback_game_t playback_game;
-static playback_continuity_t phone_continuity;
+static playback_continuity_t output_continuity;
 
 #define HAVE_AAC_FDK
 #define AVDTP_CODEC_SBC 1
@@ -91,6 +91,7 @@ static uint16_t receiver_buffer_ms;
 static uint16_t aacp_receive_buffer_last(void) {return receiver_buffer_ms;}
 static atomic_bool usb_send_wake;
 static bool usb_mic_requested(void) {return mic_usb_receiving;}
+static bool aacp_mic_requested(void) {return mic_usb_receiving;}
 static bool aacp_mic_active(void) {return mic_usb_receiving;}
 static bool allow_recovery, synchronous_request;
 static unsigned request_depth;
@@ -336,7 +337,6 @@ static unsigned a2dp_source_stream_send_media_payload_rtp(unsigned a, unsigned b
 #ifdef PLAYBACK_PIPELINE
 static atomic_uint usb_signal_stamp,usb_program_stamp;
 static bool mic_prepare_open,mic_recovery_pending;
-static bool aacp_mic_requested(void) {return mic_usb_receiving;}
 static struct {bool needed,queued;} usb_game_verification;
 #include "playback_eld_rtp.inc"
 #endif
@@ -434,7 +434,7 @@ static void initialize(unsigned codec, unsigned samples, unsigned bytes, unsigne
     pcm_read_hook = pcm_lock_hook = NULL;
     control_session = usb_playback_revision = 1;
     usb_ingress_frames=0;
-    playback_continuity_reset(&phone_continuity);
+    playback_continuity_reset(&output_continuity);
     phone_buffer_started=mic_usb_receiving=false;audio_owned=true;
     receiver_buffer_ms=150;
     atomic_store(&usb_send_wake,false);

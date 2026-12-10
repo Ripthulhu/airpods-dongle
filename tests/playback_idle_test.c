@@ -18,7 +18,7 @@ static bool playback_restart_automatic(void);
 #include "../src/btstack/playback_pcm.h"
 #include "../src/btstack/playback_eld.h"
 #include "../src/btstack/playback_continuity.h"
-static playback_continuity_t phone_continuity;
+static playback_continuity_t output_continuity;
 #include "../src/btstack/playback_options.h"
 static playback_options_t playback_options;
 #include "../src/btstack/playback_adjust.h"
@@ -402,10 +402,10 @@ static void fresh_usb_start_reclaims_peer_suspend(void) {
 static void ownership_loss_is_passive_until_explicit_claim(void) {
     fixture();set_usb_streaming(true);audio_owned=false;
     unsigned losses=volume_ownership_losses;
-    phone_continuity=(playback_continuity_t){.armed=true,.deficit_us=80000,.last_us=1000};
+    output_continuity=(playback_continuity_t){.armed=true,.deficit_us=80000,.last_us=1000};
     dongle_playback_ownership_changed(false);
     assert(volume_ownership_losses==losses+1);
-    assert(!phone_continuity.armed && !phone_continuity.deficit_us);
+    assert(!output_continuity.armed && !output_continuity.deficit_us);
     assert(!media_tracker.streaming && !is_streaming && suspends==1 && usb_pauses==1);
     assert(get_a2dp_connected_flag()); // The standby dongle keeps its connected USB endpoint.
     accept(AVDTP_SI_SUSPEND,5);assert(playback_idle_phase==PLAYBACK_SUSPENDED);
@@ -490,7 +490,7 @@ static void fresh_phone_start_reclaims_only_owned_output(void) {
     }
     fixture();accept(AVDTP_SI_SUSPEND,5);bridge_phone_start_requested();
     audio_owned=false;dongle_playback_ownership_changed(false);playback_idle_poll(++now);
-    assert(!starts && !phone_continuity.armed);
+    assert(!starts && !output_continuity.armed);
 }
 static void phone_recovery_start(void) {
     fixture(); phone_opened=phone_active=phone_buffer_started=true;

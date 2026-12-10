@@ -33,12 +33,12 @@ static void cumulative_stalls_recover(void) {
     fixture_phone();packet(20);
     for(unsigned i=0;i<7;++i) {packet(40);assert(!playback_transport_stale);}
     packet(40);
-    assert(phone_continuity.deficit_us==160000 && playback_transport_stale);
+    assert(output_continuity.deficit_us==160000 && playback_transport_stale);
     // Every gap is below 150 ms; the previous single-gap guard missed this.
     allow_recovery=true;
     playback_transport_recover(&media_tracker);
     assert(playback_metrics.recoveries==1 && suspend_recovery_pending && phone_output_recovery);
-    assert(!media_tracker.streaming && !phone_continuity.armed);
+    assert(!media_tracker.streaming && !output_continuity.armed);
     playback_transport_recover(&media_tracker);
     assert(playback_metrics.recoveries==1);
 
@@ -48,11 +48,11 @@ static void cumulative_stalls_recover(void) {
 }
 static void catchup_repays_shortage(void) {
     fixture_phone();packet(20);packet(100);
-    assert(phone_continuity.deficit_us==80000 && !playback_transport_stale);
+    assert(output_continuity.deficit_us==80000 && !playback_transport_stale);
     for(unsigned i=0;i<4;++i)packet(0);
-    assert(!phone_continuity.deficit_us && !playback_transport_stale);
+    assert(!output_continuity.deficit_us && !playback_transport_stale);
     for(unsigned i=0;i<1000;++i)packet(20);
-    assert(!phone_continuity.deficit_us && !playback_transport_stale);
+    assert(!output_continuity.deficit_us && !playback_transport_stale);
 }
 static void aggregation_and_wrap_stay_continuous(void) {
     fixture_phone();
@@ -69,7 +69,7 @@ static void aggregation_and_wrap_stay_continuous(void) {
     fixture_phone();
     now=UINT32_MAX/1000u-30u;
     for(unsigned i=0;i<10;++i)packet(20);
-    assert(!phone_continuity.deficit_us && !playback_transport_stale);
+    assert(!output_continuity.deficit_us && !playback_transport_stale);
 }
 static void inactive_epochs_do_not_accumulate(void) {
     for(unsigned reason=0;reason<6;++reason) {
@@ -86,12 +86,12 @@ static void inactive_epochs_do_not_accumulate(void) {
                 assert(playback_adjust.running && playback_adjust.interval==11);
                 break;
         }
-        packet(20);assert(!phone_continuity.armed);
+        packet(20);assert(!output_continuity.armed);
         if(reason==5)assert(playback_adjust.running);
         phone_buffer_started=audio_owned=true;is_usb_streaming=call_active=false;
         playback_game.waiting_report=false;
         playback_adjust_cancel_stream(&media_tracker,now,playback_adjust_interval(&playback_adjust));
-        packet(20);assert(phone_continuity.armed && !phone_continuity.deficit_us);
+        packet(20);assert(output_continuity.armed && !output_continuity.deficit_us);
         assert(!playback_transport_stale);
     }
 }

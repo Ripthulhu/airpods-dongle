@@ -280,7 +280,7 @@ TRACE_STATS = ('usb_packets', 'usb_frames', 'usb_gap_max_us', 'usb_bad_packets',
 TRACE_EVENTS = {1: 'drop', 2: 'zero_fill', 3: 'timer_late', 4: 'send_wait',
                 5: 'timeline_recovery', 6: 'controller_flush', 7: 'usb_error',
                 8: 'format', 9: 'game', 10: 'airpods_credit_gap', 11: 'usb_eld_gap',
-                12: 'usb_rtp_skip', 13: 'usb_duplex_catchup'}
+                12: 'usb_rtp_skip', 13: 'usb_duplex_catchup', 14: 'usb_phase_deficit'}
 
 
 def decode_trace(data):
@@ -323,6 +323,8 @@ def decode_trace(data):
             event.update(skipped_rtp_numbers=a, rtp_timestamp=b)
         elif kind == 13:
             event.update(already_dropped_usb_frames=a, pre_catchup_debt_frames=b)
+        elif kind == 14:
+            event.update(accepted_audio_deficit_us=a, over_budget_us=b)
         result['events'].append(event)
     return result
 

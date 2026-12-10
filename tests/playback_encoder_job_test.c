@@ -205,7 +205,7 @@ static void cancellation_discards_partial_packet(void) {
         if(kind==3)playback_encoder_invalidate();
         dongle_playback_encode_complete();
         assert(!media_tracker.codec_num_frames && !media_tracker.codec_storage_count);
-        assert(!media_tracker.codec_ready_to_send && !phone_continuity.armed);
+        assert(!media_tracker.codec_ready_to_send && !output_continuity.armed);
         assert(aaceld_frame_sequence==4095 && !media_tracker.rtp_timestamp);
         a2dp_demo_send_media_packet();assert(!emitted);
     }

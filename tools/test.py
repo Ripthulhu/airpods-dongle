@@ -10,6 +10,11 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+RELEASE_PLAYBACK_FLAGS = [
+    "-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1",
+    "-DAIRPODS_PIXEL_PACKET_PACING=1",
+    "-DAIRPODS_USB_EXPLICIT_FEEDBACK=1",
+]
 
 
 def uac_sources(directory):
@@ -208,6 +213,12 @@ def playback_lifecycle_sources(directory):
         end = source.index("\n}", start) + 2
         production_pcm.append(source[start:end])
     (directory / "playback_pipeline.inc").write_text("\n".join(production_pcm))
+    pause = []
+    for signature in ("void set_usb_streaming(", "uint8_t dongle_playback_game_mode("):
+        start = source.index("\n" + signature) + 1
+        end = source.index("\n}", start) + 2
+        pause.append(source[start:end])
+    (directory / "playback_pause_usb.inc").write_text("\n".join(pause))
     start = source.index("\nstatic void bridge_input_pcm_push(") + 1
     end = source.index("\n}", start) + 2
     shared = source[start:end]
@@ -403,6 +414,7 @@ def main():
         "fdk_input_buffer": ["tests/fdk_input_buffer_test.c"],
         "fdk_input_buffer_q31": ["-DFDK_DONGLE_PCM32=1", "tests/fdk_input_buffer_test.c"],
         "playback_pipeline": ["-Wno-unused-function", "tests/playback_pipeline_test.c", "-lm"],
+        "playback_pause": ["-Wno-unused-function", "tests/playback_pause_test.c", "-lm"],
         "pixel_packet_pacing": ["-DAIRPODS_PIXEL_PACKET_PACING=1", "-Wno-unused-function",
                                 "tests/pixel_packet_pacing_test.c", "-lm"],
         "pixel_packet_pacing_feedback": ["-DAIRPODS_PIXEL_PACKET_PACING=1", "-DAIRPODS_USB_EXPLICIT_FEEDBACK=1",
@@ -469,6 +481,9 @@ def main():
     tests["usb_game_verification_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["usb_game_verification"]]
     tests["playback_idle_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["playback_idle"]]
     tests["aacp_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["aacp"]]
+    tests["playback_pause_game_low_latency"] = [*RELEASE_PLAYBACK_FLAGS, *tests["playback_pause"]]
+    tests["usb_low_latency_timing"] = [*RELEASE_PLAYBACK_FLAGS, "-Wno-unused-function",
+                                       "tests/usb_low_latency_timing_test.c", "-lm"]
     with tempfile.TemporaryDirectory(prefix="airpods-tests-") as tmp:
         playback_lifecycle_sources(pathlib.Path(tmp))
         usb_game_verification_sources(pathlib.Path(tmp))

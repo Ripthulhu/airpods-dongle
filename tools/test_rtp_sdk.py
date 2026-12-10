@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 from test_volume_sdk import function
-from test import playback_lifecycle_sources
+from test import RELEASE_PLAYBACK_FLAGS, playback_lifecycle_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -69,12 +69,18 @@ def main():
         subprocess.run([args.cc, *flags, *sdk_compile_args(args.sdk), "-I", directory,
                         "-Dmain=rtp_sdk_unit_main", "-c", str(ROOT / "tests/rtp_sdk_test.c"),
                         "-o", str(sdk_object)], check=True)
-        pipeline = Path(directory) / "pipeline"
-        subprocess.run([args.cc, *flags, "-DPLAYBACK_SDK_RTP", "-Wno-unused-function",
-                        "-I", directory, "-I", str(ROOT / "tests"),
-                        str(ROOT / "tests/playback_pipeline_test.c"), str(sdk_object), "-lm", "-o",
-                        str(pipeline)], check=True)
-        subprocess.run([str(pipeline)], check=True)
+        for name, source, configuration in (
+            ("pipeline", "playback_pipeline_test.c", []),
+            ("pause-release", "playback_pause_test.c", RELEASE_PLAYBACK_FLAGS),
+            ("pipeline-release", "usb_low_latency_timing_test.c", RELEASE_PLAYBACK_FLAGS),
+        ):
+            pipeline = Path(directory) / name
+            subprocess.run([args.cc, *flags, *configuration, "-DPLAYBACK_SDK_RTP", "-Wno-unused-function",
+                            "-I", directory, "-I", str(ROOT / "tests"),
+                            str(ROOT / "tests" / source), str(sdk_object), "-lm", "-o",
+                            str(pipeline)], check=True)
+            subprocess.run([str(pipeline)], check=True)
+            print(f"PASS pinned-SDK RTP {name}", flush=True)
 
 
 if __name__ == "__main__":

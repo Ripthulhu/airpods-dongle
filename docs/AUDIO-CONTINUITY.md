@@ -1,5 +1,45 @@
 # USB audio continuity and float transport
 
+## 0.1.76 low-latency continuity, 10 December 2026
+
+The follow-up addresses two sender behaviors exposed by the 15 ms receiver
+target. A brief USB pause left AVDTP running but changed the silence tail to
+two 10 ms access units per packet. Separately, repeated 12 ms submissions of
+10 ms audio could accumulate a delivery deficit without crossing the existing
+60 ms transport stall threshold. Turning Game Mode Off changed buffering but
+did not establish a fresh decoder boundary. The reported stretched or repeated
+audio is a hardware observation; its exact receiver-side mechanism is not
+established by these software regressions.
+
+The sender now keeps one 480-frame access unit per packet while the 15 ms
+target may still be active, including USB closure and relay handoff. Requesting
+Off or sending the 150 ms command does not immediately lift that cap: a fresh
+restore report must retire the low target first. The ordinary USB reserve stays
+at 20 ms, and the broader transport recovery budget stays at 60 ms.
+
+During steady, owned USB playback with the low target confirmed, elapsed time
+between accepted packets accumulates against the audio duration actually
+submitted. Retained PCM sent faster than real time repays the deficit. The
+firmware allows a deficit above 15 ms another 15 ms to catch up; if it remains
+over budget, it invokes the existing confirmed Suspend/Start recovery. The
+check excludes priming, microphone use and finite target adjustments. Turning
+Game Mode Off does not erase an already-latched recovery decision. A target
+change and its bounded refill are distinct from a confirmed transport restart.
+
+No inferred RTP skips are introduced. Accepted packets and Apple access units
+retain their normal numbering, refused sends retain their identity, and media
+timestamps survive encoder resets on the same media channel. Host regressions
+cover the actual 15 ms, fixed-PCM and explicit-USB-feedback configuration, with
+short-jitter catch-up and 60/150 ms receiver controls. The pinned SDK tests also
+exercise serialized RTP headers through the new pause and timing cases.
+
+See the [0.1.76 investigation](archive/2026-12-10-low-latency-continuity.md) for
+the failing-before evidence and validation details, and
+[AAC-ELD protocol notes](../aac-eld-apple.md#0176-low-latency-continuity) for the
+wire continuity contract. Hardware acceptance remains open: Bluetooth stack
+acceptance and successful restart signaling do not prove radio delivery,
+receiver buffer occupancy or audible recovery.
+
 ## 0.1.54 precision candidate, 30 October 2026
 
 R6 adds integer PCM32 USB alternate 3 and removes the S16 conversion before
@@ -314,6 +354,23 @@ measurement can establish when the corresponding audio was delivered.
 Microseconds and counters wrap
 modulo u32. History retains its chronological order across serial wrap. No audio
 payloads, Bluetooth keys or personal profiles are exported.
+
+From 0.1.76, event 14 (`usb_phase_deficit`) records a persistent accepted-send
+deficit during confirmed 15 ms USB playback. It is emitted when the deficit
+stays over the receiver budget through the catch-up opportunity and marks the
+stream for transport recovery. Its timestamp is the accepted submission that
+made that decision. The collector retains the raw `a` and `b` fields and adds:
+
+| Raw field | Decoded field | Meaning |
+| --- | --- | --- |
+| `a` | `accepted_audio_deficit_us` | Accumulated elapsed time minus accepted audio duration, after crediting catch-up submissions, in microseconds. |
+| `b` | `over_budget_us` | Elapsed microseconds since that deficit first exceeded 15 ms without subsequently returning within budget. |
+
+The event uses the existing 16-byte event record. Feature 11 remains version 1
+and exactly 512 bytes, with the same statistics, paging and sticky USB recovery
+decision layout. The later recovery decision can record its existing
+`stale_send` reason; event 14 distinguishes cumulative phase loss from a single
+long submit gap. Neither event field measures actual AirPods buffer occupancy.
 
 ### Single late USB packet
 

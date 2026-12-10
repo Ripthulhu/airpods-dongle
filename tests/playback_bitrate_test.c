@@ -49,7 +49,7 @@ static unsigned cur_codec;
 typedef struct { uint32_t epoch, flush_events; } bt_hci_radio_diagnostics_t;
 static bt_hci_radio_diagnostics_t radio_state;
 static bool radio_known, radio_active;
-static playback_continuity_t phone_continuity;
+static playback_continuity_t output_continuity;
 static bool is_streaming,recovery_reset_encoder;
 static unsigned suspend_recovery_timer;
 static unsigned warm_reads;
