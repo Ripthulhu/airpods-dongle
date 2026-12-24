@@ -26,6 +26,8 @@ static bool game_eligible;
 static uint8_t cur_active_device[6], selected_device[6];
 static const uint8_t *get_device_addr(void) {return selected_device;}
 static bool playback_game_eligible(void) {return game_eligible;}
+// The real local Suspend/Start sequence is covered in playback_idle_test.c.
+static bool playback_scan_recovering_usb(void) {return false;}
 static unsigned pauses, plays, cancellations;
 static uint8_t cached_wear[40];
 static uint16_t cached_length;

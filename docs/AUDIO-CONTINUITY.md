@@ -48,6 +48,15 @@ one verified Suspend/Start only if the independent sender deficit is still
 over budget after catch-up. That decision expires 100 ms after the deadline.
 A verified normal target or a new connection re-arms this fallback.
 
+If the control queue is full, the sender retries a Game Mode switch at
+most once per 10 ms audio frame for up to two seconds. A queue refusal
+does not start the separate wait for a Bluetooth send or a receiver reply.
+An expired USB recheck retires the relay's earlier confirmation and
+disables the short radio flush timeout. If a low target reached the buds,
+the dongle requests normal buffering. A mic opening or a pending release
+can take the first available slot for that restore without extending its
+deadline.
+
 Cold USB startup also gets a single normal recheck. With fixed-pitch
 packet pacing, a first zero received within 500 ms of an actual 150 ms
 write allows one provisional 150 ms refill on a healthy, current USB sender.
@@ -93,6 +102,12 @@ USB packets can still arrive while the old sender waits for Suspend.
 On admission of a new sender, reset pending USB loss along with sample
 debt. Keep the retained onset, cumulative drop counts and normal detection
 of new losses. A duplicate Start acknowledgement cannot retire new loss.
+
+During a normal USB restart, a delayed silent packet can run up another
+backlog before music starts. With the same valid stream and no new input
+loss, the sender keeps up to 60 ms of that work and retires only the
+excess. A grant still waiting during priming no longer counts as cancelled
+just because the worker reached its recovery threshold.
 
 Version 0.1.77 enables `AIRPODS_USB_ELD_RTP_RESTART` by default. A confirmed
 AVDTP Suspend followed by Start on the retained USB AAC-ELD channel starts
@@ -168,6 +183,20 @@ has earned trim credit. The ordinary USB trim allowance still requires a
 send within 40 ms. Fallback codecs extend the base high-water mark when
 four codec units exceed 2,880 frames.
 
+With explicit feedback, the automatic 150 ms refill can spend only the
+frames left over after the sender pays for its current read, outstanding
+audio and 960 frames of reserve. The sender converts the remaining 9 ms
+clock balance back to normal speed, including its fractional part, and
+accounts for time since the last timer tick. If another accelerated read
+would dip into that reserve, normal pacing resumes. Explicit Off still
+uses the measured refill with overlap when needed.
+
+On the same normal route with a reported delay of at least 90 ms, USB
+can cross 4,800 or 5,280 frames just before the timer accounts for the
+next packet. Before trimming, ingress includes the elapsed part of one
+10 ms tick in its queue check, whether a Bluetooth grant is pending or
+just arrived. It never advances the encoder deadline or clears a loss.
+
 On that normal USB route a late grant can leave more than 3,840 frames
 due even though the FIFO still holds all of them plus the reserve. With
 a reported delay of at least 90 ms the worker can enter catch-up through
@@ -176,11 +205,89 @@ worker checks allow the usual 120-frame clock tolerance, so 840 frames
 must remain after covering every due frame. Catch-up also requires a
 send in the last 10 ms or a pending grant
 with both the packet and last send under 90 ms old. The limit rises to
-5,280 due frames with the same reserve check for at most 40 ms. Another grant
-cannot extend the window. The backlog must fall to 2,880 frames or less
-before the same encoder can try again. Small losses already counted at
-ingress spend existing trim credit. The reported delay is a previous
-receiver measurement, never a guarantee of how much audio remains.
+5,280 due frames with the same reserve check for 40 ms.
+
+If the main loop holds the Bluetooth lock across the 90 ms boundary,
+it releases the lock once to dispatch pending callbacks before deciding
+how to recover. This applies only to a current, fully buffered USB
+packet that is itself under 90 ms old. The worker immediately checks
+the resulting state. A USB interrupt at the boundary retains the existing
+queue allowance for that one USB frame so it cannot discard samples
+before the check. The worker still decides at 90 ms whether it can keep
+all the queued PCM.
+
+After 40 ms, a successful send less than 2 ms old can earn one more encode.
+The same USB stream must still own playback, with no pending packet or new
+loss. The delay report must cover the backlog, any elapsed time missing
+from the last timer tick and one more 10 ms packet. Further sends must
+arrive less than 10 ms apart. At 60 ms, an already progressing sender
+gets up to two more packet periods only if the backlog including elapsed
+time is within 240 frames of the ordinary 3,840-frame limit. Each such
+encode must be among the first four earned since the 40 ms mark.
+Catch-up ends at 80 ms. The backlog must fall to 2,880 frames or less before
+the same encoder can try again. Small losses already counted at ingress
+spend existing trim credit. The reported delay is a previous receiver
+measurement, so the actual amount of playable audio can differ.
+
+The send grant for that extra packet can arrive on a later loop pass.
+The packet has already consumed its PCM, so the receiver margin must
+cover it as well as the next packet. Waiting for the grant cannot extend
+either deadline. A microsecond timestamp of zero is valid when the clock
+wraps. The sender tracks whether a send occurred separately from its time.
+
+In the audio trace, `usb_grant_poll` records the ages of the last send and
+the queued packet before releasing the lock. It does not prove a grant
+was waiting. `usb_drain_finish` marks an extra encode earned after 60 ms.
+`usb_drain_stop` marks a lossless normal-buffer backlog that still required
+recovery. Both give elapsed catch-up time and the difference between the
+latest submission and the last grant used for an extension. A zero
+difference means the same send. A missing difference means no grant
+had earned an extension.
+
+### Recovering on the same USB stream
+
+When a Bluetooth send grant stalls beyond normal catch-up, the Pico can
+make one attempt to keep the stream open. This applies to steady USB
+AAC-ELD playback with Game Mode off, no microphone activity and a normal
+150 ms receiver target. The waiting packet must still belong to the
+current stream and be within its send budget.
+
+The sender keeps the encoded packet and trims the oldest unencoded audio
+to leave 1,920 PCM frames. It schedules 960 of those frames for playback
+and keeps 960 in reserve (20 ms at 48 kHz). The encoder, RTP sequence,
+audio unit numbers and media clock continue on the same channel. The
+sender blends both channels across the cut for 2 ms. The trim
+can still cause an audible skip, and any audio already discarded
+by the controller is lost.
+
+At least five packets must go out and the backlog must fall to two units
+or less within 900 ms. The Pico then requests a fresh measurement at
+150 ms and refills the measured shortfall. The entire attempt has an
+eight-second limit including the control response windows. A successful
+repair starts a five-second cooldown on that stream.
+If the attempt fails on that stream, the fallback is the existing
+Suspend/Start restart. A change of owner or route cancels the attempt.
+
+### Opening and closing the USB mic
+
+Changing the mic request retires old timing history. A prepared USB
+AAC-ELD music packet can still use its grant if the same source, encoder
+and channel remain current and the packet is within its send budget.
+Discarding it would lose 480 frames of already-consumed music even when
+the USB drop counter stays at zero.
+
+The mic checks the current capture request again at the send grant. A
+rapid close and reopen cannot start an obsolete request. Repeated close
+events preserve the original Stop and its timeout retry. After the uplink
+goes quiet, a delay on the last silent packet carries at most one packet
+of timing debt into music, even while the mic finishes its cleanup.
+
+Once the uplink is quiet, the dongle cancels any unsent Stop retry before
+reopening capture. If the decoder resets after Start has been queued, the
+mic gets up to one second to become ready. A failed reset or cancelled
+Start lets the next control command proceed without disconnecting the buds.
+
+### Larger stalls and format changes
 
 On USB close and reopen, the SBC fallback discards any unsent frames from
 the old source, including a partial packet or a refused send. A retry in
@@ -282,12 +389,13 @@ storage and uses normal 42-byte paging; command 10 remains the settings lease.
 
 | Offset | Contents |
 | --- | --- |
-| 0, 1, 2, 3 | Version 1, event size 16, event count, flags. Bit 0 of byte 3 reserves the final slot for the latest hard USB restart decision. Earlier firmware sets byte 3 to zero. |
+| 0, 1, 2, 3 | Version 1, event size 16, event count, flags. Bit 0 of byte 3 reserves the final slot for the latest hard USB restart decision. Bit 1 reserves two additional slots for automatic USB restart progress. Earlier firmware sets byte 3 to zero. |
 | 4..27 | Six u32: snapshot microseconds, event serial, PCM used, sample debt, Game phase, RTP timestamp |
 | 28 | Bit 7 indicates USB recovery diagnostics are available. Bits 0, 1 and 2 record the conditions at the last hard USB timeline recovery: actual USB PCM loss, deadline debt above the active hard limit, and stale send, respectively. Multiple bits can be set. |
 | 29..31 | One counter per condition in the same order, each modulo 256 since boot. These counts survive event history rollover. Older firmware returns zero for bytes 28..31. |
 | 32..127 | Twenty-four u32 statistics below |
-| 128..495 | Up to 23 chronological events, each with u32 microseconds, kind, argument A and argument B |
+| 128..463 | Up to 21 chronological events, each with u32 microseconds, kind, argument A and argument B |
+| 464..495 | With flag bit 1 set, the latest automatic USB restart. Otherwise two more chronological events fit here. |
 | 496..511 | With flag bit 0 set, the last hard USB restart decision. Otherwise this space can hold a 24th chronological event. |
 
 The decision is captured under the PCM lock immediately before the restart trims
@@ -346,7 +454,7 @@ decision layout. The later recovery decision can record its existing
 `stale_send` reason; event 14 distinguishes cumulative phase loss from a single
 long submit gap. Neither event field measures actual AirPods buffer occupancy.
 
-Version 0.1.77 adds these events to the same ring.
+These events use the same ring. Version 0.2.2 adds events 21 through 27.
 
 | Event | Meaning |
 | --- | --- |
@@ -355,6 +463,68 @@ Version 0.1.77 adds these events to the same ring.
 | 17, `usb_rtp_restart` | Previous sample timestamp and next unsent Apple unit at a fresh numbering boundary. |
 | 18, `buffer_write` | Sent target in ms and preceding report revision. |
 | 19, `delay_report` | Pending target if any and reported delay in tenths of a millisecond. Timing associates a reply with a write. The report carries no transaction ID. |
+| 20, `usb_cancelled_grant` | Time waiting for Bluetooth permission to send and the transport budget, both in ms. |
+| 21, `usb_grant_poll` | Time since the last accepted send and age of the pending packet, both in µs, before handing control to queued callbacks. |
+| 22, `usb_drain_finish` | Catch-up elapsed in ms and time in µs since the previous grant used for catch-up. |
+| 23, `usb_drain_stop` | Same units as event 22 when recovery wins. The second field is all ones if no grant earned an extension. |
+| 24, `usb_recovery_stage` | Automatic USB restart step and cumulative elapsed ms since that restart began. |
+| 25, `usb_radio_queue` | Classic Bluetooth queue at the trim or automatic USB Suspend and age of the last positive completion on the AirPods link in ms. |
+| 26, `usb_stream_repair` | Same-stream repair stage and either skipped source frames or elapsed ms since the trim. |
+| 27, `encoder_discard` | PCM frames represented by cancelled encoder work and bytes already queued in the unsent packet. |
+
+When a player closes and reopens USB audio between tracks, the Pico can
+discard unsent silence left over from the previous stream. Earlier firmware
+used event 1 for both this cancellation and PCM overflow. From 0.2.2, event
+27 distinguishes the two. A cancellation alone gives no evidence that
+the controller lost a packet or that the listener missed music.
+
+For event 26, stage 0 (`trim`) gives `skipped_source_frames`, including
+any frames already dropped at USB ingress. Count them only once. Stages
+1 (`remeasure`), 2 (`complete`), 3 (`fallback`) and 4 (`cancel`) give
+`repair_elapsed_ms`. A fallback marks the decision to restart. Use event
+24 to check whether the new stream actually started.
+
+Event 25 reads local controller accounting at the cut and before an
+automatic Suspend request.
+The low three bytes of the first word give the free Classic slots, effective
+slot limit and outstanding packets on the AirPods link. Bit 24 indicates
+that the shared transmit buffer is reserved. The age in the second word is
+all ones when the current link has no active completion history. An unknown
+queue produces no event. Zero free slots with every slot on the AirPods link
+points to controller backpressure. Free slots with a reserved buffer suggest
+checking the local transmit path. A completion can follow a discard, so
+these counts cannot confirm delivery to the earbuds.
+
+An automatic USB restart can cancel a waiting packet before the controller
+reports a flush. At Suspend acceptance the sender checks for a flush on
+the same link since that wait began. A wait over 20 ms with a matching
+flush can trigger one bitrate step down when the same stream warms up.
+A change of route or owner cancels the pending step. A standalone USB
+shortage provides no such evidence.
+
+Event 24 records the beginning of an automatic USB restart (0), Suspend
+acceptance (1), encoder reset (2), requesting Start (3), Start acceptance
+(4) and the first accepted program packet (5). Step 5 excludes primers.
+It cannot establish when sound reached the ears.
+
+Between 3 and 4 the sender can observe two intermediate steps. At 6,
+BTstack has taken the signaling grant and entered its wait for a reply.
+At 7, the shared packet buffer is free. These observations bound local
+queueing time. They can be late if other traffic uses the buffer. Neither
+proves radio delivery. A fast reply can arrive before either observation.
+Use elapsed times to order the steps.
+
+After the event history rolls over, `usb_automatic_restart` retains the last
+attempt, including incomplete attempts. Bytes 464–467 hold its starting
+microsecond timestamp. Bytes 468–495 hold seven pairs of little-endian u16
+values in step number order (1–7). Each pair records elapsed milliseconds
+and total controller flushes across all handles since step 0. Elapsed time
+saturates at 65,534 and 65,535 means unobserved. Flush counts saturate at
+65,535. The timeline decision has its own timestamp because other recovery
+paths can start a new attempt. Manual Restart Audio leaves both records alone.
+
+While a local Suspend blocks sends, only the first USB drop in a burst
+uses an event slot. The frame counters still include every discarded frame.
 
 ### Single late USB packet
 

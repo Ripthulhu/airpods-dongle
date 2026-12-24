@@ -88,13 +88,14 @@ static uint32_t phone_output_recovery_since;
 static uint8_t phone_output_recovery_peer[6], cur_active_device[6];
 static bool bridge_phone_ready(void) {return phone_active;}
 static bool profile_pending, a2dp_connect_pending;
-static bool mic_usb_receiving;
+static bool mic_usb_receiving, mic_stopping, mic_restoring;
 static uint16_t receiver_buffer_ms;
 static uint16_t aacp_receive_buffer_last(void) {return receiver_buffer_ms;}
 static atomic_bool usb_send_wake;
 static bool usb_mic_requested(void) {return mic_usb_receiving;}
 static bool aacp_mic_requested(void) {return mic_usb_receiving;}
-static bool aacp_mic_active(void) {return mic_usb_receiving;}
+static bool aacp_mic_active(void) {return mic_usb_receiving || mic_stopping || mic_restoring;}
+static bool aacp_mic_uplink_active(void) {return mic_usb_receiving || mic_stopping;}
 static bool allow_recovery, synchronous_request;
 static unsigned request_depth;
 static unsigned scheduled_interval, source_consumed;
@@ -109,7 +110,7 @@ typedef struct {
     uint32_t time_audio_data_sent, acc_num_missed_samples, samples_ready;
     uint64_t sample_debt;
     btstack_timer_source_t audio_timer;
-    bool streaming;
+    bool streaming, sent_valid, usb_due;
     int max_media_payload_size;
     uint32_t send_wait_start, rtp_timestamp;
     uint16_t usb_trim_credit;
@@ -245,6 +246,21 @@ static void playback_prepare_packet(a2dp_media_sending_context_t *,uint32_t);
 static bool playback_encoder_scope_current(void);
 static bool playback_eld_steady_route(void);
 static void playback_transport_recover(a2dp_media_sending_context_t *);
+static uint32_t owner_visit, game_session=1;
+static uint32_t aacp_audio_ownership_epoch(void) {return owner_visit;}
+static bool control_ready=true;
+static bool aacp_control_ready(void) {return control_ready;}
+static bool restart_current;
+static bool playback_restart_current(void) {assert(!pcm_locked);return restart_current;}
+static bool repair_allowed;
+static uint32_t repair_serial, repair_mic;
+static uint32_t aacp_receive_buffer_serial(void) {return repair_serial;}
+static uint32_t usb_mic_request_generation(void) {return repair_mic;}
+static uint16_t playback_repair_channel(bool starting) {
+    (void)starting;
+    return repair_allowed && !mic_usb_receiving && audio_owned && is_usb_streaming ? 1u : 0u;
+}
+static void playback_repair_queue_snapshot(void) {assert(!pcm_locked);}
 #include "playback_pipeline.inc"
 static void pipeline_encode(AACENC_BufDesc *,AACENC_InArgs *);
 static void pipeline_received(unsigned frames);
@@ -426,6 +442,11 @@ static void drain(void) {
     }
 }
 static void initialize(unsigned codec, unsigned samples, unsigned bytes, unsigned interval, unsigned mtu) {
+#ifdef PLAYBACK_PIPELINE
+    stream_repair=(playback_stream_repair_t){0};
+    repair_allowed=false;
+    repair_serial=repair_mic=0;
+#endif
     memset(&encoder_job, 0, sizeof(encoder_job));
     memset(&late_packet, 0, sizeof(late_packet));
     atomic_init(&encoder_job.epoch, 1);
@@ -441,7 +462,7 @@ static void initialize(unsigned codec, unsigned samples, unsigned bytes, unsigne
     control_session = usb_playback_revision = 1;
     usb_ingress_frames=0;
     playback_continuity_reset(&output_continuity);
-    phone_buffer_started=mic_usb_receiving=false;audio_owned=true;
+    phone_buffer_started=mic_usb_receiving=mic_stopping=mic_restoring=false;audio_owned=true;
     receiver_buffer_ms=150;
     atomic_store(&usb_send_wake,false);
     playback_adjust_cancel(&playback_adjust);

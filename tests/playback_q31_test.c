@@ -218,6 +218,51 @@ static void wrapped_history(void) {
     for(unsigned i=0;i<2*PLAYBACK_FILTER_TAPS;++i)assert(!pcm.history[i]);
 }
 
+static void recovery_crossfade(void) {
+    // Let the outgoing span wrap on the first stall and the retained one
+    // wrap on the second. Its 34-frame trim has already been counted.
+    static float input[(480+6274)*2];
+    for(unsigned second=0;second<2;++second) {
+        unsigned queued=second?6274:5412, prior=second?34:0, skip=queued-1920;
+        unsigned start=PLAYBACK_PCM_FRAMES-23-(second?skip:0);
+        assert(playback_pcm_reset(&pcm,PLAYBACK_PCM_FRAMES,false));
+        pcm.read=start-480;
+        for(unsigned i=0;i<480+queued;++i) {
+            // Different stereo ramps, below one S16 step.
+            input[2*i]=(i<480+skip?1:-1)*(float)(1+i%129)*0x1p-24f;
+            input[2*i+1]=(i<480+skip?-1:1)*(float)(1+i%251)*0x1p-23f;
+        }
+        playback_pcm_push_float(&pcm,input,480+queued);
+        pcm.fraction=second?327680:0;
+        assert(playback_pcm_prepare_resample(&pcm,&work,480,655360));
+        assert(playback_pcm_limit(&pcm,queued-prior)==prior);
+        assert(playback_pcm_rebase(&pcm,1920,prior)==skip-prior);
+        assert(pcm.read==(start+skip)%pcm.capacity && pcm.used==1920 && !pcm.dropped_pending);
+        assert(playback_pcm_prepare_resample(&pcm,&work,480,655360));
+        assert(work.fraction==(second?327680u:0u) && pcm.fraction==work.fraction);
+        assert(!memcmp(work.samples,input+2*(480-PLAYBACK_FILTER_TAPS),sizeof(pcm.history)));
+        const float *out=work.samples+2*PLAYBACK_FILTER_TAPS;
+        for(unsigned i=0;i<480;++i)for(unsigned ch=0;ch<2;++ch) {
+            unsigned k=2*(480+i)+ch;
+            float actual=out[2*i+ch];
+            if(!i)assert(actual==input[k]);
+            else if(i>=96)assert(actual==input[k+2*skip]);
+            else {
+                double expected=(input[k]*(96.0-i)+input[k+2*skip]*i)/96.0;
+                assert(fabs(actual-expected)<1e-10);
+            }
+        }
+    }
+
+    // A real overwrite leaves no valid lookback beyond the ring head.
+    assert(playback_pcm_reset(&pcm,512,false));
+    playback_pcm_push_float(&pcm,input,546);
+    uint32_t head=pcm.read;
+    assert(!playback_pcm_rebase(&pcm,512,34) && pcm.read==head);
+    assert(playback_pcm_rebase(&pcm,256,34)==256 && pcm.dropped_pending==34);
+    assert(pcm.samples[2*pcm.read]==input[2*34]);
+}
+
 static void resampled_history(void) {
     float input[1200]={0};
     int32_t output[32];
@@ -262,7 +307,7 @@ static void raw_shortage(void) {
 
 int main(void) {
     numeric_boundaries();rounding_neighbors();ring_and_channels();fractional_precision();inspect_keeps_its_q15_contract();
-    wrapped_history();resampled_history();raw_shortage();filter_equivalence();
+    wrapped_history();recovery_crossfade();resampled_history();raw_shortage();filter_equivalence();
     puts("Q31 PCM: precision, stereo, priming, FIR, scratch bound and retained FIR history and transition phase reuse passed");
     return 0;
 }

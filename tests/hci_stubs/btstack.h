@@ -45,7 +45,7 @@ extern const hci_cmd_t hci_write_automatic_flush_timeout;
 extern const hci_cmd_t hci_read_rssi, hci_read_link_quality, hci_read_transmit_power_level;
 bool hci_can_send_command_packet_now(void);
 uint8_t hci_send_cmd(const hci_cmd_t *cmd, ...);
-typedef struct { uint16_t con_handle; uint8_t address[6], address_type, role, state; } hci_connection_t;
+typedef struct { uint16_t con_handle; uint8_t address[6], address_type, role, state, num_packets_sent; } hci_connection_t;
 typedef uint8_t bd_addr_t[6];
 typedef uint8_t link_key_t[16];
 typedef uint8_t link_key_type_t;

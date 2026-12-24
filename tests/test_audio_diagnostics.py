@@ -220,6 +220,71 @@ class AudioDiagnosticsTests(unittest.TestCase):
             dict(time_us_wrapped=82100, kind='usb_cancelled_grant', a=66, b=60,
                  grant_wait_ms=66, transport_budget_ms=60)])
 
+    def test_grant_poll_and_drain_progress_are_distinct(self):
+        data = bytearray(512)
+        data[:3] = bytes((1, 16, 3))
+        struct.pack_into('<4I', data, 128, 100000, 21, 90000, 86000)
+        struct.pack_into('<4I', data, 144, 120000, 22, 62, 8000)
+        struct.pack_into('<4I', data, 160, 320000, 23, 40, 0xffffffff)
+        poll, finish, stop = diagnostics.decode_trace(data)['events']
+        self.assertEqual((poll['kind'], poll['last_submit_age_us'], poll['queued_packet_age_us']),
+                         ('usb_grant_poll', 90000, 86000))
+        self.assertEqual((finish['kind'], finish['drain_elapsed_ms'], finish['submit_delta_from_drain_grant_us']),
+                         ('usb_drain_finish', 62, 8000))
+        self.assertEqual(stop['kind'], 'usb_drain_stop')
+        self.assertIsNone(stop['submit_delta_from_drain_grant_us'])
+
+    def test_usb_restart_stages_include_first_program_submission(self):
+        data = bytearray(512)
+        data[:3] = bytes((1, 16, 5))
+        for i, elapsed in enumerate((123, 125, 125, 589, 689)):
+            struct.pack_into('<4I', data, 128+16*i, elapsed*1000, 24, i+1, elapsed)
+        steps = diagnostics.decode_trace(data)['events']
+        self.assertEqual([e['stage'] for e in steps], [
+            'suspend_accepted', 'encoder_reset', 'request_start', 'start_accepted', 'program_submitted'])
+        self.assertEqual(steps[-1]['recovery_elapsed_ms'], 689)
+
+    def test_usb_radio_queue_distinguishes_link_credit_age_and_shared_buffer(self):
+        data = bytearray(512)
+        data[:3] = bytes((1, 16, 3))
+        struct.pack_into('<4I', data, 128, 100000, 25, 0x01040702, 94)
+        struct.pack_into('<4I', data, 144, 110000, 25, 0x00070700, 0)
+        struct.pack_into('<4I', data, 160, 120000, 25, 0x80000707, 0xffffffff)
+        busy, full, unknown = diagnostics.decode_trace(data)['events']
+        self.assertEqual(busy, dict(time_us_wrapped=100000, kind='usb_radio_queue', a=0x01040702, b=94,
+                                    free_acl_slots=2, effective_acl_limit=7, airpods_outstanding_acl_packets=4,
+                                    packet_buffer_reserved=True, last_completion_age_ms=94))
+        self.assertIs(busy['packet_buffer_reserved'], True)
+        self.assertEqual((full['free_acl_slots'], full['airpods_outstanding_acl_packets'],
+                          full['last_completion_age_ms']), (0, 7, 0))
+        self.assertIs(unknown['packet_buffer_reserved'], False)
+        self.assertIsNone(unknown['last_completion_age_ms'])
+
+    def test_usb_stream_repair_separates_trimmed_frames_from_elapsed_time(self):
+        data = bytearray(512)
+        stages = ('trim', 'remeasure', 'complete', 'fallback', 'cancel', 5)
+        data[:3] = bytes((1, 16, len(stages)))
+        for i, value in enumerate((4354, 121, 1089, 101, 0, 77)):
+            struct.pack_into('<4I', data, 128+16*i, 100000+i, 26, i, value)
+        events = diagnostics.decode_trace(data)['events']
+        self.assertEqual(tuple(e['stage'] for e in events), stages)
+        self.assertEqual(events[0], dict(time_us_wrapped=100000, kind='usb_stream_repair',
+                                         a=0, b=4354, skipped_source_frames=4354, stage='trim'))
+        self.assertEqual([e['repair_elapsed_ms'] for e in events[1:5]], [121, 1089, 101, 0])
+        self.assertTrue(all('skipped_source_frames' not in e for e in events[1:]))
+        self.assertEqual(events[-1], dict(time_us_wrapped=100005, kind='usb_stream_repair',
+                                          a=5, b=77, stage=5))
+
+    def test_unsent_idle_packet_is_distinct_from_pcm_overflow(self):
+        data = bytearray(512)
+        data[:3] = bytes((1, 16, 2))
+        struct.pack_into('<4I', data, 128, 100000, 1, 960, 646)
+        struct.pack_into('<4I', data, 144, 110000, 27, 960, 646)
+        drop, discard = diagnostics.decode_trace(data)['events']
+        self.assertEqual(drop, dict(time_us_wrapped=100000, kind='drop', a=960, b=646))
+        self.assertEqual(discard, dict(time_us_wrapped=110000, kind='encoder_discard',
+                                       a=960, b=646, discarded_frames=960, unsent_bytes=646))
+
     def test_trace_layout_and_bounds(self):
         data = bytearray(512)
         data[:3] = bytes((1, 16, 6))
@@ -311,6 +376,29 @@ class AudioDiagnosticsTests(unittest.TestCase):
             diagnostics.decode_trace(data)
         data[3] = 0  # Old firmware can legitimately fill all 24 slots.
         self.assertEqual(len(diagnostics.decode_trace(data)['events']), 24)
+
+    def test_retained_usb_restart_and_missing_observations(self):
+        data = bytearray(512)
+        data[:4] = bytes((1, 16, 21, 3))
+        struct.pack_into('<4I', data, 128, 123, 24, 6, 124)
+        struct.pack_into('<4I', data, 144, 124, 24, 7, 126)
+        struct.pack_into('<I', data, 464, 0xfffffff0)
+        for i, ms in enumerate((120, 122, 123, 583, 700, 124, 65535)):
+            struct.pack_into('<HH', data, 468 + 4*i, ms, 7)
+        result = diagnostics.decode_trace(data)
+        snap = result['usb_automatic_restart']
+        self.assertEqual(snap['time_us_wrapped'], 0xfffffff0)
+        self.assertEqual(snap['stages']['start_accepted'], dict(elapsed_ms=583, controller_flushes=7))
+        self.assertEqual(snap['stages']['start_dispatch_observed']['elapsed_ms'], 124)
+        self.assertNotIn('packet_buffer_free_observed', snap['stages'])
+        self.assertEqual(result['events'][0]['stage'], 'start_dispatch_observed')
+        self.assertEqual(result['events'][1]['stage'], 'packet_buffer_free_observed')
+        for count, flags in ((22, 3), (21, 2)):
+            data[2:4] = bytes((count, flags))
+            with self.assertRaises(RuntimeError):
+                diagnostics.decode_trace(data)
+        data[2:4] = bytes((23, 1))
+        self.assertNotIn('usb_automatic_restart', diagnostics.decode_trace(data))
 
     def test_profiling_restores_game_mode_after_capture_failure(self):
         original = dict(game_requested=True, audio_flags=10,

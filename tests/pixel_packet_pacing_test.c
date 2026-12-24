@@ -61,6 +61,13 @@ static void packet_cadence_round_trip(void) {
 static void queue_boundary_restores_cadence(void) {
     for (unsigned slow = 0; slow != 2; ++slow) {
         waveform_start(401, 997, false, true);
+#if AIRPODS_USB_EXPLICIT_FEEDBACK
+        // Start the fast clock with room to spend two milliseconds above reserve.
+        if (!slow) {
+            ingress(48);
+            ingress(48);
+        }
+#endif
         sink_frames = (slow ? 500 : 70) * 48;
         sink_started = true;
         playback_game.target = slow ? 60 : 150;
@@ -349,6 +356,63 @@ static void fill_usb_queue_to(unsigned frames) {
     }
 }
 
+static void automatic_refill_reserves_overdue_pcm(void) {
+    // The PC reported 114 ms, gained 1,152 frames, then needed 20 and 48
+    // zero frames 101 and 110 ms after the reserve stop. Model the outstanding
+    // work and timer phases with uninterrupted, fixed-rate USB.
+    fixture(0);
+    ignore_feedback = true;
+    host_scheduled_rate = schedule_feedback;
+    fill_usb_queue_to(1180);
+    advance(28);
+    playback_game = (playback_game_t){.target = 150};
+    playback_adjust_request(&playback_adjust, 1140, 150);
+    playback_adjust.automatic_refill = true;
+    encode_cost = 9;
+    unsigned start = now;
+    do {
+        step();
+        if (now == start + 9) advance(3);
+        if (now == start + 228) encode_cost = 8;
+    } while (playback_adjust_busy(&playback_adjust) && now - start < 400);
+    assert(!playback_adjust_busy(&playback_adjust) && !playback_game.failed);
+    assert(eld_packets && media_tracker.samples_ready >= 480);
+    unsigned stopped = media_tracker.time_audio_data_sent;
+    unsigned owed = media_tracker.samples_ready + (now - stopped) * 48u;
+    assert(playback_pcm.used >= PLAYBACK_USB_RESERVE + owed);
+    encode_cost = 5;
+    while (now - stopped < 400) {
+        timer_phase = now - stopped < 98 ? 2 : (now - stopped < 107 ? 1 : 0);
+        step();
+    }
+    assert(!playback_trace.stats[TRACE_ACTIVE_ZERO] && !playback_metrics.pcm_underflows);
+    assert(!playback_metrics.pcm_drops && !playback_metrics.recoveries);
+    assert(media_tracker.streaming && media_tracker.rtp_timestamp == eld_packets * 480);
+    ignore_feedback = false;
+}
+
+static void automatic_refill_respects_clock_phase(void) {
+    // After this read, 530 outstanding 9 ms frames convert to exactly
+    // 477 normal frames. Any positive remainder requires one more frame.
+    for (unsigned fractional = 0; fractional <= 1; ++fractional)
+        for (unsigned enough = 0; enough <= 1; ++enough) {
+            fixture(0);
+            playback_pcm.fraction = 655359;
+            playback_adjust_request(&playback_adjust, 1140, 150);
+            playback_adjust.automatic_refill = true;
+            playback_adjust_start(&playback_adjust, now);
+            media_tracker.samples_ready = 480 + 530;
+            media_tracker.acc_num_missed_samples = fractional;
+            media_tracker.time_audio_data_sent = UINT32_MAX;
+            now = 1; // Two more milliseconds have elapsed since accrual.
+            unsigned before = PLAYBACK_USB_RESERVE + 480 + 477 + 96 + fractional - 1 + enough;
+            fill_usb_queue_to(before);
+            assert(audio_pcm_read(480) == (enough ? 480 : 0));
+            assert(playback_pcm.used == before - (enough ? 480 : 0));
+            assert(playback_pcm.fraction == 655359 && !playback_metrics.pcm_underflows);
+        }
+}
+
 static void game_on_keeps_two_units_of_write_headroom(void) {
     for (unsigned extra = 0; extra <= 1; ++extra) {
         fixture(0);
@@ -465,6 +529,8 @@ int main(void) {
     cancel_low_usb_reserve_game_off();
 #if AIRPODS_USB_EXPLICIT_FEEDBACK
     game_off_preserves_one_burst();
+    automatic_refill_reserves_overdue_pcm();
+    automatic_refill_respects_clock_phase();
     usb_feedback_preserves_playback_after_normal_refill();
 #endif
     refill_requires_current_history();

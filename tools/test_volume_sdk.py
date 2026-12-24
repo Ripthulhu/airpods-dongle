@@ -36,7 +36,7 @@ def main():
     fields = header[start:end]
     functions = [function(source, name) for name in (
         "avrcp_controller_calc_next_transaction_label", "avrcp_controller_get_next_transaction_label",
-        "avrcp_send_register_notification", "avrcp_controller_register_notification",
+        "avrcp_send_register_notification", "avrcp_controller_register_notification", "avrcp_controller_enable_notification",
         "avrcp_controller_volume_event_generation", "avrcp_controller_handle_notification",
         "avrcp_controller_is_transaction_id_valid", "avrcp_controller_vendor_dependent_command_data_init",
         "avrcp_controller_set_absolute_volume", "avrcp_controller_handle_can_send_now")]

@@ -115,6 +115,15 @@
  enum { VOLUME_NEW_MOUNT, VOLUME_READ_CACHED_MAX, VOLUME_CURRENT,
         VOLUME_UNVERIFIED, VOLUME_READ_UNVERIFIED };
  static _Atomic uint8_t volume_initialization;
+ // Only USB callbacks access this record. Publishing a new Bluetooth level
+ // must not erase the value that the host actually read during the change.
+ #define USB_VOLUME_ECHO_MS 500u
+ static struct {
+   uint32_t generation, at_ms;
+   int16_t db256;
+   bool correction_requested;
+ } volume_read;
+ static _Atomic uint32_t volume_correction_generation;
 
  static usb_mic_request_t mic_request;
  static bool usb_mounted;
@@ -286,6 +295,7 @@ void tinyusb_control_task(void){
    dongle_playback_usb_format(0);
    usb_media_set_available(true);
    volume_initialization = VOLUME_NEW_MOUNT;
+   volume_read.generation = 0;
    usb_mounted = true;
    usb_suspended = false;
    mic_interface_open = false;
@@ -466,14 +476,20 @@ void tinyusb_control_task(void){
      }
      else if (request->bRequest == AUDIO_CS_REQ_CUR)
      {
-       audio_control_cur_2_t cur_vol = { .bCur = tu_htole16(volume[request->bChannelNumber]) };
+       int16_t db256 = volume[request->bChannelNumber];
+       audio_control_cur_2_t cur_vol = { .bCur = tu_htole16(db256) };
        TU_LOG1("Get channel %u volume %d dB\r\n", request->bChannelNumber, cur_vol.bCur / 256);
-       bool sent = tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &cur_vol, sizeof(cur_vol));
-       if (sent && !cur_vol.bCur && volume_initialization == VOLUME_NEW_MOUNT)
+       if (!tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request,
+                                                      &cur_vol, sizeof(cur_vol))) return false;
+       if (!db256 && volume_initialization == VOLUME_NEW_MOUNT)
          volume_initialization = VOLUME_READ_CACHED_MAX;
-       if (sent && volume_initialization == VOLUME_UNVERIFIED)
+       if (volume_initialization == VOLUME_UNVERIFIED)
          volume_initialization = VOLUME_READ_UNVERIFIED;
-       return sent;
+       volume_read.generation = usb_media_generation();
+       volume_read.at_ms = to_ms_since_boot(get_absolute_time());
+       volume_read.db256 = db256;
+       volume_read.correction_requested = false;
+       return true;
      }
    }
    TU_LOG1("Feature unit get request not supported, entity = %u, selector = %u, request = %u\r\n",
@@ -510,19 +526,35 @@ void tinyusb_control_task(void){
      TU_VERIFY(usb_audio_volume_value(buf, request->wLength, &requested_volume));
      // A host can read and echo the unverified startup maximum. Acknowledge
      // that unchanged value without raising the physical gain. Direct SETs,
-     // lower values, and changes after readback or speaker open stay explicit.
+     // lower values and changes after a corrected read stay explicit.
      if (!requested_volume && volume_initialization == VOLUME_READ_CACHED_MAX)
        return true;
      // Echoing an unconfirmed request must not give it a newer revision
      // than a stem gesture or renew the five-second Bluetooth deadline.
      if (volume_initialization == VOLUME_READ_UNVERIFIED && requested_volume==volume[0])
        return true;
+     // An exact echo cannot establish fresh intent, even if a newer
+     // Bluetooth reading has already replaced the value returned by GET.
+     uint32_t generation = usb_media_generation();
+     uint32_t received_ms = to_ms_since_boot(get_absolute_time());
+     if (volume_read.generation == generation && requested_volume == volume_read.db256 &&
+         received_ms - volume_read.at_ms < USB_VOLUME_ECHO_MS) {
+       // Offer one corrective read after a delayed echo. Echoes of the
+       // corrected level must never start a notification loop.
+       if (!volume_read.correction_requested && requested_volume != volume[0] &&
+           volume_initialization == VOLUME_CURRENT && bt_volume_resume_gain() == usb_volume_to_bt(volume[0])) {
+         volume_read.correction_requested = true;
+         volume_correction_generation = generation;
+       }
+       return true;
+     }
+     volume_read.generation = 0;
      volume_initialization = VOLUME_UNVERIFIED;
      atomic_store_explicit(&volume[request->bChannelNumber], requested_volume, memory_order_release);
-     atomic_store_explicit(&volume_set_generation, usb_media_generation(), memory_order_release);
+     atomic_store_explicit(&volume_set_generation, generation, memory_order_release);
      atomic_store_explicit(&volume_set_ownership_epoch, aacp_audio_ownership_epoch(), memory_order_release);
      volume_set_channel_epoch=bt_volume_channel_epoch();
-     volume_set_received_ms=to_ms_since_boot(get_absolute_time());
+     volume_set_received_ms=received_ms;
      atomic_fetch_add_explicit(&volume_set_revision, 1u, memory_order_release);
 
      TU_LOG1("Set channel %d volume: %d dB\r\n", request->bChannelNumber, volume[request->bChannelNumber]/256);
@@ -646,8 +678,10 @@ void tinyusb_control_task(void){
    dongle_playback_usb_format((uint8_t)alt);
    speaker_interface_open = alt != 0;
    if (speaker_interface_open && (volume_initialization==VOLUME_NEW_MOUNT ||
-                                  volume_initialization==VOLUME_READ_CACHED_MAX))
+                                  volume_initialization==VOLUME_READ_CACHED_MAX)) {
+     // End startup suppression but keep the timed guard for the last GET.
      volume_initialization = VOLUME_CURRENT;
+   }
 #if AIRPODS_USB_EXPLICIT_FEEDBACK
    last_feedback_q16 = alt && tud_audio_n_fb_set(0, 48u << 16) ? 48u << 16 : 0;
    last_feedback_poll_us = time_us_32();
@@ -804,6 +838,10 @@ void audio_control_task(void)
      return;
    }
    usb_volume_refresh_confirmed();
+   // Check ownership and any managed-volume lease on the Bluetooth thread.
+   if (volume_correction_generation && atomic_exchange(&volume_correction_generation,0)==usb_media_generation() &&
+       bt_volume_usb_ready())
+     volume_notification_pending=true;
 
    uint32_t saved = save_and_disable_interrupts();
    bool changed=atomic_exchange_explicit(&need_change_bt_volume, false, memory_order_acq_rel);

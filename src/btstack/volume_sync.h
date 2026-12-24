@@ -65,12 +65,16 @@ static inline void volume_sync_step(volume_sync_t *s, bool increase, uint32_t no
     (void)volume_sync_request(s, level, false, now);
 }
 
+static inline void volume_sync_timeout(volume_sync_t *s, uint32_t now, bool sent) {
+    if (sent) s->known = false;
+    s->inflight = false;
+    s->attempted_at = now;
+    if (s->attempts >= BT_VOLUME_ATTEMPTS) s->pending = false;
+}
+
 static inline bool volume_sync_due(volume_sync_t *s, uint32_t now, uint8_t *level) {
-    if (s->inflight && (uint32_t)(now - s->sent_at) >= BT_VOLUME_ACK_MS) {
-        s->known = s->inflight = false;
-        s->attempted_at = now;
-        if (s->attempts >= BT_VOLUME_ATTEMPTS) s->pending = false;
-    }
+    if (s->inflight && (uint32_t)(now - s->sent_at) >= BT_VOLUME_ACK_MS)
+        volume_sync_timeout(s, now, true);
     if (!s->pending || !s->cid) return false;
     if (s->waiting_for_connection) {
         s->waiting_for_connection = false;

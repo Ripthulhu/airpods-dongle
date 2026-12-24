@@ -111,6 +111,12 @@ static void queue_interim(void){
  connection.controller_volume_active=true;connection.controller_volume_interim=false;
  interim.pending=true;interim.due=now+query_delay;interim.epoch=registration_generation;interim.level=physical;++queries;
 }
+uint8_t avrcp_controller_enable_notification(uint16_t cid,uint8_t event_id){
+ assert(cid==sink_volume.cid && event_id==AVRCP_NOTIFICATION_EVENT_VOLUME_CHANGED);
+ assert(!connection.controller_volume_active);
+ queue_interim();
+ return ERROR_CODE_SUCCESS;
+}
 uint32_t avrcp_controller_volume_event_generation(uint16_t cid){assert(cid==sink_volume.cid);return event_generation;}
 static void submit_volume(uint8_t level){
  assert(absolute_sets<128);gain_writes[absolute_sets]=level;gain_write_times[absolute_sets]=now;++absolute_sets;
@@ -148,6 +154,7 @@ avrcp_connection_t *avrcp_get_connection_for_avrcp_cid_for_role(unsigned role,ui
 static void event_epoch(uint8_t subtype,uint8_t ctype,uint8_t value,uint32_t epoch){
  event_generation=epoch;
  if(subtype==AVRCP_SUBEVENT_NOTIFICATION_VOLUME_CHANGED) {
+  connection.controller_volume_event_generation=epoch;
   if(ctype==AVRCP_CTYPE_RESPONSE_INTERIM) connection.controller_volume_interim=true;
   else if(ctype==AVRCP_CTYPE_RESPONSE_CHANGED_STABLE) connection.controller_volume_active=connection.controller_volume_interim=false;
  }
@@ -194,7 +201,7 @@ static void fixture(uint8_t level,unsigned mode,bool baseline){
  absolute_sets=send_attempts=keys_up=keys_down=volume_target_requests=0;ack.pending=host_update.pending=false;
  last_host_set_at=UINT32_MAX;
  ack_delay=host_delay=query_delay=1;queries=0;registration_generation=1;event_generation=0;
- connection.controller_volume_generation=registration_generation;
+ connection.avrcp_cid=7;connection.controller_volume_generation=registration_generation;
  connection.controller_volume_active=true;
  interim.pending=drop_interim=false;
  audio_owned=profile_connected=accepting=true;control_generation=1;
@@ -295,8 +302,12 @@ static void accepted_set_fences_pending_interim(void) {
  assert_native_volume();
 }
 static void absent_or_stale_readback_never_restores_gain(void) {
- fixture(47,FRACTIONAL_HOST,false);advance(1000);assert(!sink_volume.known && !absolute_sets);
- changed(39);advance(20);assert(sink_volume.known && physical==39 && !absolute_sets);
+ fixture(47,FRACTIONAL_HOST,false);drop_interim=true;advance(1000);
+ assert(queries==1 && !sink_volume.known && !absolute_sets);
+ // A late first reading can still establish the baseline. CHANGED alone
+ // would be rejected by the controller until this registration is live.
+ drop_interim=false;physical=39;event(1,AVRCP_CTYPE_RESPONSE_INTERIM,39);advance(20);
+ assert(sink_volume.known && host_db256==bt_volume_to_usb(39) && !absolute_sets);
  fixture(47,FRACTIONAL_HOST,true);drop_interim=true;changed(39);advance(6000);
  assert(physical==39 && !sink_volume.known && !usb_volume_relay.readback_pending && !absolute_sets);
  drop_interim=false;event(1,AVRCP_CTYPE_RESPONSE_INTERIM,39);advance(20);
@@ -304,6 +315,29 @@ static void absent_or_stale_readback_never_restores_gain(void) {
  uint32_t older=usb_volume_relay.physical_generation;changed(31);advance(20);
  event_epoch(1,AVRCP_CTYPE_RESPONSE_INTERIM,47,older);advance(20);
  assert(physical==31 && sink_volume.confirmed==31 && host_db256==bt_volume_to_usb(31));
+ assert_native_volume();
+}
+static void repair_notification_without_setting_gain(void) {
+ // Losing the initial INTERIM cannot leave the channel deaf until a reconnect.
+ fixture(79,FRACTIONAL_HOST,false);advance(350);
+ assert(queries==1 && sink_volume.known && sink_volume.confirmed==79 && !absolute_sets);
+ // Lose the fresh registration after a stem gesture. A later successful
+ // read must publish the actual level even when the old host level differs.
+ drop_interim=true;changed(71);advance(100);assert(queries==2);
+ drop_interim=false;advance(250);
+ assert(queries==3 && physical==71 && sink_volume.known && sink_volume.confirmed==71);
+ assert(host_db256==bt_volume_to_usb(71) && !absolute_sets);
+ // Both attempts fail. Do not retry indefinitely or replay the previous gain.
+ drop_interim=true;changed(63);advance(5000);
+ assert(queries==5 && !sink_volume.known && physical==63 && !absolute_sets);
+ fixture(79,FRACTIONAL_HOST,true);drop_interim=true;changed(71);advance(100);
+ audio_owned=false;bluetooth_volume_ownership_lost();advance(600);
+ assert(queries==1 && !absolute_sets);
+ drop_interim=false;audio_owned=true;advance(350);
+ assert(queries==2 && sink_volume.known && sink_volume.confirmed==71 && !absolute_sets);
+ // Do not repair on another channel or put a setter on the wire on its behalf.
+ drop_interim=true;changed(63);advance(100);bluetooth_volume_connection_changed(0);
+ advance(1000);assert(queries==3 && !absolute_sets);
  assert_native_volume();
 }
 static void newer_host_requests_and_stale_receipts(void) {
@@ -611,6 +645,13 @@ static void usb_volume_has_one_deadline_and_one_channel(void) {
  }
 }
 static void delayed_volume_grant(void) {
+ // Losing every grant never put a SET on the wire. Retain the known
+ // physical gain, notify USB and do not exceed the ordinary retry budget.
+ fixture(39,FRACTIONAL_HOST,true);hold_grant=true;host_set(127);advance(5000);
+ assert(!absolute_sets && send_attempts==BT_VOLUME_ATTEMPTS);
+ assert(!sink_volume.pending && !sink_volume.inflight && sink_volume.known);
+ assert(sink_volume.confirmed==39 && host_db256==bt_volume_to_usb(39) && bt_volume_resume_gain()==39);
+ grant_volume();assert(!absolute_sets);
  enum {NORMAL,LOSS,USB_END,RELEASE,LOWER,TIMEOUT,PHONE_END,PEER,REUSED_CID,GESTURE};
  for(unsigned kind=NORMAL;kind<=GESTURE;++kind) {
   fixture(39,FRACTIONAL_HOST,true);hold_grant=true;
@@ -755,6 +796,7 @@ static void native_change_fences_undrained_usb_set(void) {
  }
 }
 int main(void) {
+ repair_notification_without_setting_gain();
  native_change_fences_undrained_usb_set();
  grant_validates_the_latest_usb_and_phone_request();
  accessory_steps_remain_authoritative();host_requests_preserve_exact_db_and_actual_clamps();

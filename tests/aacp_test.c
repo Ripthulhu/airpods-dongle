@@ -265,11 +265,12 @@ static void fixture(void) {
 }
 static void request_capture(void) {
     usb_capture_wanted = true;
+    assert(aacp_mic_update_owner(true));
     aacp_mic_start();
 }
 static void close_capture(void) {
     usb_capture_wanted = false;
-    aacp_mic_stop();
+    assert(aacp_mic_update_owner(true));
 }
 static void connect_open(void) {
     aacp_connect(peer);
@@ -933,6 +934,105 @@ static void test_usb_irq_cancel_precedes_main_loop_notification(void) {
     assert(starts == 1 && stops == 1 && !aacp_mic_active());
 }
 
+static void test_reopened_usb_cancels_the_old_start(void) {
+    for (unsigned step = 0; step < 3; ++step) {
+        fixture();
+        ready();
+        decoder_reset_done = step != 0;
+        request_capture();
+        assert(aacp_mic_start_queued() == (step != 0));
+        if (step == 2) {
+            send_result = 1;
+            event(L2CAP_EVENT_CAN_SEND_NOW, aacp_cid);
+            send_result = 0;
+            assert(aacp_mic_start_queued() && !starts);
+        }
+        // The IRQ closed and reopened USB before main could republish the owner.
+        usb_capture_epoch += 4;
+        decoder_reset_done = true;
+        assert(aacp_mic_requested() && !mic_owner_current(AACP_MIC_USB));
+        aacp_poll();
+        if (!step) assert(!aacp_mic_start_queued());
+        drain();
+        aacp_poll();
+        assert(!starts && !stops && !aacp_mic_active() && !aacp_mic_start_queued());
+        assert(aacp_mic_update_owner(true));
+        aacp_mic_start();
+        drain();
+        assert(starts == 1 && !stops && !playback_repairs && aacp_mic_running);
+    }
+}
+
+static void test_close_has_one_stop_and_preserves_drain_retry(void) {
+    uint8_t p[29] = {4, 0, 4, 0, 0x58, 0, 1, 0};
+    p[26] = 2;
+    for (unsigned sent = 0; sent <= 1; ++sent) {
+        fixture();
+        capture();
+        usb_capture_wanted = false;
+        assert(!audio(p, aacp_cid, sizeof(p))); // Last uplink observes USB close.
+        assert(aacp_tx_count == 1);
+        if (sent) drain();
+        now = 100;
+        assert(aacp_mic_update_owner(true)); // Main sees that same close.
+        assert(aacp_tx_count == 1 - sent && aacp_tx_since_ms == 0);
+        drain();
+        assert(stops == 1 && aacp_mic_stop_since_ms == (sent ? 0u : now));
+
+        // An uplink still transmitting at the drain deadline gets its one retry.
+        now = aacp_mic_stop_since_ms + AACP_MIC_DRAIN_MS;
+        assert(!audio(p, aacp_cid, sizeof(p)));
+        assert(aacp_tx_count == 1 && aacp_mic_stop_retries == 1);
+        aacp_mic_stop();
+        drain();
+        assert(stops == 2 && aacp_mic_stop_retries == 1);
+        quiet_after_stop();
+        assert(!aacp_mic_active() && playback_repairs == 1 && !playback_aborts);
+    }
+}
+
+static void test_late_stop_retry_cannot_drain_reopened_mic(void) {
+    uint8_t p[29] = {4, 0, 4, 0, 0x58, 0, 1, 0};
+    p[26] = 2;
+    for (unsigned grant_first = 0; grant_first <= 1; ++grant_first) {
+        fixture();
+        capture();
+        close_capture();
+        drain();
+        for (now = 100; now <= AACP_MIC_DRAIN_MS; now += 100)
+            assert(!audio(p, aacp_cid, sizeof(p)));
+        assert(stops == 1 && aacp_tx_count == 1 && aacp_mic_stop_retries == 1);
+        request_capture();
+        unsigned before = capability_sends;
+        assert(aacp_tx_enqueue(aacp_request_capabilities, sizeof(aacp_request_capabilities)));
+        now = AACP_MIC_DRAIN_MS + AACP_MIC_QUIET_MS - 1;
+        send_result = 1;
+        event(L2CAP_EVENT_CAN_SEND_NOW, aacp_cid);
+        send_result = 0;
+        assert(aacp_tx_count == 2 && aacp_mic_stopping);
+
+        ++now; // The original Stop has now worked, but its retry is still queued.
+        if (grant_first) event(L2CAP_EVENT_CAN_SEND_NOW, aacp_cid);
+        aacp_poll();
+        assert(!aacp_mic_stopping && stops == 1 && aacp_tx_count == 1);
+        assert(aacp_tx_get(aacp_tx_head).data == aacp_request_capabilities);
+        aacp_poll();
+        now += AACP_MIC_QUIET_MS;
+        aacp_poll();
+        drain();
+        assert(capability_sends == before + 1 && starts == 2 && stops == 1);
+        assert(aacp_mic_running && !aacp_mic_stopping);
+        for (unsigned i = 0; i < 12; ++i) {
+            now += 100;
+            assert(audio(p, aacp_cid, sizeof(p)) == i + 1);
+        }
+        assert(playback_repairs == 1 && aacp_mic_active());
+        close_capture();
+        drain();
+        assert(stops == 2 && aacp_mic_stopping && !playback_aborts);
+    }
+}
+
 static void test_worker_reset_ack_and_timeout(void) {
     fixture();
     ready();
@@ -1053,6 +1153,51 @@ static void test_worker_fault_and_reset_after_start_queued(void) {
     decoder_ready = decoder_reset_done = false;
     drain();
     assert(starts == 0 && aacp_mic_failed && !aacp_mic_start_queued());
+}
+
+static void test_queued_start_reset_releases_the_channel(void) {
+    enum { TIMEOUT, FAULT, CANCEL };
+    for (unsigned end = TIMEOUT; end <= CANCEL; ++end) {
+        fixture();
+        ready();
+        now = UINT32_MAX - 500;
+        call_capture_wanted = true;
+        assert(aacp_mic_update_owner(false));
+        aacp_mic_start();
+        assert(aacp_mic_start_queued());
+        // A call mute can reset PCM while Start is waiting for its grant.
+        decoder_reset_done = false;
+        event(L2CAP_EVENT_CAN_SEND_NOW, aacp_cid);
+        assert(aacp_mic_start_waiting_for_reset);
+        unsigned before = capability_sends;
+        assert(aacp_tx_enqueue(aacp_request_capabilities, sizeof(aacp_request_capabilities)));
+        if (end == FAULT) decoder_ready = false;
+        if (end == CANCEL) {
+            call_capture_wanted = false;
+            aacp_mic_call_changed();
+        }
+        if (end == TIMEOUT) {
+            now += AACP_MIC_PREPARE_TIMEOUT_MS - 1;
+            event(L2CAP_EVENT_CAN_SEND_NOW, aacp_cid); // No extension on another grant.
+            aacp_poll();
+            assert(!aacp_mic_failed && aacp_mic_start_queued());
+            ++now;
+        }
+        unsigned requests = can_send_requests;
+        aacp_poll();
+        assert(aacp_mic_failed == (end != CANCEL));
+        assert(!aacp_mic_start_waiting_for_reset && !aacp_mic_start_queued());
+        assert(can_send_requests > requests && aacp_tx_count == 1);
+        drain();
+        decoder_ready = decoder_reset_done = true;
+        now += AACP_CHANNEL_TIMEOUT_MS;
+        aacp_poll();
+        assert(!starts && !disconnects && aacp_control_ready() && !aacp_mic_start_queued());
+        assert(capability_sends == before + 1);
+        request_capture();
+        drain();
+        assert(starts == 1 && aacp_mic_running);
+    }
 }
 
 static void test_host_controls_preserve_mic_capacity_and_readback(void) {
@@ -2941,10 +3086,14 @@ int main(void) {
     test_gap_and_wrap_clear_predictor_history();
     test_short_events_cannot_change_channel();
     test_usb_irq_cancel_precedes_main_loop_notification();
+    test_reopened_usb_cancels_the_old_start();
+    test_close_has_one_stop_and_preserves_drain_retry();
+    test_late_stop_retry_cannot_drain_reopened_mic();
     test_worker_reset_ack_and_timeout();
     test_queued_frames_do_not_feed_decode_watchdog();
     test_full_pcm_queue_does_not_restart_capture();
     test_worker_fault_and_reset_after_start_queued();
+    test_queued_start_reset_releases_the_channel();
     test_host_controls_preserve_mic_capacity_and_readback();
     test_research_lifecycle_and_cache();
     test_research_allowed_packets();

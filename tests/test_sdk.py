@@ -116,6 +116,32 @@ class SdkTests(unittest.TestCase):
         prepare_sdk.check(self.sdk)
         prepare_sdk.check(self.sdk, apply=True)
 
+    def test_multiple_upgrades_require_one_matching_source(self):
+        base = self.sdk / "lib/btstack"
+        path = self.root / "patches/sdk.json"
+        manifest = json.loads(path.read_text())
+        spec = manifest["btstack"]
+        for state in ("original", "patched"):
+            spec[state]["other.c"] = spec[state]["input.c"]
+        spec["upgrades"] = []
+        for version in ("first", "second"):
+            digest = hashlib.sha256(f"{version}\n".encode()).hexdigest()
+            name = f"{version}.patch"
+            spec["upgrades"].append({"patch": name, "original": dict.fromkeys(spec["original"], digest)})
+            (path.parent / name).write_text("".join(
+                f"--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-{version}\n+new\n"
+                for file in spec["original"]), newline="\n")
+        path.write_text(json.dumps(manifest))
+        (base / "input.c").write_bytes(b"first\n")
+        (base / "other.c").write_bytes(b"second\n")
+        with self.assertRaisesRegex(ValueError, "Unknown btstack patch state"):
+            prepare_sdk.check(self.sdk, apply=True)
+        for version in (b"first\n", b"second\n"):
+            for file in spec["original"]:
+                (base / file).write_bytes(version)
+            prepare_sdk.check(self.sdk, apply=True)
+            prepare_sdk.check(self.sdk)
+
     def test_unsupported_sdk(self):
         self.revision = "unsupported-build"
         with self.assertRaisesRegex(ValueError, "Unsupported pico-sdk revision"):

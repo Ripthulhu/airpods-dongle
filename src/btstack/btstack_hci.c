@@ -667,8 +667,10 @@ static void radio_event(const uint8_t *p,uint16_t size) {
     if (p[0]==HCI_EVENT_DISCONNECTION_COMPLETE && size==6 && p[2]==0 &&
         ((uint16_t)p[3]|(uint16_t)p[4]<<8)==radio.data.handle) {radio_reset();return;}
     bool connected=radio_bind();
-    if (connected && p[0]==0x11 && size==4 && ((uint16_t)p[2]|(uint16_t)p[3]<<8)==radio.data.handle)
+    if (connected && p[0]==0x11 && size==4 && ((uint16_t)p[2]|(uint16_t)p[3]<<8)==radio.data.handle) {
         ++radio.data.flush_events;
+        radio.data.last_flush_ms=btstack_run_loop_get_time_ms();
+    }
     if (connected && p[0]==HCI_EVENT_NUMBER_OF_COMPLETED_PACKETS && size>=3 && size==3u+4u*p[2])
         for (unsigned i=0;i<p[2];++i)
             if ((((uint16_t)p[3+4*i]|(uint16_t)p[4+4*i]<<8)&0x0fffu)==radio.data.handle)
@@ -777,6 +779,27 @@ static void credit_link(const uint8_t address[6], uint16_t *handle, uint8_t *rol
         *role = (uint8_t)connection->role;
 }
 
+static uint16_t credit_acl_limit(void) {
+    return credit_raw_acl_count < MAX_NR_CONTROLLER_ACL_BUFFERS ?
+        credit_raw_acl_count : MAX_NR_CONTROLLER_ACL_BUFFERS;
+}
+
+bool bt_hci_playback_queue(uint32_t *slots, uint32_t *age_ms) {
+    if (!slots || !age_ms || slots == age_ms || !credit_buffer_known ||
+        !credit_raw_acl_count || !credit_raw_acl_length || !peer_address_valid(device_addr)) return false;
+    const hci_connection_t *link = hci_connection_for_bd_addr_and_type(device_addr, BD_ADDR_TYPE_ACL);
+    if (!link || link->state != OPEN || link->address_type != BD_ADDR_TYPE_ACL ||
+        link->con_handle == HCI_CON_HANDLE_INVALID || memcmp(link->address, device_addr, 6)) return false;
+    uint32_t limit = credit_acl_limit();
+    uint32_t available = hci_number_free_acl_slots_for_connection_type(BD_ADDR_TYPE_ACL);
+    if (limit > UINT8_MAX || available > limit) return false;
+    *slots = available | (limit << 8) | ((uint32_t)link->num_packets_sent << 16) |
+        ((uint32_t)hci_is_packet_buffer_reserved() << 24);
+    *age_ms = credit_roles[0].armed && credit_roles[0].handle == link->con_handle ?
+        btstack_run_loop_get_time_ms() - credit_roles[0].last_ms : UINT32_MAX;
+    return true;
+}
+
 bool bt_hci_credit_diagnostics(bt_hci_credit_diagnostics_t *out) {
     if (out == NULL) return false;
     memset(out, 0, sizeof(*out));
@@ -807,8 +830,7 @@ bool bt_hci_credit_diagnostics(bt_hci_credit_diagnostics_t *out) {
         out->media_packet_failed = media_packets[index].failed;
     }
     if (credit_buffer_known) {
-        out->effective_acl_limit = credit_raw_acl_count < MAX_NR_CONTROLLER_ACL_BUFFERS ?
-            credit_raw_acl_count : MAX_NR_CONTROLLER_ACL_BUFFERS;
+        out->effective_acl_limit = credit_acl_limit();
         out->free_acl_slots = hci_number_free_acl_slots_for_connection_type(BD_ADDR_TYPE_ACL);
         out->outstanding_acl_packets = out->free_acl_slots <= out->effective_acl_limit ?
             out->effective_acl_limit - out->free_acl_slots : 0;

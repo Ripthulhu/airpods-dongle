@@ -47,17 +47,27 @@
       "src/classic/avrcp_controller.c": "94bc9a26680eb7105eb33bed44598ba7bd227366c0969795c5647ce9ac3d5488",
       "src/classic/avrcp_controller.h": "218d134e849638a7eeddde2bf49ec177fb985851929bfae8e5a0630f59366555"
     },
-    "upgrade": {
-      "patch": "btstack-volume-upgrade.patch",
-      "original": {
-        "src/classic/avrcp.h": "c7fffcc019bb2abd418241d22afe70a687f00600af0e0e900cd77421e89a057f",
-        "src/classic/avrcp_controller.c": "51eb5986b718fd3ac21a52c65e6d8608d6c80d4c3108352f2bbece3078c4d11c",
-        "src/classic/avrcp_controller.h": "433d7a3f5a48b38786d757a43a357f6b581e8727fb9a100be5f076323afb709b"
+    "upgrades": [
+      {
+        "patch": "btstack-volume-upgrade.patch",
+        "original": {
+          "src/classic/avrcp.h": "c7fffcc019bb2abd418241d22afe70a687f00600af0e0e900cd77421e89a057f",
+          "src/classic/avrcp_controller.c": "51eb5986b718fd3ac21a52c65e6d8608d6c80d4c3108352f2bbece3078c4d11c",
+          "src/classic/avrcp_controller.h": "433d7a3f5a48b38786d757a43a357f6b581e8727fb9a100be5f076323afb709b"
+        }
+      },
+      {
+        "patch": "btstack-volume-label.patch",
+        "original": {
+          "src/classic/avrcp.h": "592400088edf5c38af5dc980b3ca327278688243bfee623fa48157b0c9057db1",
+          "src/classic/avrcp_controller.c": "916193baec7166b6df34bca9d53950b9357bdf28b2faedc15b9a68fd74b3308a",
+          "src/classic/avrcp_controller.h": "433d7a3f5a48b38786d757a43a357f6b581e8727fb9a100be5f076323afb709b"
+        }
       }
-    },
+    ],
     "patched": {
       "src/classic/avrcp.h": "592400088edf5c38af5dc980b3ca327278688243bfee623fa48157b0c9057db1",
-      "src/classic/avrcp_controller.c": "916193baec7166b6df34bca9d53950b9357bdf28b2faedc15b9a68fd74b3308a",
+      "src/classic/avrcp_controller.c": "fcb9601b67c7d719c74c57824a9b0d1bbb7aeefcd38e7eb5434f9ed6ac594188",
       "src/classic/avrcp_controller.h": "433d7a3f5a48b38786d757a43a357f6b581e8727fb9a100be5f076323afb709b"
     }
   },

@@ -57,11 +57,14 @@ typedef struct {
 } bt_hci_credit_diagnostics_t;
 // Read under the Bluetooth lock; false means Read Buffer Size has not succeeded.
 bool bt_hci_credit_diagnostics(bt_hci_credit_diagnostics_t *out);
+// Low byte first: free Classic slots, limit, selected ACL outstanding, shared buffer reserved.
+// Age is UINT32_MAX until an active nonempty completion on this handle.
+bool bt_hci_playback_queue(uint32_t *slots, uint32_t *age_ms);
 
 enum { BT_RADIO_RSSI=1, BT_RADIO_QUALITY=2, BT_RADIO_TX_POWER=4,
        BT_RADIO_MAX_TX_POWER=8, BT_RADIO_AFH_MAP=16 };
 typedef struct {
-    uint32_t epoch, flush_events, completed_packets;
+    uint32_t epoch, flush_events, completed_packets, last_flush_ms;
     // RSSI, quality, current power, maximum power, AFH map; FFFFFFFF means unknown.
     uint32_t age_ms[5];
     uint16_t handle;

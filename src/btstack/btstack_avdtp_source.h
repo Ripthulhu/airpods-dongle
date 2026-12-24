@@ -102,6 +102,7 @@ void dongle_playback_encode_complete(void);
 bool dongle_playback_encode_run(void);
 bool dongle_playback_take_usb_send_wake(void);
 void dongle_playback_encode_due(void);
+bool dongle_playback_usb_grant_due(uint32_t lock_started_us);
 bool dongle_playback_usb_duplex_due(void);
 uint32_t dongle_playback_encode_cancelled(void);
 // AACP routing callback under the Bluetooth lock; retain signaling/control.

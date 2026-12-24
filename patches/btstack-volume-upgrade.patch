@@ -8,7 +8,14 @@
      uint32_t controller_volume_event_generation;
 --- a/src/classic/avrcp_controller.c
 +++ b/src/classic/avrcp_controller.c
-@@ -1573,4 +1573,14 @@
+@@ -703,2 +703,6 @@
+     connection->transaction_id = avrcp_controller_get_next_transaction_label(connection);
++    // A burst of other commands can wrap the label back to the last
++    // volume request. Its delayed INTERIM must not satisfy this one.
++    if (event_id == AVRCP_NOTIFICATION_EVENT_VOLUME_CHANGED && connection->transaction_id == connection->controller_volume_label)
++        connection->transaction_id = avrcp_controller_get_next_transaction_label(connection);
+     command[pos++] = (connection->transaction_id << 4) | (AVRCP_SINGLE_PACKET << 2) | (AVRCP_COMMAND_FRAME << 1) | 0;
+@@ -1573,4 +1577,14 @@
  
          case AVCTP_W2_SEND_COMMAND:
 +            // The USB request may have expired while waiting for this grant.

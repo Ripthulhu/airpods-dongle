@@ -27,7 +27,14 @@
      uint8_t command[18];
      uint16_t pos = 0; 
      // transport header : transaction label | Packet_type | C/R | IPID (1 == invalid profile identifier)
-@@ -715,7 +718,16 @@
+@@ -700,2 +703,6 @@
+     connection->transaction_id = avrcp_controller_get_next_transaction_label(connection);
++    // A burst of other commands can wrap the label back to the last
++    // volume request. Its delayed INTERIM must not satisfy this one.
++    if (event_id == AVRCP_NOTIFICATION_EVENT_VOLUME_CHANGED && connection->transaction_id == connection->controller_volume_label)
++        connection->transaction_id = avrcp_controller_get_next_transaction_label(connection);
+     command[pos++] = (connection->transaction_id << 4) | (AVRCP_SINGLE_PACKET << 2) | (AVRCP_COMMAND_FRAME << 1) | 0;
+@@ -715,7 +722,16 @@
      command[pos++] = event_id; 
      big_endian_store_32(command, pos, 1);     // send notification on playback position every second, for other notifications it is ignored
      pos += 4;
@@ -45,7 +52,7 @@
  }
  
  static void avrcp_press_and_hold_timeout_handler(btstack_timer_source_t * timer){
-@@ -853,6 +865,11 @@
+@@ -853,6 +869,11 @@
      return ERROR_CODE_SUCCESS;
  }
  
@@ -57,7 +64,7 @@
  static uint8_t avrcp_controller_request_continuation(avrcp_connection_t * connection, avrcp_pdu_id_t pdu_id){
      connection->state = AVCTP_W2_SEND_COMMAND;
      avrcp_controller_vendor_dependent_command_data_init(connection, AVRCP_CTYPE_CONTROL, pdu_id, false);
-@@ -875,29 +892,55 @@
+@@ -875,29 +896,55 @@
  
  static void avrcp_controller_handle_notification(avrcp_connection_t *connection, avrcp_command_type_t ctype, uint8_t *payload, uint16_t size) {
      if (size < 1) return;
@@ -120,7 +127,7 @@
                  return;
              }
              // emit event only once, initially
-@@ -1529,6 +1572,16 @@
+@@ -1529,6 +1576,16 @@
              return;
  
          case AVCTP_W2_SEND_COMMAND:

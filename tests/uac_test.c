@@ -546,6 +546,9 @@ static void volume_scale_preserves_every_bt_level(void) {
         bt_volume = (uint8_t)level; bt_changed = true; tinyusb_control_task();
         assert(read_volume() == db256 && bt_sets == level);
         host_volume(read_volume()); tinyusb_control_task();
+        assert(bt_sets == level);  // An immediate echo is not another host edit.
+        now += 500000;
+        host_volume(db256); tinyusb_control_task();
         assert(last_bt_db256 == db256 && usb_volume_to_bt(last_bt_db256) == level && bt_sets == level + 1);
         previous = db256;
     }
@@ -581,6 +584,10 @@ static void cached_maximum_echo_before_playback(void) {
     host_volume(0);tinyusb_control_task();host_volume(read_volume());tinyusb_control_task();
     assert(!bt_sets && !usb_volume_set_revision());
     bt_known=true;bt_changed=true;bt_volume=31;tinyusb_control_task();
+    // The host can echo its previous GET after the native report is published.
+    service();assert(notifications==1);
+    host_volume(0);tinyusb_control_task();assert(!bt_sets && !usb_volume_set_revision());
+    service();assert(notifications==2); // Ask it to read the corrected level again.
     assert(read_volume()==bt_volume_to_usb(31));
     host_volume(0);tinyusb_control_task();assert(bt_sets==1 && last_bt_db256==0);
     // A re-enumerated endpoint can still cache the last host's maximum.
@@ -590,7 +597,18 @@ static void cached_maximum_echo_before_playback(void) {
     fixture();mount_host();assert(read_volume()==0);
     interface_alt(ITF_NUM_AUDIO_STREAMING_SPK,1,false);
     int16_t pcm[]={100,100};assert(packet(pcm,sizeof(pcm),sizeof(pcm),1));
+    // Opening the interface is not a new edit. The same echo window
+    // covers the initial read even after the AirPods report a lower gain.
+    bt_known=true;bt_changed=true;bt_volume=31;tinyusb_control_task();
+    now+=(USB_VOLUME_ECHO_MS-1u)*1000u;
+    host_volume(0);tinyusb_control_task();assert(!bt_sets && !usb_volume_set_revision());
+    now+=1000;
     host_volume(0);tinyusb_control_task();assert(bt_sets==1 && last_bt_db256==0);
+    fixture();mount_host();interface_alt(ITF_NUM_AUDIO_STREAMING_SPK,1,false);
+    host_volume(0);tinyusb_control_task();assert(bt_sets==1 && last_bt_db256==0);
+    fixture();mount_host();assert(read_volume()==0);
+    interface_alt(ITF_NUM_AUDIO_STREAMING_SPK,1,false);
+    host_volume(-6400);tinyusb_control_task();assert(bt_sets==1 && last_bt_db256==-6400);
 }
 static void confirmed_shared_readbacks_never_echo(void) {
     fixture(); mount_host();
@@ -610,8 +628,11 @@ static void confirmed_shared_readbacks_never_echo(void) {
     bt_known = false; mounted = false; tud_umount_cb();
     mount_host(); tinyusb_control_task(); service();
     assert(bt_sets == 0 && read_volume() == bt_volume_to_usb(17));
+    // A re-enumerated endpoint can also start with a nonzero cached dB value.
     host_volume(bt_volume_to_usb(17)); tinyusb_control_task();
-    assert(bt_sets == 1 && last_bt_db256 == bt_volume_to_usb(17));
+    assert(bt_sets == 0 && !usb_volume_set_revision());
+    host_volume(bt_volume_to_usb(18)); tinyusb_control_task();
+    assert(bt_sets == 1 && last_bt_db256 == bt_volume_to_usb(18));
 }
 #if AIRPODS_USB_FLOAT
 static void float_packets_and_switching(void) {
@@ -1004,6 +1025,7 @@ static void explicit_feedback_recovers_failed_arm(void) {
 void uac_test_init(void) {fixture();mounted=true;tud_mount_cb();}
 void uac_test_set(int16_t db256) {host_volume(db256);}
 int16_t uac_test_get(void) {return read_volume();}
+unsigned uac_test_notifications(void) {service();return notifications;}
 int uac_standalone_suite(void) {
 #else
 int main(void) {

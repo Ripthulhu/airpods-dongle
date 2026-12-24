@@ -1,6 +1,6 @@
 # LibrePods features on the AirPods Dongle
 
-This guide compares the **0.2.1 Pico preview** with
+This guide compares the **0.2.2 Pico preview** with
 [LibrePods Pixel230, `36bd93db`](https://github.com/Ripthulhu/librepods/tree/36bd93db73230db9a80fe48bd24f0927693e5b34).
 The Pico talks directly to the AirPods. Use [the CLI](CLI.md) for the controls
 below or NTPods for Windows audio settings and spatial playback. LibrePods

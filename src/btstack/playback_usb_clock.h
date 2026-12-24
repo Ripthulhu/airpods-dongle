@@ -18,8 +18,20 @@ static inline bool playback_usb_catchup_covered(uint32_t used, uint32_t due) {
 // Retain 40 ms of send stalls plus encoding and one scheduler-phase unit.
 #define PLAYBACK_USB_ACTIVE_LIMIT 3840u
 #define PLAYBACK_USB_DEBT_LIMIT 2880u
+#define PLAYBACK_USB_GRANT_US 90000u
 #if AIRPODS_USB_EXPLICIT_FEEDBACK
 #include <stdatomic.h>
+
+// A 9 ms refill reads one whole unit. On return to 10 ms the unspent
+// clock balance scales by 9/10 (playback_clock_switch). Compare in clock
+// units to keep fractional debt and avoid rounding down the required PCM.
+static inline bool playback_usb_refill_covered(uint32_t used, uint32_t frames,
+        uint32_t due, uint32_t fraction, uint32_t elapsed_ms) {
+    if (due < frames || used < frames + PLAYBACK_USB_RESERVE) return false;
+    uint64_t balance = (uint64_t)(due - frames) * 99000u + fraction;
+    uint64_t spare = used - frames - PLAYBACK_USB_RESERVE;
+    return balance * 9u + (uint64_t)elapsed_ms * 48u * 990000u <= spare * 990000u;
+}
 #endif
 typedef struct {
     int32_t fill_q8;

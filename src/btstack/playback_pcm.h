@@ -182,6 +182,29 @@ static inline uint32_t playback_pcm_limit(playback_pcm_t *pcm, uint32_t frames) 
     return drop;
 }
 
+// While a prepared USB packet waits for a grant, only ingress trims can
+// advance the reader. Include that prefix in the fade if it is still resident.
+// The caller has already charged those frames to the loss counters.
+static inline uint32_t playback_pcm_rebase(playback_pcm_t *pcm, uint32_t keep, uint32_t prior_loss) {
+    enum { fade = 96 }; // 2 ms at 48 kHz
+    uint32_t from = pcm->read;
+    if (!pcm->dropped_pending && prior_loss <= pcm->capacity - pcm->used)
+        from = from >= prior_loss ? from - prior_loss : pcm->capacity - (prior_loss - from);
+    uint32_t drop = playback_pcm_limit(pcm, keep);
+    if (drop < fade || keep < fade) return drop;
+    // Both spans are disjoint. Blend in place before the next FIR read,
+    // preserving the fractional phase and the previous packet's filter tail.
+    uint32_t to = pcm->read;
+    for (unsigned i = 0; i < fade; ++i) {
+        float t = i * (1.0f / fade);
+        for (unsigned ch = 0; ch < 2; ++ch)
+            pcm->samples[2*to+ch] = pcm->samples[2*from+ch]*(1.0f-t) + pcm->samples[2*to+ch]*t;
+        if (++from == pcm->capacity) from = 0;
+        if (++to == pcm->capacity) to = 0;
+    }
+    return drop;
+}
+
 static inline void playback_pcm_history(playback_pcm_t *pcm,uint32_t frames) {
     if(!frames)return;
     uint32_t keep=frames<PLAYBACK_FILTER_TAPS?frames:PLAYBACK_FILTER_TAPS;

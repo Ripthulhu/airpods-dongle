@@ -18,7 +18,13 @@ enum { TRACE_DROP=1, TRACE_ZERO, TRACE_LATE, TRACE_SEND_WAIT, TRACE_RECOVERY,
        TRACE_FLUSH, TRACE_USB_ERROR, TRACE_FORMAT, TRACE_GAME, TRACE_CREDIT_GAP,
        TRACE_USB_ELD_GAP, TRACE_USB_RTP_SKIP, TRACE_USB_DUPLEX_CATCHUP,
        TRACE_USB_PHASE_DEFICIT, TRACE_USB_EMPTY_RESTORE, TRACE_USB_REFILL, TRACE_USB_RESTART,
-       TRACE_BUFFER_WRITE, TRACE_BUFFER_REPORT, TRACE_USB_CANCELLED_GRANT };
+       TRACE_BUFFER_WRITE, TRACE_BUFFER_REPORT, TRACE_USB_CANCELLED_GRANT,
+       TRACE_USB_GRANT_POLL, TRACE_USB_DRAIN_FINISH, TRACE_USB_DRAIN_STOP, TRACE_USB_RECOVERY_STAGE,
+       TRACE_USB_RADIO_QUEUE, TRACE_USB_STREAM_REPAIR, TRACE_ENCODER_DISCARD };
+enum { USB_RECOVERY_BEGIN, USB_RECOVERY_SUSPENDED, USB_RECOVERY_RESET, USB_RECOVERY_START_REQUEST,
+       USB_RECOVERY_STARTED, USB_RECOVERY_PROGRAM, USB_RECOVERY_START_DISPATCH, USB_RECOVERY_BUFFER_FREE,
+       USB_RECOVERY_STAGES=USB_RECOVERY_BUFFER_FREE };
+_Static_assert(4+4*USB_RECOVERY_STAGES==32, "Automatic restart history occupies two trace slots");
 #define PLAYBACK_LATE_PACKET_US 29000u
 #define PLAYBACK_LATE_PACKET_SIZE 76u
 enum { LATE_PACKET_IDLE, LATE_PACKET_ARMED, LATE_PACKET_CAPTURED };
@@ -59,6 +65,11 @@ typedef struct {
     uint8_t last_usb_recovery, usb_drop_recoveries, usb_debt_recoveries, usb_stale_recoveries;
     playback_trace_event_t events[PLAYBACK_TRACE_EVENTS];
     playback_usb_decision_t usb_decision;
+    // Independent of the decision above. A USB restart can also originate
+    // outside the timeline guard. Each stage retains time and flush delta.
+    bool restart_seen;
+    uint32_t restart_us, restart_flush_base;
+    uint16_t restart_ms[USB_RECOVERY_STAGES], restart_flushes[USB_RECOVERY_STAGES];
 } playback_trace_t;
 
 static inline uint8_t playback_trace_age_ms(uint32_t now, uint32_t since) {
@@ -81,6 +92,18 @@ static inline void playback_trace_usb_recovery(playback_trace_t *s, playback_usb
 // Core 0 and its USB IRQ serialize access; callers exclude the IRQ briefly.
 static inline void playback_trace_record(playback_trace_t *s, uint32_t us,
                                           uint32_t kind, uint32_t a, uint32_t b) {
+    if (kind==TRACE_USB_RECOVERY_STAGE) {
+        if (a==USB_RECOVERY_BEGIN) {
+            s->restart_seen=true;
+            s->restart_us=us;
+            s->restart_flush_base=s->stats[TRACE_FLUSHES];
+            memset(s->restart_ms,0xff,sizeof(s->restart_ms));
+            memset(s->restart_flushes,0,sizeof(s->restart_flushes));
+        } else if (s->restart_seen && a<=USB_RECOVERY_STAGES && s->restart_ms[a-1]==UINT16_MAX) {
+            s->restart_ms[a-1]=b<UINT16_MAX ? (uint16_t)b : UINT16_MAX-1u;
+            s->restart_flushes[a-1]=playback_trace_frames(s->stats[TRACE_FLUSHES]-s->restart_flush_base);
+        }
+    }
     s->events[s->head] = (playback_trace_event_t){us,kind,a,b};
     s->head=(uint8_t)((s->head+1)%PLAYBACK_TRACE_EVENTS);
     if(s->count<PLAYBACK_TRACE_EVENTS)++s->count;
@@ -95,8 +118,16 @@ static inline uint16_t playback_trace_pack(const playback_trace_t *s, uint8_t *o
     memset(out,0,PLAYBACK_TRACE_SIZE);
     out[0]=1; out[1]=16;
     unsigned count=s->count;
-    out[2]=(uint8_t)count;
     out[3]=1; // The final slot retains the decision even when the ordinary ring wraps.
+    if (s->restart_seen) {
+        // Reserve two slots only once an automatic USB restart has begun.
+        out[3]|=2u;
+        if (count>PLAYBACK_TRACE_EVENTS-2) count=PLAYBACK_TRACE_EVENTS-2;
+        playback_trace_put32(out+464,s->restart_us);
+        for(unsigned i=0;i<USB_RECOVERY_STAGES;++i)
+            playback_trace_put32(out+468+4*i,s->restart_ms[i] | ((uint32_t)s->restart_flushes[i]<<16));
+    }
+    out[2]=(uint8_t)count;
     const uint32_t header[]={us,s->serial,used,debt,game,rtp};
     for(unsigned i=0;i<6;++i)playback_trace_put32(out+4+4*i,header[i]);
     out[28]=0x80u | s->last_usb_recovery; // Older firmware leaves this word zero.

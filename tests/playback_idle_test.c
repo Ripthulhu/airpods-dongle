@@ -98,7 +98,9 @@ static bool usb_media_enqueue(unsigned command) {assert(command==USB_MEDIA_PAUSE
 static void phone_sink_pause_for_takeover(void) {++phone_pauses;}
 static void usb_media_cancel_pause(void) {++usb_pause_cancels;}
 enum {AVDTP_STREAM_ENDPOINT_OPENED=7,AVDTP_STREAM_ENDPOINT_STREAMING};
-enum {AVDTP_INITIATOR_STREAM_CONFIG_IDLE=0};
+enum {AVDTP_INITIATOR_STREAM_CONFIG_IDLE=0,AVDTP_INITIATOR_W4_ANSWER=7};
+static bool packet_reserved;
+static bool hci_is_packet_buffer_reserved(void) {return packet_reserved;}
 typedef struct { unsigned l2cap_media_cid,state,start_stream,suspend_stream,initiator_config_state; } test_endpoint_t;
 bool dongle_playback_auto_standby(const uint8_t peer[6]);
 uint32_t dongle_playback_return_signal(const uint8_t peer[6],uint32_t now);
@@ -163,7 +165,7 @@ typedef struct {
     uint32_t time_audio_data_sent, samples_ready, acc_num_missed_samples, send_wait_start, rtp_timestamp;
     uint16_t usb_trim_credit;
     uint64_t sample_debt;
-    bool codec_ready_to_send, streaming;
+    bool codec_ready_to_send, streaming, sent_valid, usb_due;
     btstack_timer_source_t audio_timer;
 } a2dp_media_sending_context_t;
 static a2dp_media_sending_context_t media_tracker;
@@ -239,6 +241,21 @@ static uint8_t avdtp_subevent_signaling_accept_get_is_initiator(const uint8_t *p
 static void set_led_mode_on(void) { }
 bool bridge_phone_recovering(void);
 #include "playback_idle.inc"
+#include "../src/btstack/playback_trace.h"
+static playback_trace_t recovery_trace;
+static bool queue_known;
+static unsigned queue_samples;
+static bool bt_hci_playback_queue(uint32_t *slots, uint32_t *age_ms) {
+    if (!queue_known) return false;
+    assert(!suspends);
+    ++queue_samples;
+    *slots=0x00080800u;
+    *age_ms=158;
+    return true;
+}
+#undef PB_EVENT
+#define PB_EVENT(kind,a,b) playback_trace_record(&recovery_trace,now*1000u,kind,a,b)
+static void playback_bitrate_suspend(void) {}
 #include "playback_restart.inc"
 static uint16_t avdtp_subevent_signaling_reject_get_avdtp_cid(const uint8_t *p) {return p[3];}
 static uint8_t avdtp_subevent_signaling_reject_get_local_seid(const uint8_t *p) {return p[5];}
@@ -259,6 +276,7 @@ static void accept(unsigned signal, uint8_t seid) {
     }
 }
 static void fixture(void) {
+    memset(&recovery_trace,0,sizeof(recovery_trace));
 #if AIRPODS_USB_ELD_RTP_RESTART
     rtp_resets=0;
     aaceld_frame_sequence=41;
@@ -669,6 +687,7 @@ static void automatic_usb_restart_confirms_fresh_program(void) {
         if (failure==1) {
             ++ownership_epoch;
             accept(AVDTP_SI_SUSPEND,5);
+            assert(recovery_trace.count==1 && recovery_trace.events[0].a==USB_RECOVERY_BEGIN);
             assert(manual_restart.phase==RESTART_CANCELLED && !resets && !starts && !closes);
             continue;
         }
@@ -679,21 +698,131 @@ static void automatic_usb_restart_confirms_fresh_program(void) {
             continue;
         }
         restart_worker_busy=true;
+        now+=123;
         accept(AVDTP_SI_SUSPEND,5);
         playback_idle_poll(++now);
         assert(!media_tracker.streaming && !starts && !resets);
         restart_worker_busy=false;
         playback_idle_poll(++now);
         assert(starts==1 && resets==1);
+        now+=464;
         accept(AVDTP_SI_START,5);
         assert(media_tracker.streaming && manual_restart.phase==RESTART_PRIMING && !closes);
         playback_restart_program_sent(true);
         assert(manual_restart.phase==RESTART_PRIMING);
         manual_restart.program=true;
+        now+=100;
         playback_restart_program_sent(true);
         assert(manual_restart.phase==RESTART_SUBMITTED);
+        const unsigned elapsed[]={0,123,125,125,589,689};
+        assert(recovery_trace.count==6);
+        for (unsigned i=0; i<6; ++i) {
+            playback_trace_event_t event=recovery_trace.events[i];
+            assert(event.kind==TRACE_USB_RECOVERY_STAGE && event.a==i && event.b==elapsed[i]);
+        }
+        assert(recovery_trace.restart_ms[USB_RECOVERY_START_DISPATCH-1]==UINT16_MAX);
     }
 }
+static void automatic_usb_restart_samples_queue_once(void) {
+    manual_restart_fixture(false);
+    playback_game=(playback_game_t){.target=150};
+    queue_known=true;
+    playback_transport_recover(&media_tracker);
+    playback_transport_recover(&media_tracker);
+    assert(queue_samples==1 && suspends==1 && recovery_trace.count==2);
+    playback_trace_event_t event=recovery_trace.events[0];
+    assert(event.kind==TRACE_USB_RADIO_QUEUE && event.a==0x00080800u && event.b==158);
+    assert(recovery_trace.events[1].kind==TRACE_USB_RECOVERY_STAGE && recovery_trace.restart_seen);
+    manual_restart_fixture(false);
+    playback_restart_begin(17,1,now,false);
+    assert(suspends==1 && queue_samples==1 && !recovery_trace.count);
+    queue_known=false;
+}
+
+static void automatic_usb_restart_observes_start(void) {
+    enum { WAIT, FREE, EARLY_ACCEPT, NEW_OWNER, MANUAL, WRAP };
+    for (unsigned action=WAIT; action<=WRAP; ++action) {
+        manual_restart_fixture(false);
+        playback_game=(playback_game_t){.target=150};
+        uint32_t base=now=action==WRAP ? UINT32_MAX-40u : 8u;
+        atomic_store(&usb_program_stamp,now+1);
+        endpoint.initiator_config_state=AVDTP_INITIATOR_STREAM_CONFIG_IDLE;
+        endpoint.start_stream=0;
+        if (action==MANUAL) playback_restart_begin(17,1,now,false);
+        else playback_transport_recover(&media_tracker);
+        now=base+120;accept(AVDTP_SI_SUSPEND,5);
+        now=base+123;playback_idle_poll(now);
+        assert(starts==1);
+        // Model the same 460 ms Start window with different local waits.
+        endpoint.start_stream=1;
+        packet_reserved=true;
+        now=base+136;playback_idle_poll(now);
+        endpoint.start_stream=0;
+        now=base+137;playback_idle_poll(now);
+        assert(recovery_trace.count==(action==MANUAL ? 0u : 4u));
+        if (action==NEW_OWNER) ++ownership_epoch;
+        endpoint.initiator_config_state=AVDTP_INITIATOR_W4_ANSWER;
+        packet_reserved=action!=FREE;
+        now=base+182;playback_idle_poll(now);
+        if (action==MANUAL || action==NEW_OWNER) {
+            assert(recovery_trace.count==(action==MANUAL ? 0u : 4u));
+            continue;
+        }
+        now=base+183;playback_idle_poll(now);
+        now=base+556;packet_reserved=action==EARLY_ACCEPT;playback_idle_poll(now);
+        now=base+559;playback_idle_poll(now);
+        now=base+583;accept(AVDTP_SI_START,5);
+        manual_restart.program=true;
+        now=base+700;playback_restart_program_sent(true);
+        assert(starts==1 && suspends==1 && recovery_trace.count==(action==EARLY_ACCEPT ? 7u : 8u));
+        const uint16_t elapsed[]={120,123,123,583,700,182,
+            action==EARLY_ACCEPT ? UINT16_MAX : action==FREE ? 182u : 556u};
+        assert(!memcmp(recovery_trace.restart_ms,elapsed,sizeof(elapsed)));
+    }
+    packet_reserved=false;
+    endpoint.initiator_config_state=AVDTP_INITIATOR_STREAM_CONFIG_IDLE;
+}
+static void automatic_usb_restart_preserves_scan_deferral(void) {
+    enum { RESUME, NO_HOLD, PEER_PAUSE, OWNER, SESSION, USB, CHANNEL, MIC, SILENCE, TIMEOUT, MANUAL };
+    for (unsigned action=RESUME; action<=MANUAL; ++action) {
+        manual_restart_fixture(false);
+        playback_game=(playback_game_t){.target=150};
+        game_eligible=true;
+        now=31;
+        media_tracker.codec_ready_to_send=action!=NO_HOLD;
+        assert(dongle_playback_defer_scan()==(action!=NO_HOLD));
+        if (action==MANUAL) {
+            uint8_t out[8];
+            assert(dongle_playback_restart_audio(true,72,out)==DONGLE_ACCEPTED);
+        } else playback_transport_recover(&media_tracker);
+        accept(AVDTP_SI_SUSPEND,5);
+        assert(playback_peer_suspended && !media_tracker.streaming && manual_restart.phase==RESTART_START);
+        if (action==NO_HOLD || action==MANUAL) {
+            assert(!dongle_playback_defer_scan());
+            continue;
+        }
+        assert(dongle_playback_defer_scan()); // Local Suspend, still receiving music.
+        playback_idle_poll(++now);
+        assert(starts==1 && dongle_playback_defer_scan());
+        switch (action) {
+            case RESUME:
+                accept(AVDTP_SI_START,5);
+                assert(media_tracker.streaming && !playback_peer_suspended && dongle_playback_defer_scan());
+                set_usb_streaming(false);
+                break;
+            case PEER_PAUSE: local_accept=false;accept(AVDTP_SI_SUSPEND,5);local_accept=true;break;
+            case OWNER: ++ownership_epoch;break;
+            case SESSION: ++control_session;break;
+            case USB: set_usb_streaming(false);set_usb_streaming(true);atomic_store(&usb_program_stamp,now+1);break;
+            case CHANNEL: ++endpoint.l2cap_media_cid;break;
+            case MIC: ++usb_mic_generation;break;
+            case SILENCE: now=1000;break;
+            case TIMEOUT: now=manual_restart.since+PLAYBACK_TRANSITION_MS;atomic_store(&usb_program_stamp,now+1);break;
+        }
+        assert(!dongle_playback_defer_scan());
+    }
+}
+
 static void automatic_suspend_is_not_queued_twice(void) {
     manual_restart_fixture(false);
     playback_game=(playback_game_t){.target=150};
@@ -1558,6 +1687,9 @@ int main(void) {
     call_output_ownership();
     manual_restart_verifies_program_on_the_original_input();
     automatic_usb_restart_confirms_fresh_program();
+    automatic_usb_restart_samples_queue_once();
+    automatic_usb_restart_observes_start();
+    automatic_usb_restart_preserves_scan_deferral();
     automatic_suspend_is_not_queued_twice();
     cancelled_restart_keeps_its_local_suspend_boundary();
     cancelled_restart_returns_its_accepted_stop_to_idle();

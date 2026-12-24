@@ -98,7 +98,8 @@ static bool bt_volume_host_managed(void) { return usb_host_volume.active || host
 // Keep the last confirmed gain separate from the host's requested value, even
 // while a host lease suppresses notifications. Never select a peer in a USB IRQ.
 static void bt_volume_cache_gain(void) {
-    resume_gain=sink_volume.known && !usb_volume_relay.readback_pending &&
+    // An INTERIM captured before a SET may arrive while its ACK is pending.
+    resume_gain=sink_volume.known && !sink_volume.inflight && !usb_volume_relay.readback_pending &&
         bt_volume_owned() && !phone_sink_owns_controls() ? sink_volume.confirmed : UINT8_MAX;
 }
 static void bt_volume_observed(void) {
@@ -131,9 +132,13 @@ static void bt_volume_reset_host(uint32_t generation,bool deferred) {
         sink_volume.pending=false;
     }
     usb_volume_relay.generation=generation;
-    usb_volume_relay.native_fence=false;
+    // On USB resume, CHANGED and even INTERIM can beat the first poll.
+    // Keep an observation that already belongs to this new session.
+    if (usb_volume_relay.native_generation!=generation) {
+        usb_volume_relay.native_fence=false;
+        usb_volume_relay.standby_generation=0;
+    }
     usb_volume_relay.set_revision=usb_volume_set_revision();
-    usb_volume_relay.standby_generation=0;
     usb_volume_relay.host_pending=usb_volume_relay.host_deferred=usb_volume_relay.host_exact=deferred;
     if (!deferred) {
         usb_volume_relay.host_level=0;
@@ -275,8 +280,10 @@ bool bt_volume_usb_ready(void) {
         usb_volume_relay.set_revision==usb_volume_set_revision();
 }
 bool bt_volume_native_readback_pending(void) {
-    return usb_volume_relay.readback_pending && usb_volume_relay.cid==sink_volume.cid &&
-        usb_volume_relay.generation==usb_media_generation();
+    // A native change belongs to the AVRCP channel across USB resume.
+    // A fresh INTERIM may still need the earlier SET's ACK to identify an echo.
+    return usb_volume_relay.cid==sink_volume.cid &&
+        (usb_volume_relay.readback_pending || usb_volume_relay.change_pending);
 }
 void bt_volume_report(diagnostic_write_t write, unsigned row) {
     if (row == 0) write("[VOLUME] usb=%lu active=%u playback=%u mic=%u set=%lu session=%lu receipt=0 sent=0 relay=0 waiting=0 owned=%u anchor=0 restoring=0 readback=%u epoch=%lu\n",
@@ -508,6 +515,9 @@ static void bt_volume_notification(uint16_t cid,uint8_t ctype,uint8_t level,uint
         if (usb_volume_relay.physical_generation && (int32_t)(epoch-usb_volume_relay.physical_generation)<0) return;
         if (usb_volume_relay.changed_generation && (int32_t)(epoch-usb_volume_relay.changed_generation)<=0) return;
         usb_volume_relay.changed_generation=epoch;
+        // Make an IRQ read of the old USB level unverified before sampling
+        // the revision that separates older edits from new host requests.
+        bt_volume_readback(epoch,now);
         usb_volume_relay.changed_usb_generation=usb_media_generation();
         usb_volume_relay.changed_usb_revision=usb_volume_set_revision();
         usb_volume_relay.standby_generation=0;
@@ -515,7 +525,6 @@ static void bt_volume_notification(uint16_t cid,uint8_t ctype,uint8_t level,uint
         // following INTERIM can supply the actual gain, even on takeover.
         if (usb_volume_relay.host_deferred)
             usb_volume_relay.host_pending=usb_volume_relay.host_deferred=usb_volume_relay.host_exact=false;
-        bt_volume_readback(epoch,now);
         if (!bt_volume_owned()) {
             // Ownership may return before INTERIM, when the old gain is unknown.
             bt_volume_native_supersedes_usb(usb_volume_relay.changed_usb_generation,
@@ -561,7 +570,10 @@ static void bt_volume_notification(uint16_t cid,uint8_t ctype,uint8_t level,uint
     bool known=sink_volume.known;
     uint8_t previous=sink_volume.confirmed;
     if (!volume_sync_notification(&sink_volume,cid,level)) return;
-    if (known && previous!=level && !sink_volume.pending && !sink_volume.inflight &&
+    // Only a known unchanged level proves an echo. With no baseline,
+    // honor a fresh CHANGED readback but leave a first INTERIM alone.
+    if ((known ? previous!=level : usb_volume_relay.readback_pending) &&
+        !sink_volume.pending && !sink_volume.inflight &&
         !usb_volume_relay.change_pending)
         bt_volume_native_supersedes_usb(usb_volume_relay.readback_pending ?
                                             usb_volume_relay.changed_usb_generation : usb_media_generation(),
@@ -596,11 +608,16 @@ void bt_volume_poll(void) {
     if (get_usb_streaming() || aacp_mic_requested() || !phone_sink_owns_controls()) bt_volume_cancel_phone();
     bool active=sink_volume.pending || sink_volume.inflight;
     uint32_t now=btstack_run_loop_get_time_ms();
+    if (sink_volume.cid && now-usb_volume_relay.registration_checked>=50u &&
+        !sink_volume.inflight && get_a2dp_connected_flag()) {
+        usb_volume_relay.registration_checked=now;
+        avrcp_connection_t *c=avrcp_get_connection_for_avrcp_cid_for_role(AVRCP_CONTROLLER,sink_volume.cid);
+        if (c) volume_registration_poll(&usb_volume_relay.registration,c,now);
+    }
     uint8_t level;
-    // Retire an unsent SET before the timeout ends the transaction.
-    // volume_sync_due still owns timeout accounting and the retry budget.
-    if (sink_volume.inflight && (uint32_t)(now-sink_volume.sent_at)>=BT_VOLUME_ACK_MS)
-        (void)bt_volume_unqueue();
+    // An expired grant did not change gain. A missing ACK might have.
+    if (sink_volume.inflight && (uint32_t)(now-sink_volume.sent_at)>=BT_VOLUME_ACK_MS &&
+        bt_volume_unqueue()) volume_sync_timeout(&sink_volume,now,false);
     bool due=volume_sync_due(&sink_volume,now,&level);
     if (usb_volume_relay.change_pending && usb_volume_relay.change_wait_ack && !sink_volume.inflight) {
         usb_volume_relay.change_wait_ack=false;

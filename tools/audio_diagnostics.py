@@ -289,7 +289,14 @@ TRACE_EVENTS = {1: 'drop', 2: 'zero_fill', 3: 'timer_late', 4: 'send_wait',
                 8: 'format', 9: 'game', 10: 'airpods_credit_gap', 11: 'usb_eld_gap',
                 12: 'usb_rtp_skip', 13: 'usb_duplex_catchup', 14: 'usb_phase_deficit',
                 15: 'usb_zero_restore_restart', 16: 'usb_refill', 17: 'usb_rtp_restart',
-                18: 'buffer_write', 19: 'delay_report', 20: 'usb_cancelled_grant'}
+                18: 'buffer_write', 19: 'delay_report', 20: 'usb_cancelled_grant',
+                21: 'usb_grant_poll', 22: 'usb_drain_finish', 23: 'usb_drain_stop',
+                24: 'usb_recovery_stage', 25: 'usb_radio_queue', 26: 'usb_stream_repair',
+                27: 'encoder_discard'}
+USB_RESTART_STAGES = ('begin', 'suspend_accepted', 'encoder_reset', 'request_start',
+                      'start_accepted', 'program_submitted', 'start_dispatch_observed',
+                      'packet_buffer_free_observed')
+USB_REPAIR_STAGES = ('trim', 'remeasure', 'complete', 'fallback', 'cancel')
 
 
 def decode_trace(data):
@@ -297,6 +304,8 @@ def decode_trace(data):
         raise RuntimeError('Unsupported audio trace layout')
     if data[3] & 1 and data[2] > 23:
         raise RuntimeError('Recovery snapshot overlaps event history')
+    if data[3] & 2 and (not data[3] & 1 or data[2] > 21):
+        raise RuntimeError('Invalid automatic restart history')
     result = dict(zip(('time_us_wrapped', 'event_serial', 'pcm_used', 'sample_debt',
                        'game_phase', 'rtp_timestamp', 'reserved'), struct.unpack_from('<7I', data, 4)))
     result['usb_timeline_recovery'] = None
@@ -319,6 +328,14 @@ def decode_trace(data):
                                 game_phase=game & 0x3f, game_requested=bool(game & 0x40),
                                 adjusting=bool(game & 0x80))
             result['usb_timeline_recovery']['decision'] = decision
+    if data[3] & 2:
+        stages = {}
+        for i, stage in enumerate(USB_RESTART_STAGES[1:]):
+            elapsed, flushes = struct.unpack_from('<HH', data, 468 + 4*i)
+            if elapsed != 0xffff:
+                stages[stage] = dict(elapsed_ms=elapsed, controller_flushes=flushes)
+        result['usb_automatic_restart'] = dict(time_us_wrapped=struct.unpack_from('<I', data, 464)[0],
+                                               stages=stages)
     result['stats'] = dict(zip(TRACE_STATS, struct.unpack_from('<24I', data, 32)))
     result['events'] = []
     for i in range(data[2]):
@@ -346,6 +363,26 @@ def decode_trace(data):
             event.update(pending_target_ms=a or None, delay_tenths_ms=b)
         elif kind == 20:
             event.update(grant_wait_ms=a, transport_budget_ms=b)
+        elif kind == 21:
+            event.update(last_submit_age_us=a, queued_packet_age_us=b)
+        elif kind in (22, 23):
+            event.update(drain_elapsed_ms=a, submit_delta_from_drain_grant_us=None if b == 0xffffffff else b)
+        elif kind == 24:
+            event.update(stage=USB_RESTART_STAGES[a] if a < len(USB_RESTART_STAGES) else a,
+                         recovery_elapsed_ms=b)
+        elif kind == 25:
+            event.update(free_acl_slots=a & 0xff, effective_acl_limit=(a >> 8) & 0xff,
+                         airpods_outstanding_acl_packets=(a >> 16) & 0xff,
+                         packet_buffer_reserved=bool(a & (1 << 24)),
+                         last_completion_age_ms=None if b == 0xffffffff else b)
+        elif kind == 26:
+            event['stage'] = USB_REPAIR_STAGES[a] if a < len(USB_REPAIR_STAGES) else a
+            if a == 0:
+                event['skipped_source_frames'] = b
+            elif a < len(USB_REPAIR_STAGES):
+                event['repair_elapsed_ms'] = b
+        elif kind == 27:
+            event.update(discarded_frames=a, unsent_bytes=b)
         result['events'].append(event)
     return result
 

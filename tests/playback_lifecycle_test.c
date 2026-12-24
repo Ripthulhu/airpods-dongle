@@ -253,7 +253,7 @@ static uint16_t avdtp_subevent_signaling_connection_released_get_avdtp_cid(const
 }
 static void aacEncClose(void **handle) { *handle = NULL; }
 static void playback_encoder_close(void) {if(handleAAC)aacEncClose(&handleAAC);}
-static void playback_encoder_invalidate(void) {}
+static void playback_encoder_mic_changed(void) { atomic_fetch_add(&encoder_job.epoch, 1u); }
 void avdtp_source_establish_stream(void);
 
 // The runner extracts these functions and this callback case from the firmware.
@@ -611,7 +611,9 @@ static void game_receipts_follow_actual_send(void) {
     now=100; dongle_playback_poll(); now+=500;
     buffer_result=DONGLE_BUSY; dongle_playback_poll();
     assert(!playback_game.changed && !playback_game.waiting_tx);
-    buffer_result=0; dongle_playback_poll();
+    buffer_result=0; now+=9; dongle_playback_poll();
+    assert(!playback_game.changed && !playback_game.waiting_tx);
+    ++now; dongle_playback_poll();
     assert(playback_game.phase==GAME_SENT);
     // A high live report drains only on the 60 ms route.
     phone_opened=false;is_usb_streaming=true;

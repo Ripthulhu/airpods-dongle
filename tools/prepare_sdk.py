@@ -37,11 +37,12 @@ def check(sdk, apply=False):
         hashes = {name: sha256(base / name) for name in spec["original"]}
         if hashes == spec["patched"]:
             continue
-        source = spec
-        if hashes != spec["original"]:
-            source = spec.get("upgrade")
-            if not source or hashes != source["original"]:
-                raise ValueError(f"Unknown {library} patch state; refusing to overwrite local changes")
+        # Select one complete, known source revision. Never mix hashes
+        # across upgrades or apply patches speculatively to a local SDK.
+        candidates = (spec, spec.get("upgrade"), *spec.get("upgrades", ()))
+        source = next((item for item in candidates if item and hashes == item["original"]), None)
+        if not source:
+            raise ValueError(f"Unknown {library} patch state; refusing to overwrite local changes")
         if not apply:
             raise ValueError(f"Missing {library} patch; run tools/prepare_sdk.py --sdk {sdk}")
         patch = ROOT / "patches" / source["patch"]

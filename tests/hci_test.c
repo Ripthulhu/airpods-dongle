@@ -872,6 +872,41 @@ static void credit_completion(uint16_t handle,uint16_t packets) {
         (uint8_t)handle,(uint8_t)(handle>>8),(uint8_t)packets,(uint8_t)(packets>>8)};
     hci_packet_handler(HCI_EVENT_PACKET,0,p,sizeof(p));
 }
+static void test_playback_queue(void) {
+    fixture();memcpy(saved[0],first,6);has_key[0]=true;bt_hci_init();
+    hci_connection_t *link=&credit_connections[0];
+    memcpy(link->address,first,6);
+    link->con_handle=0x11;link->state=OPEN;link->num_packets_sent=2;
+    uint32_t slots=0,age=0;
+    assert(!bt_hci_playback_queue(&slots,&age)); // Read Buffer Size still pending.
+    uint8_t buffer[]={HCI_EVENT_COMMAND_COMPLETE,11,1,5,0x10,0,0xfd,3,0,12,0,0,0};
+    hci_packet_handler(HCI_EVENT_PACKET,0,buffer,sizeof(buffer));
+    assert(!bt_hci_playback_queue(NULL,&age) && !bt_hci_playback_queue(&slots,NULL));
+    assert(!bt_hci_playback_queue(&slots,&slots));
+    credit_free_slots=1;credit_packet_reserved=true;
+    assert(bt_hci_playback_queue(&slots,&age) && age==UINT32_MAX);
+    assert(slots==(0x01020001u | (MAX_NR_CONTROLLER_ACL_BUFFERS<<8)));
+    credit_packet_reserved=false;credit_free_slots=0;
+    buffer[9]=3;hci_packet_handler(HCI_EVENT_PACKET,0,buffer,sizeof(buffer));
+    busy_routes=1;now=UINT32_MAX-9;credit_completion(0x11,2);
+    now=5;credit_completion(0x11,0);
+    assert(bt_hci_playback_queue(&slots,&age) && slots==0x00020300u && age==15);
+    link->con_handle=0x12;
+    assert(bt_hci_playback_queue(&slots,&age) && age==UINT32_MAX);
+    credit_completion(0x12,1);
+    assert(bt_hci_playback_queue(&slots,&age) && !age);
+    uint8_t disconnect[]={HCI_EVENT_DISCONNECTION_COMPLETE,4,0,0x12,0,0x13};
+    hci_packet_handler(HCI_EVENT_PACKET,0,disconnect,sizeof(disconnect));
+    assert(bt_hci_playback_queue(&slots,&age) && age==UINT32_MAX);
+    link->state=0;assert(!bt_hci_playback_queue(&slots,&age));
+    link->state=OPEN;link->con_handle=HCI_CON_HANDLE_INVALID;
+    assert(!bt_hci_playback_queue(&slots,&age));
+    link->con_handle=0x11;missing_acl=true;
+    assert(!bt_hci_playback_queue(&slots,&age));
+    missing_acl=false;
+    buffer[9]=0;hci_packet_handler(HCI_EVENT_PACKET,0,buffer,sizeof(buffer));
+    assert(!bt_hci_playback_queue(&slots,&age));
+}
 static void test_credit_diagnostics(void) {
     fixture();memcpy(saved[0],first,6);has_key[0]=true;bt_hci_init();
     packet_sync_complete=true; // Flush-only tests acknowledge the unrelated packet policy.
@@ -1384,17 +1419,20 @@ static void test_radio_sampling_is_sparse_read_only_and_cached(void) {
 static void test_radio_pressure_counts_only_the_selected_acl_and_reads_do_not_reset(void) {
     packet_normal_fixture();bt_hci_radio_diagnostics_t out;assert(bt_hci_radio_diagnostics(&out));
     uint32_t epoch=out.epoch;
+    now=27;
     uint8_t flush[]={0x11,2,0x11,0};hci_packet_handler(HCI_EVENT_PACKET,0,flush,sizeof(flush));
-    flush[2]=0x22;hci_packet_handler(HCI_EVENT_PACKET,0,flush,sizeof(flush));
+    now=36;flush[2]=0x22;hci_packet_handler(HCI_EVENT_PACKET,0,flush,sizeof(flush));
     uint8_t completed[]={HCI_EVENT_NUMBER_OF_COMPLETED_PACKETS,9,2,0x11,0,3,0,0x22,0,7,0};
     hci_packet_handler(HCI_EVENT_PACKET,0,completed,sizeof(completed));
     for(unsigned i=0;i<10;++i){
         assert(bt_hci_radio_diagnostics(&out) && out.epoch==epoch && out.flush_events==1 && out.completed_packets==3);
+        assert(out.last_flush_ms==27);
     }
     assert(!radio_writes && !out.valid);
     memcpy(device_addr,second,6);credit_connections[2]=(hci_connection_t){
         .con_handle=0x33,.address_type=BD_ADDR_TYPE_ACL,.state=OPEN};memcpy(credit_connections[2].address,second,6);
     assert(bt_hci_radio_diagnostics(&out) && out.epoch!=epoch && out.handle==0x33 && !out.flush_events && !out.completed_packets);
+    assert(!out.last_flush_ms);
 }
 static void test_radio_errors_unsupported_and_timeouts_stop_without_retry_spam(void) {
     radio_fixture();
@@ -1808,6 +1846,7 @@ int main(void) {
     test_media_flush_comparison_clears_on_cancel_scope_loss_and_stale_ack();
     test_authenticated_phone_acl_session();
     test_current_link_roles();
+    test_playback_queue();
     test_credit_diagnostics();
     test_selected_bond_stays_passive_at_boot();
     test_first_boot_can_pair_but_missing_selected_bond_cannot_fallback();

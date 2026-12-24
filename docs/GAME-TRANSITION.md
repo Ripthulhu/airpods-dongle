@@ -491,7 +491,9 @@ between controller credit reports alone cannot trigger the pause. The radio
 can return several credits together while the sender keeps up.
 
 Once deferred, scanning stays off until playback pauses or the route changes,
-even if Game Mode switches off or the grant arrives. This avoids starting
+even if Game Mode switches off or the grant arrives. The dongle's own
+brief Suspend and Start during USB recovery preserve the hold while the
+same source keeps playing. A remote pause still releases it. This avoids starting
 the scanner again mid-track. Case battery and Nearby Finder can receive
 fresh advertisements again during the pause if the radio is available.
 A microphone session or device search can independently keep the scan paused.

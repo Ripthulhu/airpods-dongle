@@ -140,6 +140,7 @@ typedef struct {
     uint64_t sample_debt;
     btstack_timer_source_t audio_timer;
     uint8_t  streaming;
+    bool     sent_valid, usb_due; // The microsecond clock can read zero on a valid send.
     int      max_media_payload_size;
 
     uint32_t rtp_timestamp;
@@ -249,7 +250,7 @@ enum { RESTART_RETRY_WINDOW_MS = 30000u, RESTART_RELAY_GAME_MS = 8000u };
 static struct {
     uint32_t id, since, session, ownership, encoder_epoch, mic_generation;
     uint16_t cid, media_cid;
-    uint8_t seid, peer[6], phase, source, awaiting, peer_signal;
+    uint8_t seid, peer[6], phase, source, awaiting, peer_signal, start_observation;
     bool program, stopped, retry, reconciling, prepare_relay_game;
 } manual_restart;
 #if AIRPODS_USB_ELD_RTP_RESTART
@@ -271,6 +272,8 @@ static bool playback_restart_poll(uint32_t now);
 static bool playback_restart_transport_current(void);
 static bool playback_restart_current(void);
 static bool playback_restart_automatic(void);
+static uint8_t playback_restart_source(void);
+static bool playback_restart_endpoint_idle(void);
 static void playback_restart_program_sent(bool warm);
 static void playback_restart_channel_changed(void) {
 #if AIRPODS_USB_ELD_RTP_RESTART
@@ -334,7 +337,7 @@ static struct {
     uint32_t sent_packets, sent_samples, send_wait_us;
     uint32_t cancelled_waits, cancelled_wait_us;
     uint32_t recovery_poll_ms, recovery_last_ms;
-    uint32_t usb_drift_jobs, usb_drift_us, usb_due_jobs, usb_due_us, usb_due_since_us;
+    uint32_t usb_drift_jobs, usb_drift_us, usb_due_jobs, usb_due_us;
     uint32_t usb_fixed_fir_jobs, usb_fixed_fir_us;
     bool recovery_active;
 } playback_work_metrics;
@@ -449,7 +452,7 @@ static void a2dp_demo_send_media_packet(void) {
     PB_MAX(TRACE_SEND_WAIT_US,wait_us);
     if(cur_codec==4 && inspect_enabled)playback_inspect_media(&playback_inspect,
         context->codec_storage,context->codec_storage_count,sent_us);
-    uint32_t gap_us=media_last_sent_us?sent_us-media_last_sent_us:0;
+    uint32_t gap_us=context->sent_valid?sent_us-media_last_sent_us:0;
     if (probing) {
         uint32_t elapsed_us = sent_us - late_packet.previous_us;
         if (late_packet.previous_valid && late_packet.previous_epoch == encoder_job.epoch_at_prepare &&
@@ -538,18 +541,19 @@ static void a2dp_demo_send_media_packet(void) {
                 context->codec_num_frames * 10000u, receiver_ms * 1000u))
             playback_transport_stale=true;
     } else playback_continuity_reset(&output_continuity);
-    if(cur_codec==4 && (is_usb_streaming || phone_active || call_active) && media_last_sent_us &&
+    if(cur_codec==4 && (is_usb_streaming || phone_active || call_active) &&
        !playback_adjust_busy(&playback_adjust) && gap_us>receiver_ms*1000u)
         playback_transport_stale=true;
     if((is_usb_streaming || phone_active || call_active) && (wait_us>20000u || gap_us>40000u))
         PB_EVENT(TRACE_SEND_WAIT,wait_us,gap_us);
-    if(media_last_sent_us)PB_MAX(TRACE_SEND_GAP_US,sent_us-media_last_sent_us);
-    if(packet_oldest_us)PB_MAX(TRACE_PACKET_AGE_US,sent_us-packet_oldest_us);
+    PB_MAX(TRACE_SEND_GAP_US,gap_us);
+    PB_MAX(TRACE_PACKET_AGE_US,sent_us-packet_oldest_us);
     media_last_sent_us=sent_us;
+    context->sent_valid=true;
     // Count only an already-owed USB unit; ordinary waits for the audio timer are healthy.
-    playback_work_metrics.usb_due_since_us=cur_codec==4 && is_usb_streaming && !phone_active && !call_active &&
-        !playback_adjust_busy(&playback_adjust) && context->samples_ready>=PLAYBACK_ELD_FRAME_SAMPLES ? sent_us : 0;
-    if (playback_work_metrics.usb_due_since_us && usb_mic_requested())
+    context->usb_due=cur_codec==4 && is_usb_streaming && !phone_active && !call_active &&
+        !playback_adjust_busy(&playback_adjust) && context->samples_ready>=PLAYBACK_ELD_FRAME_SAMPLES;
+    if (context->usb_due && usb_mic_requested())
         atomic_store_explicit(&usb_send_wake, true, memory_order_release);
     packet_oldest_us=0;
     // Both wire counters advance only after the stack accepts the packet.
@@ -604,9 +608,11 @@ static void a2dp_demo_send_media_packet(void) {
         playback_adjust_cancel_stream(context,now,old_interval);
     }
     playback_media_sent();
+    // The post-mic quiet check can outlast all ten primers. USB still trimmed
+    // startup PCM, so retire the corresponding debt once the uplink is quiet.
     if (!warm && cur_codec==4 && encoder_job.input==1u && context->codec_num_frames==1 &&
         playback_idle_phase==PLAYBACK_RUNNING && !adjusting && !playback_adjust.pending &&
-        !phone_opened && !call_opened && !usb_mic_requested() && !aacp_mic_requested() && !aacp_mic_active()) {
+        !phone_opened && !call_opened && !usb_mic_requested() && !aacp_mic_requested() && !aacp_mic_uplink_active()) {
         critical_section_enter_blocking(&playback_pcm_lock);
         bool final_primer=playback_pcm.primed_on_wire && playback_encoder_scope_current();
         critical_section_exit(&playback_pcm_lock);
@@ -708,7 +714,7 @@ static bool playback_usb_burst_scope(void) {
         !profile_pending && !a2dp_connect_pending && !playback_transport_stale &&
         media_tracker.codec_ready_to_send != 2 && !playback_adjust_busy(&playback_adjust) &&
         !playback_game.changed && playback_game.target == 150 &&
-        !playback_game.waiting_tx && !playback_game.waiting_report && media_last_sent_us;
+        !playback_game.waiting_tx && !playback_game.waiting_report && media_tracker.sent_valid;
 }
 
 static bool playback_usb_duplex_headroom(void) {
@@ -731,20 +737,22 @@ static bool playback_usb_normal_headroom(void) {
         time_us_32() - media_last_sent_us < 80000u;
 }
 
-static bool playback_usb_finish_pending_grant(void) {
-    // Let the already-prepared unit wait one more 10 ms deadline on confirmed normal buffering.
+static bool playback_usb_finish_pending_grant(bool ingress) {
+    // At the 90 ms boundary a USB interrupt may precede the worker's
+    // can-send check. Keep its PCM for that USB frame only. Neither the
+    // worker's deadline nor the prepared packet's lifetime changes.
     uint32_t now = time_us_32();
     return playback_usb_normal_scope() && playback_usb_grant_has_receiver_margin() &&
-        media_tracker.codec_ready_to_send && media_tracker.codec_storage_count && packet_oldest_us &&
-        now - media_last_sent_us < 90000u && now - packet_oldest_us < 90000u;
+        media_tracker.codec_ready_to_send && media_tracker.codec_storage_count &&
+        now - media_last_sent_us < PLAYBACK_USB_GRANT_US + (ingress ? 1000u : 0u) &&
+        now - packet_oldest_us < PLAYBACK_USB_GRANT_US;
 }
 
 // A normal-buffer grant can return just as the ninth overdue unit becomes due.
 // Keep that unit and up to two more deadlines while the worker gets one bounded
 // chance to drain them. A healthy USB clock may run one deadband below
 // the 20 ms target. Both ingress and the worker hold the PCM lock here.
-static uint32_t playback_usb_normal_catchup_limit(void) {
-    uint32_t due = media_tracker.samples_ready;
+static uint32_t playback_usb_normal_catchup_limit(uint32_t due, bool ingress) {
     uint32_t cap = PLAYBACK_USB_DEBT_LIMIT + 5u * PLAYBACK_ELD_FRAME_SAMPLES;
     // At exactly eight units, the USB callback for the ninth can arrive
     // before its timer tick. Retain the PCM without starting the worker window.
@@ -753,7 +761,7 @@ static uint32_t playback_usb_normal_catchup_limit(void) {
         !playback_usb_normal_scope() || !playback_usb_grant_has_receiver_margin() ||
         playback_game.low_sent || aacp_mic_requested()) return 0;
     if (media_tracker.codec_ready_to_send || media_tracker.codec_storage_count)
-        return playback_usb_finish_pending_grant() ? cap : 0;
+        return playback_usb_finish_pending_grant(ingress) ? cap : 0;
     return time_us_32() - media_last_sent_us < 10000u ? cap : 0;
 }
 
@@ -863,12 +871,11 @@ static bool playback_usb_verify_poll(uint32_t now) {
     if (!usb_game_verification.needed) return false;
     if ((uint32_t)(now - usb_game_verification.since) >= 2000u) {
         usb_game_verification.needed = usb_game_verification.unverified = false;
-        // A replaced live write may have no prior confirmation at all.
-        // End a busy requeue instead of leaving that switch pending forever.
-        if (playback_game.handoff==GAME_HANDOFF_VERIFY_RESTART || !playback_game.low_latency_confirmed) {
-            playback_game.handoff=GAME_HANDOFF_NONE;
-            playback_game.failed=true;
-        }
+        // The relay's old receipt cannot stand in for the USB check. Drop
+        // low-latency flushing and let the normal restore run if we sent low.
+        playback_game.handoff=GAME_HANDOFF_NONE;
+        playback_game.low_latency_confirmed=false;
+        playback_game.failed=true;
         return false;
     }
     return playback_pcm_warm() && !playback_game.waiting_tx && !playback_game.waiting_report &&
@@ -1118,6 +1125,15 @@ static void audio_slot_queue_configure_with_count(uint16_t samples_per_slot, uin
     critical_section_exit(&playback_pcm_lock);
 }
 
+// Our own accepted Suspend sets playback_peer_suspended until Start.
+// Only an automatic USB restart on the same live route may bridge that gap.
+static bool playback_scan_recovering_usb(void) {
+    return manual_restart.phase == RESTART_START && manual_restart.stopped &&
+        !manual_restart.id && manual_restart.source == 1 && !manual_restart.peer_signal &&
+        btstack_run_loop_get_time_ms() - manual_restart.since < PLAYBACK_TRANSITION_MS &&
+        playback_restart_current();
+}
+
 // Driverless accessory behavior is scoped to this audio owner, never a remembered device choice.
 static struct {
     accessory_automation_t state;
@@ -1262,7 +1278,8 @@ bool dongle_playback_defer_scan(void) {
         if (!last_usb_signal || btstack_run_loop_get_time_ms() - (last_usb_signal - 1u) >= 1000u) input = 0;
     }
     if (!input || !a2dp_is_connected_flag || !aacp_audio_owned() || playback_released ||
-        playback_peer_suspended || profile_pending || call_active || call_opened || cur_codec != 4) {
+        profile_pending || call_active || call_opened || cur_codec != 4 ||
+        (playback_peer_suspended && (held_input != 1 || !playback_scan_recovering_usb()))) {
         held_input = 0;
     } else if (!held_input && (playback_game.requested || late_usb) && !playback_game.failed &&
                media_tracker.streaming && aacp_control_ready() && playback_game_eligible()) {
@@ -1316,20 +1333,29 @@ static void audio_slot_push_data(const void *src, uint16_t stereo_pair_count, bo
         // Retain one extra unit during a bounded send gap on a steady normal-buffer route.
         if (playback_pcm.used > limit) {
             bool normal = playback_usb_normal_headroom();
-            bool pending = !usb_recovery_drops && playback_usb_finish_pending_grant();
+            bool pending = !usb_recovery_drops && playback_usb_finish_pending_grant(true);
             // A second USB packet can beat the worker to a small pending trim.
             // Keep the earned queue allowance until that trim is charged. Losing
             // a whole extra unit here would itself exhaust the 480-frame credit.
             bool retain = !usb_recovery_drops || (normal && usb_recovery_drops <= media_tracker.usb_trim_credit &&
                                                  time_us_32() - media_last_sent_us < 40000u);
             if (playback_usb_duplex_headroom() || normal || pending) limit += PLAYBACK_ELD_FRAME_SAMPLES;
+            // USB can beat the timer to either high-water mark, on either
+            // side of a grant. Include up to one tick of elapsed PCM at 48 kHz.
+            // Only the timer can charge the encoder for that tick.
+            uint32_t due = media_tracker.samples_ready;
+            if (!usb_recovery_drops && (normal || pending) &&
+                due < PLAYBACK_USB_DEBT_LIMIT + 2u * PLAYBACK_ELD_FRAME_SAMPLES) {
+                uint32_t elapsed = btstack_run_loop_get_time_ms() - media_tracker.time_audio_data_sent;
+                due += elapsed < 10u ? elapsed * 48u : PLAYBACK_ELD_FRAME_SAMPLES;
+            }
             if (playback_pcm.used > limit && retain &&
                 ((pending && time_us_32() - media_last_sent_us >= 80000u) ||
                  (normal && playback_usb_grant_has_receiver_margin() &&
-                  media_tracker.samples_ready >= PLAYBACK_USB_DEBT_LIMIT + PLAYBACK_ELD_FRAME_SAMPLES)))
+                  due >= PLAYBACK_USB_DEBT_LIMIT + PLAYBACK_ELD_FRAME_SAMPLES)))
                 limit += PLAYBACK_ELD_FRAME_SAMPLES;
             if (playback_pcm.used > limit && retain) {
-                uint32_t catchup = playback_usb_normal_catchup_limit();
+                uint32_t catchup = playback_usb_normal_catchup_limit(due,true);
                 if (catchup && limit < PLAYBACK_USB_RESERVE + catchup)
                     limit = PLAYBACK_USB_RESERVE + catchup;
             }
@@ -1339,8 +1365,11 @@ static void audio_slot_push_data(const void *src, uint16_t stereo_pair_count, bo
         playback_metrics.pcm_drops+=dropped;
         PB_ADD(running?TRACE_ACTIVE_DROP:TRACE_STARTUP_DROP,dropped);
         if(dropped && running) {
+            // A delayed Suspend can produce a drop every USB frame. Keep
+            // the first and all frame counts without evicting the cause.
+            if (!usb_recovery_drops || !playback_restart_blocks_send())
+                PB_EVENT(TRACE_DROP,dropped,playback_pcm.used);
             usb_recovery_drops+=dropped;
-            PB_EVENT(TRACE_DROP,dropped,playback_pcm.used);
         }
         PB_MAX(TRACE_PCM_MAX,playback_pcm.used);
     }
@@ -1425,8 +1454,14 @@ static uint16_t audio_pcm_read(uint16_t frames) {
         // reserve once a manual refill already needs overlap, or stop borrowing
         // from it on a best-effort automatic return.
         if (!slow && playback_adjust.target == 150) {
-            if (playback_adjust.automatic_refill) read_floor = frames + PLAYBACK_USB_RESERVE;
-            else if (playback_adjust.refill_frames) splice_below = frames + PLAYBACK_USB_RESERVE;
+            if (playback_adjust.automatic_refill) {
+                uint32_t elapsed = btstack_run_loop_get_time_ms() - media_tracker.time_audio_data_sent;
+                if (!playback_usb_refill_covered(playback_pcm.used, frames, media_tracker.samples_ready,
+                        media_tracker.acc_num_missed_samples, elapsed)) {
+                    critical_section_exit(&playback_pcm_lock);
+                    return 0;
+                }
+            } else if (playback_adjust.refill_frames) splice_below = frames + PLAYBACK_USB_RESERVE;
         }
 #endif
         if (manual_refill &&
@@ -1830,9 +1865,31 @@ static void playback_bitrate_transport_stalled(void) {
         bitrate_game_requested == playback_game.requested)
         playback_bitrate_stalled(&playback_bitrate);
 }
+static void playback_bitrate_suspend(void) {
+    // The USB trim and the controller flush can land in different polls. Check
+    // the selected ACL once more before the accepted Suspend retires the grant.
+    if (manual_restart.phase != RESTART_SUSPEND || manual_restart.id || manual_restart.source != 1 ||
+        media_tracker.codec_ready_to_send != 1 || !media_tracker.codec_storage_count ||
+        (uint32_t)(manual_restart.since - media_tracker.send_wait_start) <= 20u ||
+        bitrate_input != 1 || bitrate_game_requested != playback_game.requested ||
+        !playback_encoder_scope_current() || !playback_bitrate_eligible()) return;
+    bt_hci_radio_diagnostics_t radio;
+    if (!bt_hci_radio_diagnostics(&radio) || radio.epoch != bitrate_radio_epoch || !radio.flush_events) return;
+    uint32_t now = btstack_run_loop_get_time_ms();
+    if (now - radio.last_flush_ms > now - media_tracker.send_wait_start) return;
+    playback_bitrate_stalled(&playback_bitrate);
+    playback_bitrate.restart_bound = playback_bitrate.urgent;
+}
+static bool playback_bitrate_restart_current(void) {
+    return !playback_bitrate.restart_bound ||
+        (!manual_restart.id && manual_restart.source == 1 && manual_restart.phase >= RESTART_START &&
+         manual_restart.phase <= RESTART_SUBMITTED && bitrate_game_requested == playback_game.requested &&
+         playback_restart_current());
+}
 static bool playback_bitrate_apply(a2dp_media_sending_context_t *context) {
     if (context->codec_storage_count || playback_bitrate.target == playback_bitrate.current ||
-        (playback_bitrate.frozen && !playback_bitrate.urgent) || playback_bitrate.fault || !playback_bitrate_eligible() ||
+        (playback_bitrate.frozen && !playback_bitrate.urgent) || playback_bitrate.fault ||
+        !playback_bitrate_restart_current() || !playback_bitrate_eligible() ||
         bitrate_discontinuities != playback_trace.stats[TRACE_ACTIVE_DROP] +
             playback_trace.stats[TRACE_ACTIVE_ZERO] + playback_trace.stats[TRACE_RECOVERIES]) return true;
     int result = playback_eld_rate_update(playback_bitrate.current, playback_bitrate.target);
@@ -1858,9 +1915,11 @@ static void playback_bitrate_poll(uint32_t now) {
         changed || !input || !aacp_audio_owned() || call_active || call_opened ||
         aacp_mic_requested() || aacp_mic_active() || mic_prepare_open || mic_recovery_pending ||
         playback_game.restore_failed || profile_pending || a2dp_connect_pending ||
-        (!known && playback_bitrate.urgent)) {
-        playback_bitrate.urgent = false; playback_bitrate.target = playback_bitrate.current;
+        (!known && playback_bitrate.urgent) || !playback_bitrate_restart_current()) {
+        playback_bitrate.urgent = playback_bitrate.restart_bound = false;
+        playback_bitrate.target = playback_bitrate.current;
     } else if (same_epoch && active && playback_pcm_warm() &&
+        (manual_restart.phase != RESTART_SUSPEND || manual_restart.id || manual_restart.source != 1) &&
         !playback_adjust_busy(&playback_adjust) && !playback_game.waiting_tx && !playback_game.waiting_report &&
         (playback_game.phase == GAME_OFF || playback_game.phase == GAME_CONFIRMED) &&
         radio.flush_events != playback_bitrate.last_flushes &&
@@ -1914,11 +1973,11 @@ static int fill_aac_audio_buffer(a2dp_media_sending_context_t *context) {
         context->max_media_payload_size - context->codec_storage_count < (int)minimum) return 0;
     btstack_assert(frames <= AUDIO_SLOT_MAX_SAMPLES);
     encoder_job.unit_started = time_us_32();
-    if (playback_work_metrics.usb_due_since_us && playback_work_metrics.usb_due_since_us==media_last_sent_us) {
+    if (context->usb_due) {
         ++playback_work_metrics.usb_due_jobs;
-        playback_work_metrics.usb_due_us+=encoder_job.unit_started-playback_work_metrics.usb_due_since_us;
+        playback_work_metrics.usb_due_us+=encoder_job.unit_started-media_last_sent_us;
+        context->usb_due=false;
     }
-    playback_work_metrics.usb_due_since_us=0;
     atomic_store_explicit(&usb_send_wake, false, memory_order_relaxed);
     critical_section_enter_blocking(&playback_pcm_lock);
     if (context->codec_storage_count && !playback_encoder_scope_current()) playback_encoder_discard(false);
@@ -2069,10 +2128,13 @@ static void playback_encoder_discard(bool current_job) {
     media_tracker.codec_storage_count = media_tracker.codec_num_frames = media_tracker.codec_ready_to_send = 0;
     media_tracker.send_wait_start = 0;
     packet_oldest_us = media_last_sent_us = 0;
+    media_tracker.sent_valid = media_tracker.usb_due = false;
     playback_continuity_reset(&output_continuity);
     playback_work_pending = true;
     ++encoder_job.cancelled;
-    PB_EVENT(TRACE_DROP, discarded * (encoder_job.samples / 2u), unsent_bytes);
+    // A USB track change can invalidate a pending idle packet. Its byte
+    // count is not PCM occupancy and this is not an ingress overrun.
+    PB_EVENT(TRACE_ENCODER_DISCARD, discarded * (encoder_job.samples / 2u), unsent_bytes);
 }
 
 static bool playback_encoder_packet_current(bool *warm) {
@@ -2238,6 +2300,127 @@ static bool playback_phone_recovery_poll(void) {
     return false;
 }
 
+static uint16_t playback_repair_channel(bool starting) {
+    if (!sc.local_stream_endpoint || sc.local_stream_endpoint->state != AVDTP_STREAM_ENDPOINT_STREAMING ||
+        playback_restart_source()!=1 || !bt_hci_selected_bond(cur_active_device) ||
+        playback_release_pending || !aacp_control_ready()) return 0;
+    if (starting) {
+        uint32_t program=atomic_load_explicit(&usb_program_stamp,memory_order_acquire);
+        if (!program || btstack_run_loop_get_time_ms()-(program-1u)>=150u ||
+            !playback_restart_endpoint_idle()) return 0;
+    }
+    return sc.local_stream_endpoint->l2cap_media_cid;
+}
+
+static void playback_repair_queue_snapshot(void);
+
+// One bounded attempt on the current normal USB stream. All PCM decisions
+// run on the Bluetooth worker with the PCM lock held. No control IO here.
+enum { REPAIR_IDLE, REPAIR_DRAIN, REPAIR_MEASURE, REPAIR_COOLDOWN };
+enum { REPAIR_TRIM, REPAIR_REMEASURE, REPAIR_COMPLETE, REPAIR_FALLBACK, REPAIR_CANCEL };
+typedef struct {
+    uint32_t since, session, ownership, mic, usb, epoch, rtp, zero_frames, tx;
+    uint16_t channel;
+    uint8_t phase;
+} playback_stream_repair_t;
+static playback_stream_repair_t stream_repair;
+
+static bool playback_repair_begin(uint32_t now, uint32_t us) {
+    a2dp_media_sending_context_t *c=&media_tracker;
+    const uint32_t keep=PLAYBACK_USB_RESERVE+2u*PLAYBACK_ELD_FRAME_SAMPLES;
+    if (!PLAYBACK_GAME_STEADY_PACING || stream_repair.phase || playback_restart_pending() ||
+        c->codec_ready_to_send!=1 || !c->codec_storage_count || c->codec_num_frames!=1 ||
+        c->samples_ready<=PLAYBACK_USB_DEBT_LIMIT || usb_recovery_drops>c->usb_trim_credit ||
+        now-c->send_wait_start<=20u || us-media_last_sent_us>=150000u || us-packet_oldest_us>=150000u ||
+        playback_pcm.used<=keep || !playback_usb_catchup_covered(playback_pcm.used,c->samples_ready) ||
+        playback_pcm.dropped_pending || playback_pcm.priming ||
+        !playback_usb_normal_scope() || !playback_usb_grant_has_receiver_margin() ||
+        !playback_eld_steady_route() || !playback_encoder_scope_current() ||
+        playback_game.low_sent || playback_game.failed || playback_game.repairing_receiver ||
+        playback_game.handoff || playback_adjust.failed) return false;
+#if AIRPODS_PIXEL_PACKET_PACING
+    if (us-playback_pcm.usb_last_ingress_us>4000u) return false;
+#endif
+    uint16_t channel=playback_repair_channel(true);
+    if (!channel) return false;
+    stream_repair=(playback_stream_repair_t){
+        .phase=REPAIR_DRAIN, .since=now, .session=aacp_control_session(),
+        .ownership=aacp_audio_ownership_epoch(), .mic=usb_mic_request_generation(),
+        .usb=usb_playback_revision, .epoch=encoder_job.epoch_at_prepare, .channel=channel,
+        .rtp=c->rtp_timestamp, .zero_frames=playback_metrics.pcm_underflows,
+    };
+    // Preserve the unsent AU, its grant and the encoder/filter history. An
+    // ingress trim has already been charged. Only debit the extra PCM here.
+    uint32_t trimmed=playback_pcm_rebase(&playback_pcm,keep,usb_recovery_drops);
+    playback_metrics.pcm_drops+=trimmed;
+    PB_ADD(TRACE_ACTIVE_DROP,trimmed);
+    PB_ADD(TRACE_DEBT_DROP,c->samples_ready-(keep-PLAYBACK_USB_RESERVE));
+    PB_EVENT(TRACE_USB_STREAM_REPAIR,REPAIR_TRIM,trimmed+usb_recovery_drops);
+    c->samples_ready=keep-PLAYBACK_USB_RESERVE;
+    c->time_audio_data_sent=now;
+    c->acc_num_missed_samples=0;
+    c->sample_debt=0;
+    c->usb_trim_credit-=(uint16_t)usb_recovery_drops;
+    usb_recovery_drops=0;
+    ++bitrate_pressure;
+    return true;
+}
+
+static void playback_repair_end(unsigned reason, uint32_t now) {
+    PB_EVENT(TRACE_USB_STREAM_REPAIR,reason,now-stream_repair.since);
+    stream_repair.phase=REPAIR_COOLDOWN;
+    stream_repair.since=now;
+}
+
+static void playback_repair_poll(uint32_t now, uint32_t epoch) {
+    playback_stream_repair_t *r=&stream_repair;
+    if (r->phase==REPAIR_COOLDOWN) {
+        if (now-r->since>=5000u || epoch!=r->epoch) r->phase=REPAIR_IDLE;
+        return;
+    }
+    if (epoch!=r->epoch || r->usb!=usb_playback_revision || r->session!=aacp_control_session() ||
+        r->ownership!=aacp_audio_ownership_epoch() || r->mic!=usb_mic_request_generation() ||
+        playback_game.requested || playback_restart_pending() || playback_idle_phase!=PLAYBACK_RUNNING ||
+        r->channel!=playback_repair_channel(false)) {
+        playback_repair_end(REPAIR_CANCEL,now);
+        return;
+    }
+    uint32_t elapsed=now-r->since;
+    if (playback_transport_stale || usb_recovery_drops || r->zero_frames!=playback_metrics.pcm_underflows ||
+        playback_game.failed || playback_game.restore_failed || playback_adjust.failed ||
+        time_us_32()-media_last_sent_us>=150000u || elapsed>=8000u) {
+        playback_transport_stale=true;
+        return;
+    }
+    if (r->phase==REPAIR_DRAIN) {
+        if (elapsed>=900u) {
+            playback_transport_stale=true;
+            return;
+        }
+        // A single returned slot can follow a discard. Require sustained
+        // accepted sends and a short queue before starting the strict refill.
+        if (media_tracker.rtp_timestamp-r->rtp < 5u*PLAYBACK_ELD_FRAME_SAMPLES ||
+            media_tracker.samples_ready>2u*PLAYBACK_ELD_FRAME_SAMPLES ||
+            playback_pcm.used>PLAYBACK_USB_RESERVE+3u*PLAYBACK_ELD_FRAME_SAMPLES ||
+            time_us_32()-media_last_sent_us>=10000u || playback_adjust_busy(&playback_adjust) ||
+            playback_game.waiting_tx || playback_game.waiting_report || playback_game.changed) return;
+        // Off on an already normal stream is a no-op. Mark its prior receipt
+        // invalid and use the same scoped 150 ms repair as a returning stream.
+        r->tx=aacp_receive_buffer_serial();
+        playback_game_remeasure_normal(&playback_game);
+        r->phase=REPAIR_MEASURE;
+        PB_EVENT(TRACE_USB_STREAM_REPAIR,REPAIR_REMEASURE,elapsed);
+    } else if (playback_game.receipt_obsolete || playback_game.report_retired) {
+        playback_transport_stale=true;
+    } else if (!playback_game.changed && !playback_game.repairing_receiver &&
+               !playback_game.waiting_tx && !playback_game.waiting_report &&
+               playback_game.target==150 && playback_game.phase==GAME_OFF &&
+               !playback_adjust_busy(&playback_adjust) && r->tx!=aacp_receive_buffer_serial() &&
+               aacp_receive_buffer_last()==150) {
+        playback_repair_end(REPAIR_COMPLETE,now);
+    }
+}
+
 static void playback_audio_work(uint32_t now) {
     if (playback_encoder_busy() || playback_restart_blocks_send()) return;
     static bool phone_overrun;
@@ -2247,10 +2430,16 @@ static void playback_audio_work(uint32_t now) {
     if(!external || context->samples_ready<acc_num_simples)phone_overrun=false;
     bool recover=false;
     bool grant_stalled=false;
+    // Validate the transport before taking the PCM lock, then fence a USB
+    // edge during that check with the encoder epoch below.
+    bool restart_primer=manual_restart.phase==RESTART_PRIMING && manual_restart.source==1 &&
+        context->samples_ready>PLAYBACK_USB_DEBT_LIMIT && playback_restart_current();
     critical_section_enter_blocking(&playback_pcm_lock);
+    uint32_t epoch = atomic_load_explicit(&encoder_job.epoch, memory_order_relaxed);
+    if (stream_repair.phase) playback_repair_poll(now,epoch);
     bool small_usb_trim=usb_recovery_drops && usb_recovery_drops<=context->usb_trim_credit &&
         is_usb_streaming && !external && cur_codec==4 && playback_pcm.primed_on_wire &&
-        !playback_transport_stale && context->codec_ready_to_send!=2 && media_last_sent_us &&
+        !playback_transport_stale && context->codec_ready_to_send!=2 && context->sent_valid &&
         time_us_32()-media_last_sent_us<40000u;
     if (small_usb_trim && playback_adjust.automatic_refill && playback_adjust.target==150)
         playback_adjust_cancel_stream(context,now,playback_adjust_interval(&playback_adjust));
@@ -2258,12 +2447,12 @@ static void playback_audio_work(uint32_t now) {
     if(limit<PLAYBACK_USB_DEBT_LIMIT)limit=PLAYBACK_USB_DEBT_LIMIT;
     limit=limit*10u/playback_adjust_interval(&playback_adjust);
     bool normal_burst=context->samples_ready>limit && (playback_usb_normal_headroom() ||
-        (!usb_recovery_drops && playback_usb_finish_pending_grant() &&
+        (!usb_recovery_drops && playback_usb_finish_pending_grant(false) &&
          playback_usb_catchup_covered(playback_pcm.used, context->samples_ready)));
     // Let a progressing sender encode the actual PCM its USB high-water mark retained.
     if (context->samples_ready>limit && is_usb_streaming && !external && cur_codec==4 &&
         playback_pcm.primed_on_wire && !playback_adjust_busy(&playback_adjust) &&
-        playback_pcm.used>=context->samples_ready && media_last_sent_us &&
+        playback_pcm.used>=context->samples_ready && context->sent_valid &&
         (time_us_32()-media_last_sent_us<60000u || normal_burst)) {
         limit+=PLAYBACK_ELD_FRAME_SAMPLES;
         if (context->samples_ready > limit && (normal_burst || playback_usb_duplex_headroom()))
@@ -2284,20 +2473,59 @@ static void playback_audio_work(uint32_t now) {
             PB_EVENT(TRACE_RECOVERY,skipped,context->samples_ready);
         }
     }
-    uint32_t epoch = atomic_load_explicit(&encoder_job.epoch, memory_order_relaxed);
-    static uint32_t normal_epoch, normal_since;
+    static uint32_t normal_epoch, normal_since, normal_session, normal_owner, normal_buffer, last_grant;
     static bool normal_draining;
+    static unsigned drain_grants;
     if (normal_epoch != epoch || context->samples_ready <= PLAYBACK_USB_DEBT_LIMIT)
         normal_draining = false;
     if (normal_burst && context->samples_ready > limit && (!usb_recovery_drops || small_usb_trim)) {
-        uint32_t catchup = playback_usb_normal_catchup_limit();
+        uint32_t catchup = playback_usb_normal_catchup_limit(context->samples_ready,false);
         if (catchup && !normal_draining && context->samples_ready <= limit + PLAYBACK_ELD_FRAME_SAMPLES) {
             normal_draining = true;
             normal_epoch = epoch;
             normal_since = now;
+            normal_session = aacp_control_session();
+            normal_owner = aacp_audio_ownership_epoch();
+            normal_buffer = playback_game.sent_since;
+            drain_grants = 0;
         }
-        // A new grant alone cannot renew this window. First repay the backlog.
-        if (catchup && normal_draining && now - normal_since < 40u) limit = catchup;
+        uint32_t elapsed = now - normal_since;
+        if (catchup && normal_draining && elapsed < 40u) limit = catchup;
+        else if (catchup && normal_draining && elapsed < 80u && !usb_recovery_drops &&
+                 aacp_control_ready() && normal_session == game_session && normal_session == aacp_control_session() &&
+                 normal_owner == aacp_audio_ownership_epoch() && normal_buffer == playback_game.sent_since &&
+                 !playback_restart_pending() && playback_encoder_scope_current() && playback_eld_steady_route() &&
+                 !playback_game.report_retired && !playback_game.receipt_obsolete &&
+                 playback_game_plausible_delay(&playback_game,reported_delay)) {
+            // Only a fresh acceptance can earn an encode. Its can-send callback
+            // may run after this poll releases the Bluetooth lock. Keep that
+            // packet within the same 10 ms deadline, without earning another.
+            uint32_t age = time_us_32() - media_last_sent_us;
+            bool accepted = !context->codec_ready_to_send && !context->codec_storage_count &&
+                age < 2000u && (!drain_grants ||
+                (media_last_sent_us != last_grant && media_last_sent_us - last_grant < 10000u));
+            bool pending = drain_grants && media_last_sent_us == last_grant && age < 10000u &&
+                context->codec_ready_to_send == 1 && context->codec_storage_count && context->codec_num_frames == 1;
+            uint32_t tick_age = now - context->time_audio_data_sent;
+            uint32_t due = context->samples_ready + tick_age * 48u;
+            // The queued packet has spent its PCM but is still owed to the receiver.
+            uint32_t margin = (pending ? 2u : 1u) * PLAYBACK_ELD_FRAME_SAMPLES;
+            // After 60 ms, finish only a shrinking backlog within half an AU
+            // of the ordinary limit. Include grants earned since 40 ms in
+            // the four-grant budget. Rechecking a pending packet costs none.
+            bool finishing = drain_grants && (pending || drain_grants < 4u) &&
+                due <= limit + PLAYBACK_ELD_FRAME_SAMPLES / 2u;
+            if ((elapsed < 60u || finishing) && (accepted || pending) && tick_age <= 20u &&
+                playback_usb_catchup_covered(playback_pcm.used,due) &&
+                reported_delay * 48u >= (due + margin) * 10u) {
+                if (accepted) {
+                    if (elapsed >= 60u) PB_EVENT(TRACE_USB_DRAIN_FINISH,elapsed,media_last_sent_us-last_grant);
+                    ++drain_grants;
+                }
+                last_grant = media_last_sent_us;
+                limit = catchup;
+            }
+        }
     }
     // The FIFO already discarded the excess. Keep the RTP timeline if the sender
     // is advancing and the retained PCM can repay all the outstanding deadlines.
@@ -2354,13 +2582,37 @@ static void playback_audio_work(uint32_t now) {
             limit = context->samples_ready;
         }
     }
+    if (restart_primer && manual_restart.encoder_epoch==epoch && !playback_pcm.primed_on_wire &&
+        is_usb_streaming && !external && !usb_recovery_drops && context->samples_ready>limit &&
+        context->codec_ready_to_send!=2 && playback_encoder_scope_current() && playback_eld_steady_route() &&
+        !playback_game.requested && !playback_game.changed && !playback_game.low_sent &&
+        playback_game.target==150 && aacp_receive_buffer_last()==150) {
+        // A second restart cannot start during priming. Bound the outstanding
+        // silence to 60 ms without throwing away every owed primer deadline.
+        PB_ADD(TRACE_DEBT_DROP,context->samples_ready-limit);
+        context->samples_ready=limit;
+    }
     if(is_usb_streaming && !external &&
        (usb_recovery_drops || context->samples_ready>limit || playback_transport_stale)) {
         uint32_t decision_us=time_us_32();
         bool queued=context->codec_storage_count!=0;
+        if (playback_repair_begin(now,decision_us)) {
+            normal_draining=false;
+            critical_section_exit(&playback_pcm_lock);
+            playback_repair_queue_snapshot();
+            return;
+        }
+        bool interrupted_refill=stream_repair.phase==REPAIR_MEASURE && !playback_game.changed &&
+            !playback_game.waiting_tx && !playback_game.waiting_report;
+        if (stream_repair.phase==REPAIR_DRAIN || stream_repair.phase==REPAIR_MEASURE)
+            playback_repair_end(REPAIR_FALLBACK,now);
+        if (normal_burst && normal_draining && context->samples_ready>limit && !usb_recovery_drops)
+            PB_EVENT(TRACE_USB_DRAIN_STOP,now-normal_since,
+                drain_grants ? media_last_sent_us-last_grant : UINT32_MAX);
         // A debt restart can beat both the send callback and the 200 ms timeout.
-        // Measure the pending grant here, before waiting for a Suspend reply.
-        if (cur_codec==4 && queued && context->codec_ready_to_send==1) {
+        // An existing restart won't cancel this packet again. It can still
+        // receive its original grant, which already accounts for the wait.
+        if (cur_codec==4 && queued && context->codec_ready_to_send==1 && !playback_restart_pending()) {
             uint32_t wait_ms=btstack_run_loop_get_time_ms()-context->send_wait_start;
             uint32_t budget_ms=playback_game_transport_budget_ms(&playback_game);
             PB_EVENT(TRACE_USB_CANCELLED_GRANT,wait_ms,budget_ms);
@@ -2374,7 +2626,7 @@ static void playback_audio_work(uint32_t now) {
             .us=decision_us,
             .pcm=playback_trace_frames(playback_pcm.used), .debt=playback_trace_frames(context->samples_ready),
             .lost=playback_trace_frames(usb_recovery_drops), .credit=context->usb_trim_credit,
-            .submit_age_ms=media_last_sent_us ? playback_trace_age_ms(decision_us,media_last_sent_us) : UINT8_MAX,
+            .submit_age_ms=context->sent_valid ? playback_trace_age_ms(decision_us,media_last_sent_us) : UINT8_MAX,
             .packet_age_ms=queued ? playback_trace_age_ms(decision_us,packet_oldest_us) : UINT8_MAX,
             .packet_state=queued ? (uint8_t)(1u+context->codec_ready_to_send) : 0,
             .game=(uint8_t)(playback_game.phase | (playback_game.requested ? 0x40u : 0) |
@@ -2409,6 +2661,9 @@ static void playback_audio_work(uint32_t now) {
             } else playback_game.failed=true;
         }
         playback_adjust_cancel(&playback_adjust);
+        // A positive receipt on the old stream does not cover a failed
+        // refill. Start must remeasure even if Windows kept USB open.
+        if (interrupted_refill) playback_game_remeasure_normal(&playback_game);
         recover=true;
     } else if(external && (!phone_active || call_active) && context->samples_ready>limit) {
         uint32_t excess=context->samples_ready-limit;
@@ -2447,6 +2702,26 @@ bool dongle_playback_take_usb_send_wake(void) {
         atomic_exchange_explicit(&usb_send_wake, false, memory_order_acquire);
 }
 
+bool dongle_playback_usb_grant_due(uint32_t lock_started_us) {
+    // Only the pass that crossed the deadline may service a queued grant.
+    // Never wait for a future event or give a refused packet another try.
+    if (media_tracker.samples_ready <= PLAYBACK_USB_DEBT_LIMIT ||
+        media_tracker.codec_ready_to_send != 1 || media_tracker.codec_num_frames != 1 ||
+        !media_tracker.codec_storage_count || lock_started_us - media_last_sent_us >= PLAYBACK_USB_GRANT_US)
+        return false;
+    uint32_t now = time_us_32();
+    if (now - media_last_sent_us < PLAYBACK_USB_GRANT_US ||
+        now - packet_oldest_us >= PLAYBACK_USB_GRANT_US || playback_restart_pending() ||
+        !aacp_control_ready() || !playback_eld_steady_route()) return false;
+    critical_section_enter_blocking(&playback_pcm_lock);
+    bool due = !usb_recovery_drops && !playback_game.low_sent && playback_encoder_scope_current() &&
+        playback_usb_normal_scope() && playback_usb_grant_has_receiver_margin() &&
+        playback_usb_catchup_covered(playback_pcm.used, media_tracker.samples_ready);
+    critical_section_exit(&playback_pcm_lock);
+    if (due) PB_EVENT(TRACE_USB_GRANT_POLL,now-media_last_sent_us,now-packet_oldest_us);
+    return due;
+}
+
 bool dongle_playback_usb_duplex_due(void) {
     return cur_codec == 4 && is_usb_streaming && media_tracker.streaming &&
         !phone_opened && !phone_active && !call_opened && !call_active &&
@@ -2455,7 +2730,7 @@ bool dongle_playback_usb_duplex_due(void) {
 }
 
 void dongle_playback_encode_due(void) {
-    if (!playback_work_metrics.usb_due_since_us || playback_work_metrics.usb_due_since_us != media_last_sent_us ||
+    if (!media_tracker.usb_due ||
         media_tracker.samples_ready < PLAYBACK_ELD_FRAME_SAMPLES || media_tracker.codec_ready_to_send ||
         media_tracker.codec_storage_count || cur_codec != 4 || !is_usb_streaming || !usb_mic_requested() ||
         phone_opened || phone_active || call_opened || call_active || !aacp_audio_owned() ||
@@ -2711,6 +2986,7 @@ static bool a2dp_demo_timer_start(a2dp_media_sending_context_t * context){
     context->streaming = 1;
     playback_usb_verify_started(context);
     media_last_sent_us=packet_oldest_us=0;
+    context->sent_valid=context->usb_due=false;
     context->usb_trim_credit=0;
     btstack_run_loop_remove_timer(&context->audio_timer);
     btstack_run_loop_set_timer_handler(&context->audio_timer, avdtp_audio_timeout_handler);
@@ -2931,7 +3207,7 @@ uint32_t dongle_playback_return_signal(const uint8_t peer[6], uint32_t now) {
 }
 
 void dongle_playback_ownership_changed(bool owned) {
-    playback_work_metrics.usb_due_since_us=0;
+    media_tracker.usb_due=false;
     if (owned) {
         usb_media_cancel_pause();
         // A passive media transport may already be open while control was resolved.
@@ -3395,7 +3671,9 @@ static void playback_restart_begin(uint32_t id, uint8_t source, uint32_t now, bo
     manual_restart.reconciling = false;
     manual_restart.since = now;
     manual_restart.prepare_relay_game = false;
+    manual_restart.start_observation = 0;
     manual_restart.phase = RESTART_SUSPEND;
+    if (!id && source == 1) PB_EVENT(TRACE_USB_RECOVERY_STAGE, USB_RECOVERY_BEGIN, 0);
     if (retry) playback_restart_prepare_start();
     manual_restart.awaiting = retry ? 0 : AVDTP_SI_SUSPEND;
     if (!playback_restart_current() || (!retry && avdtp_source_suspend(manual_restart.cid, manual_restart.seid) != ERROR_CODE_SUCCESS)) {
@@ -3404,10 +3682,17 @@ static void playback_restart_begin(uint32_t id, uint8_t source, uint32_t now, bo
     }
 }
 
+static void playback_repair_queue_snapshot(void) {
+    uint32_t slots, age_ms;
+    if (bt_hci_playback_queue(&slots, &age_ms)) PB_EVENT(TRACE_USB_RADIO_QUEUE, slots, age_ms);
+}
+
 static bool playback_restart_automatic(void) {
     if (playback_restart_source() != 1 || !playback_restart_endpoint_idle() ||
         sc.local_stream_endpoint->state != AVDTP_STREAM_ENDPOINT_STREAMING || !handleAAC)
         return false;
+    // Sample BTstack before Suspend can take a slot or the shared transmit buffer.
+    playback_repair_queue_snapshot();
     // Zero identifies an internal restart and is never a host request ID.
     playback_restart_begin(0, 1, btstack_run_loop_get_time_ms(), false);
     return true;
@@ -3422,7 +3707,13 @@ static void playback_restart_validate(uint32_t now) {
     else if (now - manual_restart.since >= deadline) manual_restart.phase = RESTART_UNCONFIRMED;
 }
 
+static void playback_restart_stage(unsigned stage) {
+    if (!manual_restart.id && manual_restart.source == 1)
+        PB_EVENT(TRACE_USB_RECOVERY_STAGE,stage,btstack_run_loop_get_time_ms()-manual_restart.since);
+}
+
 static void playback_restart_start_sender(void) {
+    playback_restart_stage(USB_RECOVERY_STARTED);
     playback_idle_phase = PLAYBACK_STARTING;
     manual_restart.phase = RESTART_PRIMING;
     ++manual_restart.encoder_epoch;
@@ -3542,6 +3833,8 @@ static bool playback_restart_poll(uint32_t now) {
             if (playback_game.changed ? playback_game.phase!=GAME_CONFIRMED :
                 (playback_game.requested && !playback_game.failed)) return true;
         }
+        if (sc.local_stream_endpoint->state == AVDTP_STREAM_ENDPOINT_OPENED)
+            playback_restart_stage(USB_RECOVERY_RESET);
         // A late local Start can have reopened BTstack after our deadline. Its encoder was already reset.
         if (manual_restart.retry && sc.local_stream_endpoint->state == AVDTP_STREAM_ENDPOINT_STREAMING && handleAAC)
             playback_restart_start_sender();
@@ -3550,10 +3843,28 @@ static bool playback_restart_poll(uint32_t now) {
         else if (!playback_restart_current()) manual_restart.phase = RESTART_CANCELLED;
         else {
             manual_restart.awaiting = AVDTP_SI_START;
+            playback_restart_stage(USB_RECOVERY_START_REQUEST);
             if (playback_request_start() != ERROR_CODE_SUCCESS) {
                 manual_restart.awaiting = 0;
                 manual_restart.phase = RESTART_UNCONFIRMED;
             }
+        }
+    }
+    // BTstack clears start_stream when the signaling channel gets its grant.
+    // An unreserved buffer is an upper bound on the local write. A fast
+    // ACCEPT can beat either observation. Never hold the sender to sample it.
+    if (manual_restart.phase == RESTART_START && !manual_restart.id && manual_restart.source == 1 &&
+        manual_restart.awaiting == AVDTP_SI_START && !manual_restart.peer_signal &&
+        manual_restart.start_observation < 2 && sc.local_stream_endpoint &&
+        !sc.local_stream_endpoint->start_stream &&
+        sc.local_stream_endpoint->initiator_config_state == AVDTP_INITIATOR_W4_ANSWER) {
+        if (!manual_restart.start_observation) {
+            playback_restart_stage(USB_RECOVERY_START_DISPATCH);
+            manual_restart.start_observation = 1;
+        }
+        if (!hci_is_packet_buffer_reserved()) {
+            playback_restart_stage(USB_RECOVERY_BUFFER_FREE);
+            manual_restart.start_observation = 2;
         }
     }
     if (!manual_restart.id && manual_restart.phase == RESTART_UNCONFIRMED) {
@@ -3570,8 +3881,10 @@ static bool playback_restart_poll(uint32_t now) {
 
 static void playback_restart_program_sent(bool warm) {
     playback_restart_validate(btstack_run_loop_get_time_ms());
-    if (manual_restart.phase == RESTART_PRIMING && warm && manual_restart.program)
+    if (manual_restart.phase == RESTART_PRIMING && warm && manual_restart.program) {
+        playback_restart_stage(USB_RECOVERY_PROGRAM);
         manual_restart.phase = RESTART_SUBMITTED;
+    }
 }
 
 static bool playback_restart_signal(uint8_t signal, bool local, bool accepted) {
@@ -3613,7 +3926,9 @@ static bool playback_restart_signal(uint8_t signal, bool local, bool accepted) {
         return true;
     }
     if (signal == AVDTP_SI_SUSPEND) {
+        if (manual_restart.phase == RESTART_SUSPEND) playback_restart_stage(USB_RECOVERY_SUSPENDED);
         bool peer_paused = playback_peer_suspended;
+        playback_bitrate_suspend();
         playback_game_suspended();
         bt_hci_priority_transition(PRIORITY_SUSPEND);
         a2dp_demo_timer_stop(&media_tracker);
@@ -4200,8 +4515,25 @@ uint8_t dongle_playback_configure(uint8_t codec, uint8_t rate_mode, uint32_t bit
     return DONGLE_ACCEPTED;
 }
 
-void dongle_playback_mic_request_changed(void) {
+static void playback_encoder_mic_changed(void) {
+    // A mic edge retires timing history, but a warm USB packet waiting
+    // for a grant has already consumed its samples. Carry only that packet
+    // across this edge. Never refresh an epoch invalidated by a source change.
+    critical_section_enter_blocking(&playback_pcm_lock);
+    bool keep = cur_codec == 4 && encoder_job.input == 1u && !phone_opened && !call_opened &&
+        playback_idle_phase == PLAYBACK_RUNNING && !playback_restart_pending() &&
+        !playback_transport_stale && !playback_adjust_busy(&playback_adjust) &&
+        playback_pcm.primed_on_wire && !playback_encoder_busy() && media_tracker.codec_storage_count &&
+        (media_tracker.codec_ready_to_send == 1 || media_tracker.codec_ready_to_send == 2) &&
+        time_us_32() - packet_oldest_us < playback_game_transport_budget_ms(&playback_game) * 1000u &&
+        playback_encoder_scope_current();
     playback_encoder_invalidate();
+    if (keep) ++encoder_job.epoch_at_prepare;
+    critical_section_exit(&playback_pcm_lock);
+}
+
+void dongle_playback_mic_request_changed(void) {
+    playback_encoder_mic_changed();
     mic_prepare_open=false;
 }
 bool dongle_playback_mic_ready(void) {
@@ -4628,6 +4960,9 @@ void dongle_playback_poll(void) {
         playback_game.phase=GAME_RESTORING;
     }
     bool was_queued=playback_game.waiting_tx;
+    // Capture and release need a normal write as soon as the control
+    // queue frees up, even in the final frame before the original timeout.
+    if (mic_prepare_open || playback_release_pending) playback_game.restore_retry_after=0;
     uint16_t target=repairing_stream ? 0 :
         playback_game_step(&playback_game,available,playback_game_eligible(),active,now,fresh,game_buffer_ms);
     // Timeout or a policy change can retire the wait before a send grant.
@@ -4640,7 +4975,7 @@ void dongle_playback_poll(void) {
         !aacp_mic_uplink_active() && !playback_game.changed &&
         !playback_game.waiting_tx && !playback_game.waiting_report && !playback_game.restore_failed &&
         (aacp_receive_buffer_serial()==mic_prepare_serial || aacp_receive_buffer_last()!=150)) target=150;
-    if (target && !claiming) {
+    if (playback_game_can_queue(&playback_game,target,now) && !claiming) {
         if (!repair) {
             if (!live) playback_continuity_reset(&output_continuity);
             playback_adjust_cancel_stream(&media_tracker,now,playback_adjust_interval(&playback_adjust));

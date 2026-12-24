@@ -27,7 +27,7 @@ typedef struct {
  uint16_t avrcp_cid,l2cap_signaling_cid,notifications_enabled,notifications_supported_by_target;
  uint16_t controller_initial_status_reported,controller_notifications_to_register,controller_notifications_to_deregister;
  uint8_t transaction_id,transaction_id_counter,controller_last_confirmed_transaction_id,remote_capabilities_state;
- bool controller_notifications_supported_by_target_suppress_emit_result;
+ bool controller_notifications_supported_by_target_suppress_emit_result,wait_to_send;
  uint8_t state,command_opcode,command_type,subunit_type,subunit_id,pdu_id,operation_id;
  uint8_t message_body[16],*data;
  uint16_t data_len,data_offset,controller_element_attributes;
@@ -73,7 +73,9 @@ static void avrcp_controller_emit_notification_complete(avrcp_connection_t *c,ui
  if(status){assert(event==13 && !enabled);++failed_events;}
 }
 #define AVRCP_CAPABILITY_ID_EVENT 3
+#define btstack_assert assert
 #include "volume_sdk.inc"
+#include "../src/btstack/volume_registration.h"
 #define VOLUME_MASK ((uint16_t)(1u<<13))
 #define OTHER_MASK ((uint16_t)((1u<<1)|(1u<<3)|(1u<<7)))
 static void reset(void){
@@ -164,6 +166,77 @@ static void send_failure_and_wrap(void){
  assert(emitted==82);
  assert(!avrcp_controller_volume_event_generation(8));
 }
+static void recover_volume_registration(void){
+ for(unsigned failed_send=0;failed_send<2;failed_send++)for(unsigned sync=0;sync<2;sync++){
+  reset();immediate=false;
+  volume_registration_t watch={0};
+  uint32_t first=register_volume();
+  uint8_t label=connection.controller_volume_label;
+  notify(label,15,71);notify(label,13,79);
+  assert(requests==1 && emitted==2);
+  send_status=failed_send ? 0x0c : 0;
+  avrcp_controller_handle_can_send_now(&connection);
+  assert(connection.controller_volume_generation==first+1 && wire_sends==2);
+  label=connection.controller_volume_label;
+  send_status=0;immediate=sync;
+  uint32_t t=UINT32_MAX-100u;
+  connection.state=AVCTP_W2_RECEIVE_RESPONSE;
+  volume_registration_poll(&watch,&connection,t);
+  assert(requests==1);
+  connection.state=AVCTP_CONNECTION_OPENED;
+  if(!failed_send){
+   volume_registration_poll(&watch,&connection,t+249u);
+   assert(requests==1 && connection.controller_volume_active);
+  }
+  volume_registration_poll(&watch,&connection,t+250u);
+  assert(requests==2 && wire_sends==2+sync);
+  notify(label,15,71);assert(emitted==2); // Stale, even before a delayed replacement grant.
+  if(!sync)avrcp_controller_handle_can_send_now(&connection);
+  assert(wire_sends==3 && connection.controller_volume_generation==first+2);
+  assert(connection.controller_volume_label!=label && wire[13]==13);
+  notify(label,15,71);assert(emitted==2);
+  volume_registration_poll(&watch,&connection,t+5000u);
+  assert(wire_sends==3 && requests==2);
+  label=connection.controller_volume_label;
+  notify(label,15,79);assert(emitted==3 && last_event[6]==79);
+  volume_registration_poll(&watch,&connection,t+5300u);
+  assert(wire_sends==3 && requests==2);
+  // An independent later change gets its own single retry.
+  immediate=true;send_status=0x0c;
+  notify(label,13,87);assert(emitted==4 && wire_sends==4);
+  volume_registration_poll(&watch,&connection,t+5400u);
+  volume_registration_poll(&watch,&connection,t+6400u);
+  assert(wire_sends==5 && requests==4);
+ }
+ reset();immediate=true;
+ volume_registration_t watch={0};
+ register_volume();volume_registration_poll(&watch,&connection,0);
+ reject(connection.controller_volume_label);
+ volume_registration_poll(&watch,&connection,1000);
+ assert(failed_events==1 && wire_sends==1 && !requests);
+}
+static void expired_registration_label_is_not_reused(void){
+ // A slider can consume the other 14 labels while a reading is pending.
+ // Even with a delayed grant the replacement must not accept the old reply.
+ for(unsigned sync=0;sync<2;++sync)for(unsigned start=0;start<15;++start){
+  reset();immediate=sync;
+  volume_registration_t watch={0};
+  connection.transaction_id_counter=start;
+  register_volume();
+  uint8_t old=connection.controller_volume_label;
+  volume_registration_poll(&watch,&connection,0);
+  for(unsigned i=0;i<14;++i)(void)avrcp_controller_get_next_transaction_label(&connection);
+  assert(avrcp_controller_calc_next_transaction_label(connection.transaction_id_counter)==old);
+  volume_registration_poll(&watch,&connection,250);
+  if(!sync)avrcp_controller_handle_can_send_now(&connection);
+  assert(wire_sends==2 && connection.controller_volume_active);
+  notify(old,15,127);
+  assert(!emitted && !connection.controller_volume_interim);
+  reject(old);assert(!failed_events && connection.controller_volume_active);
+  notify(connection.controller_volume_label,15,23);
+  assert(emitted==1 && last_event[6]==23 && received_epoch==2);
+ }
+}
 static void unrelated_notifications(void){
  reset();uint8_t payload[]={1,0};
  connection.controller_last_confirmed_transaction_id=9;
@@ -211,5 +284,7 @@ static void volume_send_grant(void){
 int main(void){
  volume_send_grant();
  native_registration_flow();status_only_rejection();send_failure_and_wrap();unrelated_notifications();
+ recover_volume_registration();
+ expired_registration_label_is_not_reused();
  puts("Pinned AVRCP SDK: immediate and delayed SET grants, notification registration, fresh INTERIM, rejection, stale labels, send failure and wrap passed");
 }

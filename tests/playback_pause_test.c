@@ -248,10 +248,16 @@ static void resume_discards_unsent_idle_audio_without_rewinding_wire_counters(vo
     uint16_t sequence_before = aaceld_frame_sequence;
     uint32_t timestamp_before = media_tracker.rtp_timestamp;
     uint32_t encoded_before = encoder_job.cancelled;
+    uint32_t pending_bytes = media_tracker.codec_storage_count;
+    uint32_t pending_frames = media_tracker.codec_num_frames * 480u;
     set_usb_streaming(true);
     assert(aaceld_frame_sequence == sequence_before && media_tracker.rtp_timestamp == timestamp_before);
     assert(!playback_encoder_packet_current(NULL));
     assert(encoder_job.cancelled == encoded_before + 1);
+    playback_trace_event_t discard = playback_trace.events[
+        (playback_trace.head + PLAYBACK_TRACE_EVENTS - 1) % PLAYBACK_TRACE_EVENTS];
+    assert(discard.kind == TRACE_ENCODER_DISCARD && discard.a == pending_frames && discard.b == pending_bytes);
+    assert(!playback_trace.stats[TRACE_ACTIVE_DROP]);
     assert(!media_tracker.codec_storage_count && !media_tracker.codec_num_frames && !media_tracker.codec_ready_to_send);
     assert(aaceld_frame_sequence == sequence_before && media_tracker.rtp_timestamp == timestamp_before);
     defer_submission = false;
@@ -452,6 +458,99 @@ static void sbc_discards_unsent_audio_on_usb_reopen(void) {
     }
 }
 
+static void mic_edge_keeps_current_usb_audio(void) {
+    for (unsigned closing = 0; closing <= 1; ++closing) {
+        for (unsigned retry = 0; retry <= 1; ++retry) {
+            pause_fixture();
+            playback_game = (playback_game_t){.target = 150, .phase = GAME_OFF};
+            receiver_buffer_ms = 150;
+            mic_usb_receiving = closing;
+            // Replace the silent prefill with 20 ms of numbered stereo input.
+            assert(playback_pcm_reset(&playback_pcm, audio_slot_capacity(), false));
+            playback_pcm.primed_on_wire = true;
+            int previous = 0;
+            for (int ms = -19; ms <= 120; ++ms) {
+                int16_t samples[96];
+                for (int i = 0; i < 48; ++i) {
+                    samples[i*2] = (int16_t)((ms + 19)*48 + i + 1);
+                    samples[i*2+1] = -samples[i*2];
+                }
+                audio_slot_push_samples(samples, 48);
+                if (ms <= 0) continue;
+                now = ms;
+                if (now == 110) {
+                    defer_submission = !retry;
+                    send_failures = retry;
+                }
+                if (now == 111) {
+                    assert(media_tracker.codec_ready_to_send == 1 + retry);
+                    defer_submission = true;
+                    mic_usb_receiving = !closing;
+                    mic_stopping = closing;
+                    dongle_playback_mic_request_changed();
+                }
+                if (now == 112) defer_submission = false;
+                pause_worker();
+                if (now == 100) previous = encoder_pcm.q31[958] >> 16;
+                if (now == 112) {
+                    assert(packet_count == 11 && packets[10].ms == 112);
+                    assert(previous > 0 && (encoder_pcm.q31[0] >> 16) == previous + 1);
+                }
+            }
+            assert(!encoder_job.cancelled && !playback_metrics.pcm_underflows);
+            assert(packet_count == 12 && encode_calls == 12 && emitted == 12 * 480);
+            assert(playback_metrics.send_failures == retry);
+        }
+    }
+
+    // Neither a stale source nor a packet outside its live budget can be revived.
+    for (unsigned stale = 0; stale < 5; ++stale) {
+        pause_fixture();
+        defer_submission = true;
+        pause_run_until(10);
+        assert(send_requested && media_tracker.codec_ready_to_send == 1);
+        switch (stale) {
+            case 0: ++usb_playback_revision; break;
+            case 1: ++control_session; break;
+            case 2: playback_encoder_invalidate(); break;
+            case 3: audio_owned = false; break;
+            case 4: now += playback_game_transport_budget_ms(&playback_game); break;
+        }
+        mic_usb_receiving = true;
+        dongle_playback_mic_request_changed();
+        send_requested = false;
+        a2dp_demo_send_media_packet();
+        assert(!packet_count && encoder_job.cancelled == 1);
+    }
+}
+
+static void quiet_mic_restore_retires_trimmed_primer_debt(void) {
+    for (unsigned state = 0; state < 3; ++state) {
+        pause_fixture();
+        playback_game = (playback_game_t){.target = 150, .phase = GAME_OFF};
+        receiver_buffer_ms = 150;
+        assert(playback_pcm_reset(&playback_pcm, audio_slot_capacity(), true));
+        mic_restoring = state == 0;
+        mic_stopping = state == 1;
+        mic_usb_receiving = state == 2;
+        pause_run_until(99);
+        assert(packet_count == 9 && !playback_pcm.primed_on_wire);
+        defer_submission = true;
+        pause_run_until(139);
+        defer_submission = false;
+        pause_run_until(140);
+        assert(packet_count == 10 && playback_pcm.primed_on_wire);
+        if (!mic_restoring) {
+            assert(media_tracker.samples_ready > 480); // Active or still draining.
+            continue;
+        }
+        assert(media_tracker.samples_ready == 480);
+        pause_run_until(210);
+        assert(playback_pcm.used >= PLAYBACK_USB_RESERVE && !playback_metrics.pcm_underflows);
+        assert(!playback_trace.stats[TRACE_ACTIVE_ZERO] && !playback_metrics.recoveries);
+    }
+}
+
 static void guarded_continuity_handles_microsecond_wrap(void) {
     playback_continuity_t state = {0};
     uint32_t sent = UINT32_MAX - 40000u;
@@ -475,6 +574,8 @@ int main(void) {
     warm_usb_reopen_keeps_the_onset();
 #endif
     submit_result_belongs_to_the_original_packet();
+    mic_edge_keeps_current_usb_audio();
+    quiet_mic_restore_retires_trimmed_primer_debt();
     guarded_continuity_handles_microsecond_wrap();
     resume_discards_unsent_idle_audio_without_rewinding_wire_counters();
     low_target_receipts_keep_usb_idle_and_relay_packet_cadence();

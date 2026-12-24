@@ -82,7 +82,8 @@ bool aacp_mic_update_owner(bool fresh_usb_request) {
 }
 
 static bool mic_owner_current(aacp_mic_owner_t owner) {
-    if (owner != atomic_load_explicit(&mic_owner, memory_order_acquire) || !aacp_audio_owned()) return false;
+    if (owner == AACP_MIC_NONE || owner != atomic_load_explicit(&mic_owner, memory_order_acquire) ||
+        !aacp_audio_owned()) return false;
     // Close/reopen can keep USB selected while the old uplink is still feeding the decoder.
     if (owner == AACP_MIC_USB)
         return usb_mic_requested() && usb_mic_request_generation() == atomic_load_explicit(&mic_usb_request, memory_order_relaxed);
@@ -382,6 +383,7 @@ static void aacp_mic_teardown(void) {
     atomic_store_explicit(&mic_usb_progress_ms, 0, memory_order_release);
     aacp_mic_running = false;
     aacp_mic_preparing = false;
+    aacp_mic_start_waiting_for_reset = false;
     aacp_mic_playback_waiting=false;
     aacp_mic_gap_reset = false;
     btstack_run_loop_remove_timer(&aacp_mic_stats_timer);
@@ -1376,16 +1378,37 @@ static bool aacp_mic_start_queued(void) {
     return false;
 }
 
-// USB close cancels queued STARTs too, including watchdog restarts.
-static void aacp_drop_mic_commands(void) {
-    aacp_mic_start_waiting_for_reset = false;
+// Remove only the obsolete command, preserving the order and deadline of the rest.
+static bool aacp_cancel_mic_command(const uint8_t *command) {
+    if (command == aacp_mic_start_bytes) aacp_mic_start_waiting_for_reset = false;
+    bool stop_queued = false;
     uint8_t kept = 0;
     for (unsigned i = 0; i < aacp_tx_count; ++i) {
         aacp_pkt_t p = aacp_tx_get((aacp_tx_head + i) % AACP_TX_QUEUE_LEN);
-        if (p.data == aacp_mic_start_bytes || p.data == aacp_mic_stop_bytes) continue;
+        if (p.data == command) continue;
+        if (p.data == aacp_mic_stop_bytes) stop_queued = true;
         aacp_tx_set((aacp_tx_head + kept++) % AACP_TX_QUEUE_LEN,p);
     }
     aacp_tx_count = kept;
+    return stop_queued;
+}
+
+static bool aacp_mic_begin_stop(void) {
+    bool queued = aacp_cancel_mic_command(aacp_mic_start_bytes);
+    aacp_mic_teardown();
+    // The last uplink and the main loop can both observe the same USB close.
+    return !aacp_mic_remote_active || aacp_mic_stopping || queued ||
+        aacp_tx_enqueue(aacp_mic_stop_bytes, sizeof(aacp_mic_stop_bytes));
+}
+
+static bool aacp_mic_finish_drain(uint32_t now) {
+    if (!aacp_mic_stopping || (uint32_t)(now - aacp_last_uplink_ms) < AACP_MIC_QUIET_MS)
+        return false;
+    // A retry can still be waiting for its grant after the original Stop worked.
+    // It must never start another drain alongside a reopened microphone.
+    if (aacp_tx_count) aacp_cancel_mic_command(aacp_mic_stop_bytes);
+    aacp_mic_stopping = aacp_mic_remote_active = false;
+    return true;
 }
 
 static void aacp_channel_failed(void) {
@@ -1437,10 +1460,8 @@ static void aacp_mic_stats_report(btstack_timer_source_t *ts) {
     aacp_mic_dec_report();
     mic_stats.sdu_interval = mic_stats.au_interval = 0;
     if ((uint32_t)(now - mic_stats.last_decode_ms) >= 2000) {
-        aacp_drop_mic_commands();
         bool restart = aacp_mic_restarts++ < AACP_MIC_RESTARTS;
-        aacp_mic_teardown();
-        if (!aacp_tx_enqueue(aacp_mic_stop_bytes, sizeof(aacp_mic_stop_bytes))) {
+        if (!aacp_mic_begin_stop()) {
             dongle_playback_mic_recovery_abort();
             return;
         }
@@ -1456,7 +1477,7 @@ static void aacp_mic_stats_report(btstack_timer_source_t *ts) {
 }
 
 static void aacp_try_mic_start(void) {
-    if (!aacp_mic_requested() || !aacp_mic_want || aacp_mic_failed || aacp_mic_running ||
+    if (!mic_owner_current(requested_mic_owner()) || !aacp_mic_want || aacp_mic_failed || aacp_mic_running ||
         aacp_mic_remote_active || aacp_mic_stopping || aacp_mic_restore_required ||
         !aacp_connected || !aacp_got_control || !aacp_init_sent ||
         aacp_mic_start_queued()) return;
@@ -1511,15 +1532,36 @@ void aacp_mic_start(void) {
 }
 
 void aacp_mic_stop(void) {
+    bool deferred = aacp_mic_start_waiting_for_reset;
     aacp_mic_want = false;
     aacp_mic_failed = false;
     aacp_mic_playback_waiting=false;
     aacp_mic_restarts = 0;
-    aacp_drop_mic_commands();
-    bool sent = aacp_mic_remote_active;
-    aacp_mic_teardown();
-    if (sent && !aacp_tx_enqueue(aacp_mic_stop_bytes, sizeof(aacp_mic_stop_bytes)))
-        dongle_playback_mic_recovery_abort();
+    if (!aacp_mic_begin_stop()) dongle_playback_mic_recovery_abort();
+    // The deferred Start consumed the grant. Wake any commands left behind it.
+    else if (deferred && aacp_tx_count) l2cap_request_can_send_now_event(aacp_cid);
+}
+
+// A reset can arrive between queuing Start and its grant. Give that reset
+// the same bounded wait as initial preparation, even without another grant.
+static bool aacp_mic_queued_start_ready(uint32_t now) {
+    if (aacp_mic_dec_reset_done()) {
+        aacp_mic_start_waiting_for_reset = false;
+        return true;
+    }
+    if (!aacp_mic_start_waiting_for_reset) {
+        aacp_mic_prepare_since_ms = now;
+        aacp_mic_start_waiting_for_reset = true;
+    }
+    if (!aacp_mic_dec_ready() ||
+        (uint32_t)(now - aacp_mic_prepare_since_ms) >= AACP_MIC_PREPARE_TIMEOUT_MS) {
+        aacp_mic_failed = true;
+        aacp_mic_preparing = false;
+        aacp_cancel_mic_command(aacp_mic_start_bytes);
+        if (aacp_tx_count) l2cap_request_can_send_now_event(aacp_cid);
+        printf("[MIC] decoder worker unavailable before Start\n");
+    }
+    return false;
 }
 
 static void aacp_handle_can_send_now(void) {
@@ -1574,12 +1616,18 @@ static void aacp_handle_can_send_now(void) {
         if (aacp_tx_count) l2cap_request_can_send_now_event(aacp_cid);
         return;
     }
-    if (p.data == aacp_mic_start_bytes && !aacp_mic_requested()) {
+    if (p.data == aacp_mic_stop_bytes && aacp_mic_finish_drain(now)) {
+        if (aacp_tx_count) l2cap_request_can_send_now_event(aacp_cid);
+        return;
+    }
+    if (p.data == aacp_mic_start_bytes && !mic_owner_current(requested_mic_owner())) {
         aacp_mic_stop();
+        if (aacp_tx_count) l2cap_request_can_send_now_event(aacp_cid);
         return;
     }
     if (p.data == aacp_mic_start_bytes && (!aacp_mic_want || aacp_mic_failed)) {
-        aacp_drop_mic_commands();
+        aacp_cancel_mic_command(aacp_mic_start_bytes);
+        if (aacp_tx_count) l2cap_request_can_send_now_event(aacp_cid);
         return;
     }
     if (p.data == aacp_mic_start_bytes &&
@@ -1591,17 +1639,7 @@ static void aacp_handle_can_send_now(void) {
         if (aacp_tx_count) l2cap_request_can_send_now_event(aacp_cid);
         return;
     }
-    if (p.data == aacp_mic_start_bytes && !aacp_mic_dec_reset_done()) {
-        if (!aacp_mic_dec_ready()) {
-            aacp_mic_failed = true;
-            aacp_mic_preparing = false;
-            aacp_drop_mic_commands();
-            printf("[MIC] decoder worker unavailable before Start\n");
-        } else {
-            aacp_mic_start_waiting_for_reset = true;
-        }
-        return;
-    }
+    if (p.data == aacp_mic_start_bytes && !aacp_mic_queued_start_ready(now)) return;
     if (l2cap_send(aacp_cid, (uint8_t *)p.data, p.len) != ERROR_CODE_SUCCESS) {
         l2cap_request_can_send_now_event(aacp_cid);
         return;
@@ -1689,11 +1727,8 @@ void aacp_poll(void) {
     // USB IRQs can revoke capture while the main loop still holds cached intent.
     if (aacp_mic_want && !aacp_mic_requested()) aacp_mic_stop();
     aacp_mic_update_progress();
-    if (aacp_mic_start_waiting_for_reset && aacp_mic_dec_reset_done()) {
-        aacp_mic_start_waiting_for_reset = false;
-        if (aacp_cid != 0 && aacp_tx_count != 0)
-            l2cap_request_can_send_now_event(aacp_cid);
-    }
+    if (aacp_mic_start_waiting_for_reset && aacp_mic_queued_start_ready(btstack_run_loop_get_time_ms()) &&
+        aacp_cid && aacp_tx_count) l2cap_request_can_send_now_event(aacp_cid);
     routing_poll(btstack_run_loop_get_time_ms());
     // Routing can enqueue a packet on the next tick. Check deadlines against
     // a sample taken after enqueue, including when CAN_SEND is deferred.
@@ -1721,19 +1756,16 @@ void aacp_poll(void) {
         !aacp_init_retried && (uint32_t)(now-aacp_channel_since_ms)>=AACP_INIT_RETRY_MS)
         (void)aacp_startup_enqueue(true);
     // A successful write is not proof the uplink stopped; drain before restarting.
-    if (aacp_mic_stopping) {
-        if ((uint32_t)(now - aacp_last_uplink_ms) >= AACP_MIC_QUIET_MS) {
-            aacp_mic_stopping = aacp_mic_remote_active = false;
-        } else if ((uint32_t)(now - aacp_mic_stop_since_ms) >= AACP_MIC_DRAIN_MS) {
-            if (aacp_mic_stop_retries++ == 0) {
-                aacp_mic_stop_since_ms = now;
-                if (!aacp_tx_enqueue(aacp_mic_stop_bytes, sizeof(aacp_mic_stop_bytes)))
-                    dongle_playback_mic_recovery_abort();
-            } else {
+    if (aacp_mic_stopping && !aacp_mic_finish_drain(now) &&
+        (uint32_t)(now - aacp_mic_stop_since_ms) >= AACP_MIC_DRAIN_MS) {
+        if (aacp_mic_stop_retries++ == 0) {
+            aacp_mic_stop_since_ms = now;
+            if (!aacp_tx_enqueue(aacp_mic_stop_bytes, sizeof(aacp_mic_stop_bytes)))
                 dongle_playback_mic_recovery_abort();
-            }
-            return;
+        } else {
+            dongle_playback_mic_recovery_abort();
         }
+        return;
     }
     if (aacp_mic_restore_required && !aacp_mic_remote_active && !aacp_mic_stopping) {
         if (!aacp_audio_owned()) {

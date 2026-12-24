@@ -116,6 +116,7 @@ def playback_lifecycle_sources(directory):
     for signature in ["static int playback_eld_rate_update(", "static bool playback_eld_steady_route(",
                       "static bool playback_bitrate_eligible(", "void dongle_playback_airpods_credits(",
                       "static void playback_bitrate_game_packet(", "static void playback_bitrate_transport_stalled(",
+                      "static void playback_bitrate_suspend(", "static bool playback_bitrate_restart_current(",
                       "static bool playback_bitrate_apply(", "static void playback_bitrate_poll(",
                       "static void a2dp_demo_timer_stop(a2dp_media_sending_context_t * context)",
                       "uint16_t dongle_playback_adaptive_snapshot("]:
@@ -130,7 +131,8 @@ def playback_lifecycle_sources(directory):
     (directory / "playback_pressure.inc").write_text("\n".join(
         fn for fn in bitrate_functions if fn.startswith((
             "static bool playback_bitrate_eligible(", "static void playback_bitrate_game_packet(",
-            "static void playback_bitrate_transport_stalled(", "static void playback_bitrate_poll("))))
+            "static void playback_bitrate_transport_stalled(", "static bool playback_bitrate_restart_current(",
+            "static void playback_bitrate_poll("))))
     defaults = []
     for declaration in ["static playback_game_t playback_game", "static bool a2dp_accept_incoming",
                         "static uint8_t game_buffer_ms", "static bool game_buffer_ready",
@@ -205,25 +207,31 @@ def playback_lifecycle_sources(directory):
         start = match.start()
         end = source.index("\n}", start) + 2
         functions.append(source[start:end])
+    start = source.index("// One bounded attempt on the current normal USB stream.")
+    repair = source[start:source.index("static void playback_audio_work(", start)]
     production_pcm = []
     for signature in ["static uint32_t audio_slot_capacity(void) {", "static void playback_pcm_push_measured(",
                       "static bool playback_usb_burst_scope(void) {", "static bool playback_usb_duplex_headroom(void) {",
                       "static bool playback_usb_normal_scope(void) {",
                       "static bool playback_usb_grant_has_receiver_margin(void) {",
                       "static bool playback_usb_normal_headroom(void) {",
-                      "static bool playback_usb_finish_pending_grant(void) {",
-                      "static uint32_t playback_usb_normal_catchup_limit(void) {",
+                      "static bool playback_usb_finish_pending_grant(",
+                      "static uint32_t playback_usb_normal_catchup_limit(",
                       "static void audio_slot_push_data(",
                       "void audio_slot_push_samples(", "void audio_slot_push_float(",
                       "static uint16_t audio_pcm_read(", "static void playback_audio_work(",
-                      "bool dongle_playback_take_usb_send_wake(", "bool dongle_playback_usb_duplex_due(",
+                      "bool dongle_playback_take_usb_send_wake(", "bool dongle_playback_usb_grant_due(",
+                      "bool dongle_playback_usb_duplex_due(",
                       "void dongle_playback_encode_due("]:
         start = source.index("\n" + signature) + 1
         end = source.index("\n}", start) + 2
+        if signature=="static void playback_audio_work(":
+            production_pcm.append(repair)
         production_pcm.append(source[start:end])
     (directory / "playback_pipeline.inc").write_text("\n".join(production_pcm))
     pause = []
-    for signature in ("void set_usb_streaming(", "uint8_t dongle_playback_game_mode("):
+    for signature in ("void set_usb_streaming(", "uint8_t dongle_playback_game_mode(",
+                      "static void playback_encoder_mic_changed(", "void dongle_playback_mic_request_changed("):
         start = source.index("\n" + signature) + 1
         end = source.index("\n}", start) + 2
         pause.append(source[start:end])
@@ -262,6 +270,7 @@ def playback_lifecycle_sources(directory):
     closed = source.index("static void playback_restart_channel_changed(void) {")
     (directory / "playback_restart.inc").write_text(source[closed:source.index("\n}", closed)+2] + "\n" + source[start:end])
     for signature in ["bool get_a2dp_connected_flag()", "static void playback_idle_reset(void) {",
+                      "static bool playback_scan_recovering_usb(void) {", "bool dongle_playback_defer_scan(void) {",
                       "static bool playback_pcm_warm(void) {",
                       "static void a2dp_demo_timer_stop(a2dp_media_sending_context_t * context){",
                       "static int playback_encoder_failed(",

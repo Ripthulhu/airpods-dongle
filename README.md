@@ -10,8 +10,8 @@ app on supported AirPods.
 · [NTPods for Windows](https://github.com/Ripthulhu/ntpods/releases/tag/dongle-nightly)
 · [Release notes and checksums](https://github.com/Ripthulhu/airpods-dongle/releases/latest)
 
-[What's in 0.2.1](docs/releases/0.2.1.md) covers volume after USB wake and
-phone handoffs, playback recovery, head tracking and quieter stereo detail.
+[What's in 0.2.2](docs/releases/0.2.2.md) covers recovery after Bluetooth
+stalls, volume after USB wake and switching the microphone on and off.
 
 ## What do I need?
 
@@ -63,7 +63,7 @@ three seconds of darkness before the LED returns to its connection indication.
 
 ## Feature availability
 
-The following covers the **0.2.1 source tree**. Check the version on the
+The following covers the **0.2.2 source tree**. Check the version on the
 [release page](https://github.com/Ripthulhu/airpods-dongle/releases/latest)
 and use the CLI from the same release as the UF2. A model can support settings
 without supporting head tracking or updates.
@@ -74,6 +74,7 @@ without supporting head tracking or updates.
 | [Battery, wear state and listening controls](docs/SETTINGS-PARITY.md) | Model dependent | Settings profiles cover AirPods 1–5, Pro 1–3 and Max models. The CLI shows what the connected device reports. |
 | Automatic Ear Detection and Conversation Awareness | Available | Pause and resume compatible USB players. Speech lowers USB or relay music without changing the volume slider. The new speech stages still need listening checks. |
 | [Low-latency playback and recovery](docs/GAME-TRANSITION.md) | Available | 60 ms receiver target by default. Change it with the CLI. A brief glitch can still occur at the start of a phone handoff. |
+| [Recovery without restarting music](docs/AUDIO-CONTINUITY.md#recovering-on-the-same-usb-stream) | Preview | During USB AAC-ELD playback with Game Mode and the mic off, the Pico can keep the stream open after a Bluetooth stall. A short skip is still possible. |
 | [Head tracking](docs/USB-CONTROL.md#head-tracking-preview) | Pro 3 | Up to 100 Hz requested, capped at 50 Hz in Game Mode. NTPods renders the surround mix on the PC. |
 | [Hearing profile backup](docs/CLI.md#hearing-profile-backup) | Read-only | Pro 3 on 9B47. Save a plain file and compare it after reconnecting. Keep the file private. |
 | [AirPods firmware updates](docs/CLI.md#update-support) | Preview | Seven model and case combinations. Case installs and support beyond Pro 3 are experimental. |

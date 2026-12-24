@@ -99,6 +99,8 @@ typedef struct {
     bool low_sent, repairing_receiver, zero_restart_used, live_repair_used, receipt_obsolete, report_retired;
     uint8_t phase, handoff, restore_zero_reports;
     uint16_t target, receipt_delay;
+    uint16_t low_retry_after, restore_retry_after;
+    uint32_t low_retry_since;
     uint32_t active_since, sent_since, tx_revision, report_revision, usb_start_revision;
     playback_restore_check_t restore_check;
 } playback_game_t;
@@ -133,6 +135,7 @@ static inline void playback_game_request(playback_game_t *s, bool enabled) {
         return;
     }
     if (s->requested==enabled) return;
+    s->low_retry_after=0;
     s->live_repair_used=false;
     if (!s->waiting_tx && !s->waiting_report) playback_game_clear_check(s);
     s->handoff=GAME_HANDOFF_NONE;
@@ -147,6 +150,7 @@ static inline void playback_game_request(playback_game_t *s, bool enabled) {
 }
 static inline void playback_game_queued(playback_game_t *s, uint16_t target,
                                          uint32_t now, uint32_t tx_revision) {
+    s->low_retry_after=0;
     if (target==150 && s->waiting_report && s->restore_check.cid) {
         // A second normal write needs its own report and a full measured refill.
         s->restore_check.retried=true;
@@ -181,7 +185,14 @@ static inline void playback_game_retire_target(playback_game_t *s) {
         .repairing_receiver=restore,.zero_restart_used=s->zero_restart_used,
         .phase=restore ? GAME_RESTORING : s->requested ? GAME_PENDING : GAME_OFF};
 }
+// An owned, warm Off stream needs a new measurement after a queue cut.
+// Keep the normal transport budget even while the control queue is busy.
+static inline void playback_game_remeasure_normal(playback_game_t *s) {
+    *s=(playback_game_t){.changed=true,.target=150,.repairing_receiver=true,
+        .phase=GAME_RESTORING,.usb_start_revision=s->usb_start_revision};
+}
 static inline void playback_game_session_lost(playback_game_t *s) {
+    s->low_retry_after=0;
     s->zero_restart_used=s->live_repair_used=false;
     playback_game_clear_check(s);
     if (s->low_sent || s->waiting_tx || s->waiting_report) {
@@ -240,10 +251,42 @@ static inline void playback_game_restore_failed(playback_game_t *s) {
 }
 static inline uint16_t playback_game_queue_restore(playback_game_t *s, uint32_t now) {
     s->phase=GAME_RESTORING;
-    if (!s->restore_admitting) { s->restore_admitting=true; s->sent_since=now; }
-    if ((uint32_t)(now-s->sent_since)<2000u) return 150;
+    if (!s->restore_admitting) {
+        s->restore_admitting=true;
+        s->sent_since=now;
+        s->restore_retry_after=0;
+    }
+    uint32_t elapsed=now-s->sent_since;
+    if (elapsed<2000u) {
+        if (elapsed<s->restore_retry_after) return 0;
+        s->restore_retry_after=(uint16_t)(elapsed+10u);
+        return 150;
+    }
     playback_game_restore_failed(s);
     return 0;
+}
+// The control queue can be full before a write has a send or report
+// deadline. Retry at most once per 10 ms audio frame for up to two seconds.
+// A mode change or lost eligibility cancels this attempt. Normal restores
+// already have a separate deadline and must not wait behind a low request.
+static inline bool playback_game_can_queue(playback_game_t *s, uint16_t target, uint32_t now) {
+    if (!playback_game_low_target(target)) {
+        s->low_retry_after=0;
+        return target!=0;
+    }
+    if (!s->low_retry_after) s->low_retry_since=now;
+    uint32_t elapsed=now-s->low_retry_since;
+    if (elapsed>=2000u) {
+        s->low_retry_after=0;
+        s->failed=true;
+        s->phase=GAME_FAILED;
+        return false;
+    }
+    if (elapsed<s->low_retry_after) return false;
+    // playback_game_queued clears this on success. A refusal rolls back
+    // the queued state and retains the original admission deadline.
+    s->low_retry_after=(uint16_t)(elapsed+10u);
+    return true;
 }
 // Selects the configured Game Mode target or normal buffering; transport acceptance is recorded separately.
 static inline uint16_t playback_game_step(playback_game_t *s, bool available,

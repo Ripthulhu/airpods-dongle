@@ -769,6 +769,12 @@ int main() {
         dongle_rpc_poll();
         debug_cdc_process_update();
         if (measuring) dongle_playback_probe_phase(DONGLE_PLAYBACK_WORK_NONE);
+        // The SDK dispatches queued Bluetooth callbacks on outermost unlock.
+        // Give an already-ready can-send a turn before evaluating recovery.
+        if (dongle_playback_usb_grant_due(bluetooth_started)) {
+            async_context_release_lock(ctx);
+            async_context_acquire_lock_blocking(ctx);
+        }
         runtime_watch_set(WATCH_FEATURES);
         dongle_features_poll();
         phone_control_poll();

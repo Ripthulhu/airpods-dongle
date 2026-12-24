@@ -46,7 +46,12 @@ typedef struct { bool streaming; uint16_t codec_storage_count,codec_num_frames;
     unsigned audio_timer; } a2dp_media_sending_context_t;
 static a2dp_media_sending_context_t media_tracker;
 static unsigned cur_codec;
-typedef struct { uint32_t epoch, flush_events; } bt_hci_radio_diagnostics_t;
+typedef struct { uint32_t epoch, flush_events, last_flush_ms; } bt_hci_radio_diagnostics_t;
+enum { RESTART_SUSPEND, RESTART_START, RESTART_PRIMING, RESTART_SUBMITTED, RESTART_CANCELLED };
+static struct { uint32_t id, source, phase, since; } manual_restart;
+static bool restart_current, packet_current;
+static bool playback_restart_current(void) {return restart_current;}
+static bool playback_encoder_scope_current(void) {return packet_current;}
 static bt_hci_radio_diagnostics_t radio_state;
 static bool radio_known, radio_active;
 static playback_continuity_t output_continuity;
@@ -105,6 +110,8 @@ static void fixture(bool variable,uint32_t ceiling) {
     media_tracker=(a2dp_media_sending_context_t){.streaming=true,.samples_ready=960,.rtp_timestamp=123456};
     aaceld_frame_sequence=1999;
     radio_state=(bt_hci_radio_diagnostics_t){.epoch=7};radio_known=true;radio_active=false;
+    memset(&manual_restart,0,sizeof manual_restart);
+    restart_current=packet_current=true;
 }
 static void ready(void) {
     playback_bitrate_poll(now);++now;playback_bitrate_poll(now);
@@ -335,6 +342,64 @@ static void test_repeated_radio_recovery_can_lower_but_pcm_starvation_cannot(voi
     assert(!playback_bitrate.urgent && playback_bitrate.target==256000);
     radio_known=false;playback_bitrate_transport_stalled();assert(!playback_bitrate.urgent);
 }
+static void test_automatic_suspend_keeps_only_the_current_grants_flush(void) {
+    enum { QUICK, LONG, ACK_FIRST, WRAP, NO_FLUSH, OLD_FLUSH, SHORT_WAIT, RETRY,
+           MANUAL, RELAY, COLD, MIC, REPLACED, NEW_LINK, LOST_AFTER_ACK, CANCELLED };
+    for (unsigned scenario=QUICK; scenario<=CANCELLED; ++scenario) {
+        fixture(scenario==ACK_FIRST,255200);ready();
+        if (scenario==WRAP) now=UINT32_MAX-40;
+        // PC captures: 81 ms wait, 7 flushes before a 145 ms ACK. Then
+        // 47 ms wait, 2 flushes, 60 ms ACK with no additional USB loss.
+        bool longer=scenario==LONG;
+        manual_restart.source=scenario==RELAY?2:1;
+        manual_restart.id=scenario==MANUAL?8:0;
+        manual_restart.phase=RESTART_SUSPEND;
+        manual_restart.since=now;
+        media_tracker.codec_storage_count=340;
+        media_tracker.codec_ready_to_send=scenario==RETRY?2:1;
+        media_tracker.send_wait_start=now-(longer?81u:scenario==SHORT_WAIT?20u:47u);
+        ++playback_trace.stats[TRACE_RECOVERIES];
+        playback_trace.stats[TRACE_ACTIVE_DROP]+=longer?3972:4834;
+        if (scenario==OLD_FLUSH) {
+            ++radio_state.flush_events;
+            radio_state.last_flush_ms=media_tracker.send_wait_start-1;
+        }
+        playback_bitrate_poll(now+1);
+        if (scenario!=NO_FLUSH && scenario!=OLD_FLUSH) {
+            radio_state.flush_events+=longer?7u:2u;
+            radio_state.last_flush_ms=now+(longer?114u:36u);
+        }
+        if (longer) playback_trace.stats[TRACE_ACTIVE_DROP]+=4128;
+        now+=longer?145:60;
+        if (scenario!=ACK_FIRST) playback_bitrate_poll(now-1);
+        if (scenario==MIC) mic_requested=true;
+        if (scenario==REPLACED) packet_current=false;
+        if (scenario==NEW_LINK) ++radio_state.epoch;
+        if (scenario==COLD) warm=false;
+        playback_bitrate_suspend();
+        a2dp_demo_timer_stop(&media_tracker);
+        manual_restart.phase=RESTART_START;
+        playback_bitrate_poll(++now);
+        assert(!sets && playback_bitrate.current==255200);
+        if (scenario>=NO_FLUSH && scenario<=NEW_LINK) {
+            assert(!playback_bitrate.urgent && playback_bitrate.target==255200);
+            continue;
+        }
+        assert(playback_bitrate.urgent && playback_bitrate.restart_bound);
+        manual_restart.phase=RESTART_PRIMING;
+        media_tracker.streaming=true;warm=false;
+        playback_bitrate_poll(++now);
+        assert(playback_bitrate_apply(&media_tracker) && !sets);
+        warm=true;
+        if (scenario==LOST_AFTER_ACK) restart_current=false;
+        if (scenario==CANCELLED) manual_restart.phase=RESTART_CANCELLED;
+        playback_bitrate_poll(++now);
+        assert(playback_bitrate_apply(&media_tracker) && playback_bitrate_apply(&media_tracker));
+        bool apply=scenario<=WRAP;
+        assert(playback_bitrate.current==(apply?220000u:255200u) && playback_bitrate.changes==apply);
+        assert(!playback_bitrate.urgent && !playback_bitrate.restart_bound);
+    }
+}
 static void test_sparse_losses_accumulate_and_recovery_requires_truly_clean_windows(void) {
     fixture(false,256000);ready();
     window(1,0);assert(playback_bitrate.target==256000 && playback_bitrate.bad_windows==1);
@@ -458,6 +523,7 @@ int main(void) {
     test_errors_rollback_and_cap_validation();
     test_jitter_wrap_pause_reconnect_and_read_only_snapshot();
     test_repeated_radio_recovery_can_lower_but_pcm_starvation_cannot();
+    test_automatic_suspend_keeps_only_the_current_grants_flush();
     test_sparse_losses_accumulate_and_recovery_requires_truly_clean_windows();
     test_effective_cbr_ceiling_and_fixed_only_permission();
     puts("live ELD bitrate: bounded pressure response, slow recovery, freezes, encoder rollback and read-only diagnostics passed");

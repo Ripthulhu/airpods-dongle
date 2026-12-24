@@ -8,6 +8,7 @@
 extern void uac_test_init(void);
 extern void uac_test_set(int16_t db256);
 extern int16_t uac_test_get(void);
+extern unsigned uac_test_notifications(void);
 extern void tud_suspend_cb(bool remote_wakeup);
 extern void tud_resume_cb(void);
 
@@ -42,6 +43,69 @@ static void handoff_order(void) {
         audio_owned=true;tick(50);
         assert(absolute_sets==later && physical==(later?127:23));
         if (route!=NO_REPLY) assert(uac_test_get()==bt_volume_to_usb(physical));
+    }
+}
+
+static void gesture_on_return(void) {
+    // Both ownership edges or a USB resume can precede the next control
+    // poll. An old SET cannot win just because the prior gain is unknown.
+    enum { RETURN, LOST_ACK, RESUME, STANDBY_RESUME };
+    for (unsigned route=RETURN;route<=STANDBY_RESUME;route++)
+    for (unsigned early=0;early<2;early++) for (unsigned later=0;later<2;later++) {
+        setup(63);
+        if (route==RETURN || route==STANDBY_RESUME) {
+            audio_owned=false;bluetooth_volume_ownership_lost();
+            if (route==RETURN) audio_owned=true;
+        }
+        if (route==LOST_ACK) {
+            drop_ack=true;uac_test_set(bt_volume_to_usb(35));tick(3500);
+            assert(!sink_volume.known && !sink_volume.pending);
+            drop_ack=ack.pending=false;
+        }
+        if (route==RESUME || route==STANDBY_RESUME) {tud_suspend_cb(false);tud_resume_cb();}
+        unsigned sent=absolute_sets;
+        if (!later) uac_test_set(0);
+        changed(23);
+        if (later) uac_test_set(0);
+        if (early) advance(1); // INTERIM arrives before the USB task.
+        tick(10);audio_owned=true;tick(50);
+        assert(absolute_sets==sent+later && physical==(later?127:23));
+        assert(uac_test_get()==bt_volume_to_usb(physical));
+    }
+}
+
+static void undrained_set_during_ack(void) {
+    // A SET already went out. The new INTERIM arrives before its ACK
+    // distinguishes a native gesture from an echo of that first SET.
+    enum { GESTURE, ECHO, TIMEOUT };
+    for (unsigned reply=GESTURE;reply<=TIMEOUT;reply++) for (unsigned later=0;later<2;later++) {
+        setup(47);ack_delay=50;uac_test_set(bt_volume_to_usb(80));poll();
+        assert(absolute_sets==1 && sink_volume.inflight);
+        physical=80;ack_applied=true;
+        if (reply==TIMEOUT) ack.pending=false;
+        if (!later) uac_test_set(0);
+        changed(reply==ECHO ? 80 : 23);
+        if (later) uac_test_set(0);
+        tick(BT_VOLUME_ACK_MS+100);
+        bool apply=later || reply==ECHO;
+        assert(absolute_sets==1u+apply && physical==(apply?127:23));
+        assert(uac_test_get()==bt_volume_to_usb(physical));
+    }
+}
+
+static void late_interim_on_resume(void) {
+    for (unsigned lost=0;lost<2;lost++) {
+        setup(95);ack_delay=150;drop_ack=lost;
+        queue_interim(); // Snapshot of 95 taken before the SET.
+        uac_test_set(bt_volume_to_usb(35));poll();
+        physical=35;ack_applied=true;
+        tick(lost ? BT_VOLUME_ACK_MS+1 : 10);
+        assert(bt_volume_resume_gain()==UINT8_MAX);
+        tud_suspend_cb(false);tud_resume_cb();
+        assert(uac_test_get()==bt_volume_to_usb(35));
+        uac_test_set(uac_test_get());tick(250);
+        assert(physical==35 && absolute_sets==1);
+        assert(bt_volume_resume_gain()==(lost?UINT8_MAX:35));
     }
 }
 
@@ -91,6 +155,73 @@ static void stale_echo_on_handoff(void) {
     }
 }
 
+static void cached_gain_echo_after_native_change(void) {
+    // No earlier host SET: the old USB level was current until CHANGED.
+    enum { BEFORE_CHANGE, DURING_WAIT, BEFORE_PUBLICATION, AFTER_PUBLICATION, NO_REPLY, EXPLICIT };
+    for (unsigned standby=0;standby<2;standby++) for (unsigned phase=0;phase<=EXPLICIT;phase++) {
+        setup(71);
+        int16_t old=uac_test_get();
+        if (standby) {audio_owned=false;bluetooth_volume_ownership_lost();}
+        query_delay=15;drop_interim=phase==NO_REPLY;
+        changed(79);
+        tick(phase==NO_REPLY ? 550 : phase==BEFORE_PUBLICATION ? 15 : 5);
+        if (phase!=BEFORE_CHANGE) assert(uac_test_get()==old);
+        if (phase==AFTER_PUBLICATION) {
+            audio_owned=true;
+            tick(40); // A USB notification can publish 79 before the host echoes 71.
+        }
+        bool edit=phase==EXPLICIT;
+        uac_test_set(edit ? bt_volume_to_usb(63) : old);
+        assert(usb_volume_set_revision()==(unsigned)edit);
+        tick(40);
+        audio_owned=true;tick(100);
+        assert(absolute_sets==(unsigned)edit && physical==(edit ? 63 : 79));
+        if (phase!=NO_REPLY) assert(uac_test_get()==bt_volume_to_usb(physical));
+    }
+}
+
+static void echo_window_ends(void) {
+    enum { REPEAT, EXPIRED, NEXT_SESSION, NEW_READ, FINER_EDIT };
+    for (unsigned phase=0;phase<=FINER_EDIT;phase++) {
+        setup(71);
+        now=UINT32_MAX-200;query_delay=15;
+        changed(79);
+        int16_t old=uac_test_get();
+        assert(old==bt_volume_to_usb(71));
+        if (phase==REPEAT) uac_test_set(old);
+        tick(phase==EXPIRED ? 500 : 499);
+        if (phase==NEXT_SESSION) {tud_suspend_cb(false);tud_resume_cb();}
+        if (phase==NEW_READ) assert(uac_test_get()==bt_volume_to_usb(79));
+        // Even a finer dB change that maps to the same AVRCP step is a distinct edit.
+        uac_test_set(old+(phase==FINER_EDIT));
+        tick(100);
+        assert(absolute_sets==(phase!=REPEAT) && physical==(phase==REPEAT ? 79 : 71));
+    }
+}
+
+static void delayed_echo_notifies_once(void) {
+    for (unsigned leased=0;leased<2;leased++) {
+        setup(71);
+        assert(uac_test_notifications()==1);
+        query_delay=15;changed(79);tick(5);
+        int16_t old=uac_test_get();
+        tick(40);
+        assert(uac_test_notifications()==2);
+        if (leased) (void)acquire_host_authority();
+        for (unsigned i=0;i<10;i++) {
+            uac_test_set(old);tick(1);
+            assert(uac_test_notifications()==2u+!leased);
+        }
+        for (unsigned i=0;i<10;i++) {
+            int16_t current=uac_test_get();
+            assert(current==bt_volume_to_usb(79));
+            uac_test_set(current);tick(1);
+            assert(uac_test_notifications()==2u+!leased);
+        }
+        assert(!absolute_sets && !usb_volume_set_revision());
+    }
+}
+
 static void channel_order(void) {
     for (unsigned later=0;later<2;later++) for (unsigned fast=0;fast<2;fast++) {
         setup(23);
@@ -136,7 +267,13 @@ static void expiry_from_usb_receipt(void) {
 
 int main(void) {
     handoff_order();
+    gesture_on_return();
+    undrained_set_during_ack();
+    late_interim_on_resume();
     stale_echo_on_handoff();
+    cached_gain_echo_after_native_change();
+    echo_window_ends();
+    delayed_echo_notifies_once();
     suspended_set();
     channel_order();
     expiry_from_usb_receipt();

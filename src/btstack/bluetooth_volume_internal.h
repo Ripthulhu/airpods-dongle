@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "volume_sync.h"
 #include "volume_authority.h"
+#include "volume_registration.h"
 
 // USB host volume relay to the selected AirPods; owned by bluetooth_volume.c.
 typedef struct {
@@ -13,6 +14,8 @@ typedef struct {
     uint32_t changed_generation, change_revision, change_epoch, standby_generation;
     uint32_t changed_usb_generation, changed_usb_revision;
     uint32_t native_generation, native_revision;
+    uint32_t registration_checked;
+    volume_registration_t registration;
     uint16_t cid;
     uint8_t target_level, host_level;
     bool host_pending, target_known, readback_pending;
