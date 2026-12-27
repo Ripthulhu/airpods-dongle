@@ -11,7 +11,7 @@
 #define BLE_SCAN_PAUSE_INQUIRY (1u << 1)
 #define BLE_SCAN_PAUSE_USB_SUSPEND (1u << 2)
 #define BLE_SCAN_PAUSE_DIAGNOSTIC (1u << 3)
-#define BLE_SCAN_PAUSE_GAME_PLAYBACK (1u << 4) // Also held after a late USB media grant.
+#define BLE_SCAN_PAUSE_GAME_PLAYBACK (1u << 4) // Shared by normal USB audio and Game Mode.
 
 typedef struct {
     uint64_t received_ms;  // Extended Bluetooth uptime, shared with battery readback.
@@ -29,6 +29,7 @@ typedef struct {
     bool controller_ready;
     bool le_supported;
     bool scan_requested;  // gap_start_scan queues a command; this is not confirmation.
+    uint8_t window_units; // Requested passive window in 0.625 ms units, zero while stopped.
     uint32_t pause_reasons;
     uint32_t accepted;
     uint32_t malformed;
@@ -48,7 +49,7 @@ uint64_t dongle_uptime_ms(void);
 void ble_scan_init(void);
 void ble_scan_controller_ready(bool ready);
 void ble_scan_set_paused(uint32_t reason, bool paused);
-void ble_scan_set_runtime_pauses(bool usb_suspended, bool mic, bool game_playback);
+void ble_scan_set_runtime_pauses(bool usb_suspended, bool mic, bool defer, bool playing);
 // Temporary A/B test only; automatically resumes within two minutes.
 void ble_scan_diagnostic_pause(bool paused);
 void ble_scan_get_stats(ble_scan_stats_t *stats);
@@ -59,5 +60,6 @@ void ble_scan_snapshot(ble_scan_snapshot_t *snapshot);
 void ble_scan_visit(void (*visit)(const ble_scan_report_t *,unsigned,void *),void *context);
 bool ble_scan_report_has_type(const ble_scan_report_t *report, uint8_t type);
 void dongle_bud_proximity_report(const ble_scan_report_t *report);
+void dongle_case_setup_report(const ble_scan_report_t *report);
 
 #endif

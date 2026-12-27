@@ -215,6 +215,38 @@ static void recover_volume_registration(void){
  volume_registration_poll(&watch,&connection,1000);
  assert(failed_events==1 && wire_sends==1 && !requests);
 }
+static void quiet_handoff_registration(void){
+ enum {FRESH, SILENT, REJECTED, SEND_FAILED};
+ for(unsigned result=FRESH;result<=SEND_FAILED;result++)for(unsigned sync=0;sync<2;sync++){
+  reset();immediate=sync;
+  volume_registration_t watch={.refresh=true};
+  register_volume();uint8_t old=connection.controller_volume_label;
+  notify(old,15,119);connection.notifications_enabled|=OTHER_MASK;
+  if(result==SEND_FAILED)send_status=0x0c;
+  volume_registration_poll(&watch,&connection,0);
+  if(!sync){
+   volume_registration_poll(&watch,&connection,1200);
+   assert(requests==1 && connection.controller_volume_label==old);
+   avrcp_controller_handle_can_send_now(&connection);
+  }
+  uint8_t fresh=connection.controller_volume_label;
+  assert(fresh!=old && wire_sends==2 && wire[13]==13);
+  volume_registration_poll(&watch,&connection,1250);
+  if(result==FRESH)notify(fresh,15,23);
+  if(result==REJECTED)reject(fresh);
+  volume_registration_poll(&watch,&connection,1350);
+  volume_registration_poll(&watch,&connection,1900);
+  volume_registration_poll(&watch,&connection,6000);
+  assert(wire_sends==2 && requests==1 && connection.notifications_enabled==(VOLUME_MASK|OTHER_MASK));
+  assert(emitted==1u+(result==FRESH) && (result!=FRESH || last_event[6]==23));
+  notify(old,15,119);notify(fresh,15,119);
+  assert(emitted==1u+(result==FRESH));
+  send_status=0;immediate=true;
+  notify(result==FRESH?fresh:old,13,15);assert(wire_sends==3);
+  notify(connection.controller_volume_label,15,15);
+  assert(emitted==3u+(result==FRESH) && last_event[6]==15);
+ }
+}
 static void expired_registration_label_is_not_reused(void){
  // A slider can consume the other 14 labels while a reading is pending.
  // Even with a delayed grant the replacement must not accept the old reply.
@@ -235,6 +267,50 @@ static void expired_registration_label_is_not_reused(void){
   reject(old);assert(!failed_events && connection.controller_volume_active);
   notify(connection.controller_volume_label,15,23);
   assert(emitted==1 && last_event[6]==23 && received_epoch==2);
+ }
+}
+static void gesture_during_refresh(void){
+ for(unsigned sync=0;sync<2;++sync){
+  reset();immediate=sync;
+  volume_registration_t watch={.refresh=true};
+  register_volume();uint8_t old=connection.controller_volume_label;
+  notify(old,15,119);
+  volume_registration_poll(&watch,&connection,0);
+  if(!sync)avrcp_controller_handle_can_send_now(&connection);
+  uint8_t fresh=connection.controller_volume_label;
+  // The target kept the original subscription instead of answering the refresh.
+  notify(old,13,23);assert(emitted==2);
+  if(!sync)avrcp_controller_handle_can_send_now(&connection);
+  assert(wire_sends==3);
+  notify(fresh,15,119);assert(emitted==2);
+  notify(connection.controller_volume_label,15,23);
+  assert(emitted==3 && last_event[6]==23);
+ }
+}
+static void expired_refresh_label_is_not_reused(void){
+ // After a timeout CHANGED still uses the original subscription, but the
+ // unanswered refresh may have left an INTERIM on its own label in flight.
+ for(unsigned sync=0;sync<2;++sync)for(unsigned start=0;start<15;++start){
+  reset();immediate=sync;
+  volume_registration_t watch={.refresh=true};
+  connection.transaction_id_counter=start;
+  register_volume();uint8_t old=connection.controller_volume_label;
+  notify(old,15,119);
+  volume_registration_poll(&watch,&connection,0);
+  if(!sync)avrcp_controller_handle_can_send_now(&connection);
+  uint8_t expired=connection.controller_volume_label;
+  volume_registration_poll(&watch,&connection,50);
+  volume_registration_poll(&watch,&connection,550);
+  assert(connection.controller_volume_label==old);
+  for(unsigned i=0;i<14;++i)(void)avrcp_controller_get_next_transaction_label(&connection);
+  notify(old,13,23);
+  if(!sync)avrcp_controller_handle_can_send_now(&connection);
+  assert(wire_sends==3 && emitted==2);
+  notify(expired,15,119);
+  assert(emitted==2 && !connection.controller_volume_interim);
+  reject(expired);assert(!failed_events && connection.controller_volume_active);
+  notify(connection.controller_volume_label,15,23);
+  assert(emitted==3 && last_event[6]==23);
  }
 }
 static void unrelated_notifications(void){
@@ -285,6 +361,9 @@ int main(void){
  volume_send_grant();
  native_registration_flow();status_only_rejection();send_failure_and_wrap();unrelated_notifications();
  recover_volume_registration();
+ quiet_handoff_registration();
  expired_registration_label_is_not_reused();
+ gesture_during_refresh();
+ expired_refresh_label_is_not_reused();
  puts("Pinned AVRCP SDK: immediate and delayed SET grants, notification registration, fresh INTERIM, rejection, stale labels, send failure and wrap passed");
 }

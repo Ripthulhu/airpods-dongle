@@ -68,6 +68,7 @@ uint8_t dongle_playback_game_buffer(bool set, uint8_t milliseconds, uint8_t *cur
 uint8_t dongle_playback_restart_audio(bool start, uint32_t request_id, uint8_t out[8]);
 uint8_t dongle_playback_game_toggle(void);
 bool dongle_playback_defer_scan(void);
+bool dongle_playback_narrow_scan(void);
 bool dongle_playback_conversation_duck(uint32_t now);
 // Returns eligibility and separately reports the current local media CID, even before Game Mode starts.
 bool dongle_playback_priority_scope(uint16_t *media_cid);
@@ -75,6 +76,8 @@ bool dongle_playback_game_timing(void);
 uint16_t dongle_playback_status(uint8_t *out, uint16_t capacity);
 void dongle_playback_connect_requested(void);
 void dongle_playback_handoff_returned(void);
+void dongle_playback_shared_pause(void);
+bool dongle_playback_shared_pause_recent(void);
 uint16_t dongle_routing_snapshot(uint8_t *out, uint16_t capacity);
 uint8_t dongle_routing_request(uint8_t action, uint32_t expected, uint32_t nonce);
 uint8_t dongle_reconnect_policy(bool set, bool automatic, bool *current);
@@ -83,6 +86,7 @@ uint16_t dongle_playback_adaptive_snapshot(uint8_t *out, uint16_t capacity);
 // Main thread under the Bluetooth lock; cumulative diagnostics for an explicit w request.
 void dongle_playback_work_report(diagnostic_write_t write, unsigned row);
 uint16_t dongle_playback_trace(uint8_t *out, uint16_t capacity);
+uint16_t dongle_playback_incident(uint8_t *out, uint16_t capacity);
 uint16_t dongle_playback_usb_queue(uint8_t *out, uint16_t capacity);
 uint16_t dongle_playback_late_packet(bool arm, uint8_t *out, uint16_t capacity);
 enum { DONGLE_PLAYBACK_WORK_NONE, DONGLE_PLAYBACK_WORK_CONTROL, DONGLE_PLAYBACK_WORK_CDC };
@@ -104,6 +108,7 @@ bool dongle_playback_take_usb_send_wake(void);
 void dongle_playback_encode_due(void);
 bool dongle_playback_usb_grant_due(uint32_t lock_started_us);
 bool dongle_playback_usb_duplex_due(void);
+bool dongle_playback_prepare_duplex_pair(void);
 uint32_t dongle_playback_encode_cancelled(void);
 // AACP routing callback under the Bluetooth lock; retain signaling/control.
 void dongle_playback_ownership_changed(bool owned);

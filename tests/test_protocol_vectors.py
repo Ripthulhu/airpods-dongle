@@ -135,6 +135,34 @@ class ProtocolVectors(unittest.TestCase):
                 self.assertEqual(control, setting['id'])
                 self.assertEqual(airpods.encode(setting['cli'], airpods.decode(setting['cli'], value)), value)
 
+    def test_heart_rate_usb_lease(self):
+        feature = next(f for f in SPEC['features'] if f['name'] == 'heart_rate')
+        self.assertEqual(feature['clients'], ['usb'])
+        requests = {bytes.fromhex(v['payload']) for v in VECTORS['features'] if v['feature'] == 'heart_rate'}
+        self.assertEqual(requests, {bytes.fromhex(v['hex']) for v in VECTORS['layouts']
+                                    if v['layout'] == 'heart_rate'})
+        self.assertEqual({data[1] for data in requests}, {0, 1, 2, 3})
+        for data in requests:
+            _, action, session, owner = struct.unpack('<BBII', data)
+            self.assertEqual((bool(session), bool(owner)), (action != 0, action != 0))
+        limits = protocol.LAYOUTS['heart_rate_status']['constants']
+        self.assertEqual(limits, {'lease_ms': 2500, 'max_age_ms': 2500, 'min_bpm': 30, 'max_bpm': 220})
+        # A passive reply must never carry an owner. An active lease can have no sample.
+        replies = [struct.unpack('<BBBBIIII', bytes.fromhex(v['hex'])) for v in VECTORS['layouts']
+                   if v['layout'] == 'heart_rate_status']
+        self.assertEqual({row[2] for row in replies}, {0, 1, 3, 7})
+        self.assertIn(limits['max_age_ms'] - 1, [row[-1] for row in replies])
+        for version, length, flags, bpm, session, owner, sequence, age in replies:
+            self.assertEqual((version, length), (1, 20))
+            self.assertGreater(session, 0)
+            self.assertEqual(bool(owner), bool(flags & 2))
+            if flags & 4:
+                self.assertTrue(limits['min_bpm'] <= bpm <= limits['max_bpm'])
+                self.assertGreater(sequence, 0)
+                self.assertLess(age, limits['max_age_ms'])
+            else:
+                self.assertEqual((bpm, sequence, age), (0, 0, 0))
+
     def test_setting_values(self):
         settings = {s['name']: s for s in SPEC['settings']}
         for vector in VECTORS['setting_values']:

@@ -16,7 +16,7 @@ typedef struct {
     const setting_profile_t *profile;
     uint8_t firmware_major;
     int8_t allow_off_requested;
-    bool supports_charge_window;
+    bool pro3_9b47;
 } dongle_settings_t;
 
 static inline int setting_index(uint8_t id) {
@@ -57,7 +57,7 @@ static inline uint8_t setting_firmware_major(const uint8_t *p, unsigned n) {
 }
 static inline uint8_t setting_packed_major(const uint8_t *p, unsigned n) {
     uint32_t value=0;
-    if (!n) return 0;
+    if (!n || p[0]=='0') return 0;
     for (unsigned i=0;i<n;++i) {
         if (p[i]<'0' || p[i]>'9' || value>(UINT32_MAX-(p[i]-'0'))/10u) return 0;
         value=value*10u+p[i]-'0';
@@ -68,7 +68,7 @@ static inline uint8_t setting_packed_major(const uint8_t *p, unsigned n) {
 static inline void settings_metadata(dongle_settings_t *s, const uint8_t *p, unsigned n) {
     const setting_profile_t *previous=s->profile;
     int8_t requested=s->allow_off_requested;
-    s->profile=NULL; s->firmware_major=0; s->supports_charge_window=false; s->allow_off_requested=-1;
+    s->profile=NULL; s->firmware_major=0; s->pro3_9b47=false; s->allow_off_requested=-1;
     if (n<11 || n>384 || p[AACP_OFFSET_OPCODE]!=AACP_OPCODE_DEVICE_METADATA || p[5]) return;
     const uint8_t *fields[11]; unsigned lengths[11], offset=11;
     for (unsigned i=0;i<11;++i) {
@@ -98,7 +98,7 @@ static inline void settings_metadata(dongle_settings_t *s, const uint8_t *p, uns
         // Decimal representation of (9 << 20) | (1 << 16) | (47 << 4).
         known_build=lengths[10]==7 && !memcmp(fields[10],"9503472",7);
     }
-    s->supports_charge_window=known_build && s->profile && s->profile->models[0]==DONGLE_CASE_BATTERY_PROFILE_MODEL;
+    s->pro3_9b47=known_build && s->profile && s->profile->models[0]==DONGLE_CASE_BATTERY_PROFILE_MODEL;
 }
 static inline void settings_packet(dongle_settings_t *s, const uint8_t *p, unsigned n, uint32_t now) {
     if (!p || n<6 || memcmp(p,AACP_HEADER,AACP_HEADER_SIZE) || p[5]) return;
@@ -150,7 +150,8 @@ static inline bool settings_supported(const dongle_settings_t *s, uint8_t id, ui
     if (id==DONGLE_SETTING_HOLD_MODES &&
         (((value&DONGLE_SETTING_HOLD_MODES_ADAPTIVE) && !adaptive) ||
          ((value&DONGLE_SETTING_HOLD_MODES_OFF) && !settings_allow_off(s)))) return false;
-    if ((id==DONGLE_SETTING_ADAPTIVE_STRENGTH && !adaptive) ||
+    if ((id==DONGLE_SETTING_ADAPTIVE_STRENGTH && (!adaptive ||
+         !setting_report_is(s,DONGLE_SETTING_LISTENING_MODE,DONGLE_LISTENING_MODE_ADAPTIVE))) ||
         (id==DONGLE_SETTING_PAUSE_WHEN_ASLEEP && s->firmware_major<8)) return false;
     return s->reports[index].known || (s->profile && setting_explicit_choice(id)) ||
         (id==DONGLE_SETTING_ALLOW_OFF && s->profile && s->profile->silent_allow_off);

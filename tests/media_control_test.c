@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <assert.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -25,13 +26,17 @@ static unsigned ready_queries;
 static uint32_t test_time_us;
 static bool transfer_pending;
 static uint8_t transfer_report[3];
-static bool audio_available;
-static bool streaming = true, owned = true, mic;
+static bool audio_available=true;
+static bool streaming = true, owned = true, mic, call_mic;
 static uint32_t visit, capture;
+static uint32_t controls_epoch, avrcp_epoch;
+uint32_t bt_volume_channel_epoch(void) {return avrcp_epoch;}
+uint32_t aacp_media_controls_epoch(void) {return controls_epoch;}
 uint32_t aacp_audio_ownership_epoch(void) { return visit; }
 uint32_t usb_mic_request_generation(void) { return capture; }
 bool get_usb_streaming(void) { return streaming; }
 bool usb_mic_requested(void) { return mic; }
+bool aacp_mic_requested(void) { return call_mic; }
 bool aacp_audio_owned(void) { return owned; }
 static uint8_t motion_rate;
 static unsigned motion_reports;
@@ -91,6 +96,129 @@ static void fresh_host(void) {
     count = 0;
 }
 
+static char delivery[144];
+static int delivery_write(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(delivery, sizeof(delivery), format, args);
+    va_end(args);
+    assert(n > 0 && (size_t)n < sizeof(delivery));
+    return n;
+}
+
+static void check_delivery(unsigned play, unsigned pause, unsigned toggle,
+                           unsigned toggle_pause, unsigned last, unsigned last_us) {
+    char expected[sizeof(delivery)];
+    snprintf(expected, sizeof(expected),
+             "[HID] play=%u pause=%u toggle=%u toggle_pause=%u last=%u last_us=%u\n",
+             play, pause, toggle, toggle_pause, last, last_us);
+    usb_media_delivery_report(delivery_write);
+    assert(!strcmp(delivery, expected));
+}
+
+static void test_media_delivery(void) {
+    fresh_host();
+    assert(usb_media_enqueue(USB_MEDIA_SHARED_PAUSE));
+    assert(usb_media_enqueue(USB_MEDIA_SHARED_PLAY));
+    // An idle host must never see a toggle for either shared intent. A
+    // cancellation of a takeover or wear command doesn't cancel this press.
+    streaming = false;
+    usb_media_cancel_pause();
+    usb_media_cancel_automatic();
+    reject_report = true;
+    tick();
+    assert(!count);
+    reject_report = false;
+    tick();
+    assert(count == 1 && reports[0] == 0xb1);
+    const uint8_t other[] = {1, 0xb0, 0};
+    tud_hid_report_complete_cb(0, other, sizeof(other));
+    tud_hid_report_complete_cb(1, transfer_report, sizeof(transfer_report));
+    check_delivery(0, 0, 0, 0, 0, 0);
+    test_time_us = 101;
+    complete_transfer(true);
+    tud_hid_report_complete_cb(0, transfer_report, sizeof(transfer_report));
+    check_delivery(0, 1, 0, 0, 0xb1, 101);
+    tick(); tick();
+    assert(count == 3 && !reports[1] && reports[2] == 0xb0);
+    test_time_us = 105;
+    ++controls_epoch;
+    ++visit; // A submitted press still completes and needs a release.
+    tick(); tick();
+    assert(count == 4 && !reports[3]);
+    check_delivery(1, 1, 0, 0, 0xb0, 105);
+    streaming = true;
+    assert(usb_media_enqueue(USB_MEDIA_PAUSE));
+    test_time_us = 110;
+    tick(); tick();
+    check_delivery(1, 1, 1, 1, 0xcd, 110);
+    assert(usb_media_enqueue(USB_MEDIA_PLAY));
+    test_time_us = 115;
+    tick(); tick();
+    check_delivery(1, 1, 2, 1, 0xcd, 115);
+
+    // Unacknowledged, failed, and reset transfers are not deliveries.
+    assert(usb_media_enqueue(USB_MEDIA_SHARED_PLAY));
+    tick(); complete_transfer(false); tick(); tick();
+    assert(usb_media_enqueue(USB_MEDIA_SHARED_PAUSE));
+    tick();
+    usb_media_set_available(false);
+    complete_transfer(true);
+    check_delivery(1, 1, 2, 1, 0xcd, 115);
+    fresh_host();
+    test_time_us = 120;
+    assert(usb_media_enqueue(USB_MEDIA_PAUSE_ONLY));
+    tick(); tick();
+    assert(usb_media_enqueue(USB_MEDIA_AUTO_PLAY));
+    tick(); usb_media_cancel_automatic(); tick();
+    check_delivery(2, 2, 2, 1, 0xb0, 120);
+    assert(!usb_media_pause_sent() && !usb_media_play_sent());
+    usb_media_set_available(false);
+    complete_transfer(true);
+    test_time_us = count = 0;
+}
+
+static void test_shared_press_lifetime(void) {
+    const enum usb_media_command commands[] = {USB_MEDIA_SHARED_PLAY, USB_MEDIA_SHARED_PAUSE};
+    for (unsigned i = 0; i < 2; ++i) {
+        fresh_host();
+        mic = true;
+        assert(!usb_media_enqueue(commands[i]));
+        mic = false;
+        call_mic = true;
+        assert(!usb_media_enqueue(commands[i]));
+        call_mic = false;
+        tick();
+        assert(!count);
+        for (unsigned change = 0; change < 8; ++change) {
+            fresh_host();
+            test_time_us = UINT32_MAX - 100u;
+            assert(usb_media_enqueue(commands[i]));
+            reject_report = true;
+            tick();
+            assert(!count);
+            reject_report = false;
+            switch (change) {
+                case 0: test_time_us += 499999u; break;
+                case 1: test_time_us += 500000u; break;
+                case 2: ++controls_epoch; break;
+                case 3: ++visit; break;
+                case 4: capture += 2; break;
+                case 5: mic = true; break;
+                case 6: owned = false; break;
+                case 7: audio_available = false; break;
+            }
+            tick();
+            mic = false;
+            owned = audio_available = true;
+            tick(); tick();
+            if (change) assert(!count);
+            else assert(count == 2 && reports[0] == (i ? 0xb1 : 0xb0) && !reports[1]);
+        }
+    }
+    test_time_us = 0;
+}
+
 static void test_shared_motion_interface(void) {
     fresh_host();
     uint8_t rate = 100;
@@ -147,6 +275,32 @@ static void test_media_deadline_wrap(void) {
     test_time_us = 0;
 }
 
+static void test_delegated_previous(void) {
+    fresh_host();
+    uint32_t generation=usb_media_generation();
+    assert(!usb_media_enqueue_stem_previous(generation+2,capture,100));
+    assert(!usb_media_enqueue_stem_previous(generation,capture+2,100));
+    assert(!usb_media_enqueue_stem_previous(generation,capture,0));
+    mic=true;assert(!usb_media_enqueue_stem_previous(generation,capture,100));mic=false;
+    tick();assert(!count);
+    for(unsigned change=0;change<5;change++) {
+        fresh_host();test_time_us=UINT32_MAX-100u;
+        assert(usb_media_enqueue_stem_previous(usb_media_generation(),capture,10));
+        ready=false;usb_media_task();
+        switch(change) {
+            case 0: test_time_us+=9999;break;
+            case 1: test_time_us+=10000;break;
+            case 2: ++controls_epoch;break;
+            case 3: capture+=2;break;
+            case 4: mic=true;break;
+        }
+        tick();mic=false;++controls_epoch;tick();
+        if(!change)assert(count==2 && reports[0]==0xb6 && !reports[1]);
+        else assert(!count);
+    }
+    test_time_us=0;
+}
+
 static void test_failed_release_is_retried(void) {
     fresh_host();
     assert(usb_media_enqueue(USB_MEDIA_NEXT));
@@ -193,6 +347,27 @@ static void test_automatic_pause_is_not_a_toggle(void) {
 }
 
 static void test_fast_handoff(void) {
+    // AVRCP can reconnect without an AACP handoff or USB re-enumeration.
+    fresh_host();
+    assert(usb_media_enqueue(USB_MEDIA_PLAY));
+    assert(usb_media_enqueue(USB_MEDIA_PLAY));
+    assert(usb_media_enqueue(USB_MEDIA_SHARED_PLAY));
+    assert(usb_media_enqueue(USB_MEDIA_NEXT));
+    assert(usb_media_enqueue_stem_previous(usb_media_generation(),capture,100));
+    tick(); ++avrcp_epoch;
+    tick(); tick(); tick(); tick();
+    // Release the submitted key. A delegated AACP press is independent of AVRCP.
+    assert(count==4 && reports[0]==0xcd && !reports[1] && reports[2]==0xb6 && !reports[3]);
+    fresh_host();
+    assert(usb_media_enqueue(USB_MEDIA_NEXT));
+    ++controls_epoch; // Control handoff can precede the audio ownership edge.
+    tick();assert(!count);
+    // The relay can take over before USB re-enumerates. A press already sent
+    // must still receive its key-up, while a second queued press is retired.
+    fresh_host();
+    assert(usb_media_enqueue(USB_MEDIA_PLAY) && usb_media_enqueue(USB_MEDIA_NEXT));
+    tick();audio_available=false;tick();tick();audio_available=true;tick();
+    assert(count==2 && reports[0]==0xcd && !reports[1]);
     for (unsigned change=0; change<2; ++change) {
         fresh_host();
         assert(usb_media_enqueue(USB_MEDIA_AUTO_PLAY));
@@ -306,6 +481,7 @@ static void test_automatic_media_completion(void) {
 
 int main(void) {
     assert(!usb_media_enqueue(USB_MEDIA_PLAY));
+    test_media_delivery();
     usb_media_set_available(true);
     tick();
     assert(count == 1 && reports[0] == 0);
@@ -368,6 +544,8 @@ int main(void) {
     tick();
     assert(reports[count - 1] == 0);
     test_media_deadline_wrap();
+    test_shared_press_lifetime();
+    test_delegated_previous();
     test_failed_release_is_retried();
     test_automatic_pause_is_not_a_toggle();
     test_automatic_media_completion();

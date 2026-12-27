@@ -1,11 +1,19 @@
 # LibrePods features on the AirPods Dongle
 
-This guide compares the **0.2.2 Pico preview** with
-[LibrePods Pixel230, `36bd93db`](https://github.com/Ripthulhu/librepods/tree/36bd93db73230db9a80fe48bd24f0927693e5b34).
-The Pico talks directly to the AirPods. Use [the CLI](CLI.md) for the controls
-below or NTPods for Windows audio settings and spatial playback. LibrePods
-manages a phone's own Bluetooth connection independently. A phone can still
-send music to the [Bluetooth relay](PHONE-TRANSPORT.md).
+The Pico and LibrePods each talk to the AirPods over a
+[separate connection](PHONE-TRANSPORT.md). The original comparison used the
+0.2.2 Pico preview and [LibrePods Pixel230, `36bd93db`](https://github.com/Ripthulhu/librepods/tree/36bd93db73230db9a80fe48bd24f0927693e5b34).
+Links pinned to that revision document the source of a behavior. For the
+current USB contract, use the [feature table](CONTROL-EXTENSIONS.md#settings-rpc-additions).
+
+| Task | Pico and USB host |
+| --- | --- |
+| Track head movement | Pro 3 sends motion to the Pico. NTPods calibrates the buds and renders the Windows mix. [Motion report](USB-CONTROL.md#pose-report) |
+| Read heart rate | [Feature 37](USB-CONTROL.md#heart-rate) lets the Windows dongle edition request a live reading. USB delivery is unverified. |
+| Detect head gestures | The Pico has no local nod or shake actions. |
+| Use an existing hearing fitting | [Guarded settings](SETTINGS-PARITY.md#hearing-transaction-details) and [read-only backup](#hearing-profiles) are separate workflows. |
+| Assign custom actions | The host handles [triple presses](#stem-controls-and-host-specific-features). Other gestures remain native. |
+| Check a suspected failure | [Read saved results or a receiver report](#diagnostics) before interpreting counters. |
 
 ## AirPods firmware
 
@@ -53,7 +61,7 @@ It checks the current stream and request before trusting a delay report.
 The preview handles two failures on USB. A fresh zero on verification of a
 previously accepted low target or a sustained packet deficit while the
 normal buffer settles can trigger one more measurement. A single late
-packet still has time to catch up. For both USB and relay, a real media
+packet still has time to catch up. A real media
 stop permits a failed normal-buffer restore to retry. Reopening only the
 control channel does not restart this retry cycle. If distortion persists,
 close the mic and use [Restart Audio](USB-CONTROL.md#restart-audio) during
@@ -84,6 +92,25 @@ A busy transmit queue defers the attempt by 250 ms. An unknown
 role alone cannot overwrite a valid mapping. [Motion status](USB-CONTROL.md#motion-status)
 separates incoming reports, usable samples and USB publication.
 
+### Sensor evidence
+
+The [motion parser](../src/btstack/head_motion.c) matches the Pro 3
+SensorDataWX `devmotion6` descriptor, including Apple vendor 1452,
+maximum report size 191 and the complete HID descriptor. Service IDs
+belong to that discovery session. The firmware does not subscribe to
+other sensors simply because they use the same AACP opcode.
+
+| Pro 3 9B47 observation | What the Pico can use |
+| --- | --- |
+| WX type 5 pair | Two 56-byte reports for one service with increasing positive timestamps and one shared two-byte trailer. Only the newer pose reaches the USB mailbox. Type 7 accepts one packed entry. |
+| WX type 1 or 3, length-delimited field 6 containing `08 <id>` | Retire the named service, even during shutdown. A new sensor at that address must never receive the old sensor's pending stop. Other field 6 meanings remain unresolved. |
+| AACP `0x55` with body `01 01 00 xx` | Preserve the raw byte in [feature 30](USB-CONTROL.md#motion-status). Its units are unknown. |
+
+[Motion tests](../tests/head_motion_test.c) cover split packets, withdrawal,
+replacement, stop and rediscovery. [Control tests](../tests/aacp_test.c)
+cover the advertised byte and primary changes. The tests exercise parser
+and lifecycle behavior. Actual delivery cadence requires a live host.
+
 ## Diagnostics
 
 Use the following subcommands with `python tools/airpods.py`.
@@ -111,7 +138,7 @@ alone cannot establish battery health as a percentage.
 
 ## Hearing profiles
 
-The USB CLI can [save and compare a profile](CLI.md#hearing-profile-backup)
+The USB CLI and NTPods can [save and compare a profile](CLI.md#hearing-profile-backup)
 for Pro 3 on 9B47. The file follows LibrePods' pair-specific format with
 a CRC. Use the same pair for comparison after reconnecting. The command
 is read-only. Pixel tone playback, hearing-test calibration and automated
@@ -128,11 +155,13 @@ the exception after one charge.
 
 ## Stem controls and host-specific features
 
-The dongle keeps native media controls. LibrePods' custom app actions, camera
-shortcuts and scrolling need a host that can handle every delegated gesture
-and restore native actions on disconnect. The Pico leaves delegation disabled.
-The following [stem protocol details](https://github.com/Ripthulhu/librepods/blob/36bd93db73230db9a80fe48bd24f0927693e5b34/docs/stem-controls.md)
-matter if adding a Windows consumer.
+The dongle uses native media controls by default. NTPods or the CLI can
+temporarily take over [triple presses on both stems](USB-CONTROL.md#triple-press-shortcuts).
+Each side can use Previous Track, Hearing Aid or Conversation Awareness.
+LibrePods' custom app actions, camera shortcuts and scrolling remain Android
+features. See the [stem protocol details](https://github.com/Ripthulhu/librepods/blob/36bd93db73230db9a80fe48bd24f0927693e5b34/docs/stem-controls.md).
+
+### Stem protocol evidence
 
 Classified events have the exact form
 `04 00 04 00 19 00 event bud`, where bud 1 is left and 2 is right.
@@ -151,13 +180,53 @@ one gesture requires handling that gesture from both buds. Delegating single
 press also suppresses native double/triple fallback. Its owner must request
 the full click family (`0x07`) and supply the missing actions.
 
-To replace swipes, clear `0x39`, then set Button Send `0x05=1`. Leaving it requires `0x05=0` before restoring the current
-selective mask. Any nonzero value enables Button Send, including 2. The broad mode
-also owns clicks and holds, so it cannot be enabled merely to observe swipes.
+LibrePods clears `0x39` before setting Button Send `0x05=1` for swipes.
+It clears Button Send with `0x05=0` before restoring the current selective
+mask. Any nonzero value enables Button Send, including 2. This broad mode
+also owns clicks and holds, so it cannot passively observe swipes.
 LibrePods establishes `0x05=0` on a fresh accepted Pro 3 session because a
 firmware reset of that field on reconnect has not been established.
 
-A future host implementation needs an event sequence, bounded buffering,
-ownership tied to the exact control session and restoration on calls,
-handoff, client loss or timeout. A completed host write alone cannot confirm
-the AirPods applied that policy.
+The Pico only requests the triple-press bit. It clears Button Send on Pro 3
+before applying the mask and never enables broad forwarding. It drops queued
+events when ownership changes and requests native behavior again when the
+lease ends. A completed mask write only confirms local submission.
+
+### Two connected hosts
+
+The [Pro 3 firmware trace](https://github.com/Ripthulhu/librepods/blob/36bd93db73230db9a80fe48bd24f0927693e5b34/docs/airpods-pro3-9b47/evidence/implementation-opportunities/gestures/FINDINGS.md#the-mask-is-per-host-peer-not-per-bud)
+shows why the returning host must reapply its mask. A nonzero write selects
+that peer and clears the other peer's selection while preserving its mask.
+A zero write clears the sender's selection without selecting the other peer.
+The host list alone cannot establish which player should receive a press.
+
+When a phone plays directly to the AirPods, the Pico releases its shortcuts
+and ignores stale media commands. On return, NTPods checks the PC's audio
+ownership before renewing delegation. Opening the shortcut settings never
+requests an audio takeover.
+
+Delegated presses arrive as AACP events. The buds normally dispatch Play,
+Pause and Next separately over AVRCP. Losing a delegated press during a
+switch can leave it unhandled. Replaying it on the next player would risk
+changing unrelated playback.
+
+### Checking a handoff on hardware
+
+Use two distinguishable tracks with the phone connected directly to the
+AirPods. Keep both Bluetooth connections open. Check the actual player
+positions as well as which track you hear.
+
+1. Start on PC. Pause and resume with the stem. Check that the phone stays
+   paused and that one right triple press changes Conversation Awareness once.
+2. Start the phone track. Pause and resume it with a single press before
+   any automatic return to PC. Confirm Windows receives no media key.
+3. Let PC playback return. Confirm Play and Next reach only Windows and the
+   Windows triple-press assignment works again without reopening settings.
+4. Repeat with a short phone sound and both players initially paused.
+   Record a press that reached neither host separately from a press that
+   reached the wrong one.
+
+The Pico can discard a queued key. It cannot retract a press already sent
+to Windows or instruct a directly connected phone to replay it. A USB
+report showing the shortcut mask was sent cannot establish which host
+received the next physical press.

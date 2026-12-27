@@ -356,7 +356,7 @@ static void fill_usb_queue_to(unsigned frames) {
     }
 }
 
-static void automatic_refill_reserves_overdue_pcm(void) {
+static void automatic_refill_reserves_overdue_pcm(uint16_t target) {
     // The PC reported 114 ms, gained 1,152 frames, then needed 20 and 48
     // zero frames 101 and 110 ms after the reserve stop. Model the outstanding
     // work and timer phases with uninterrupted, fixed-rate USB.
@@ -365,8 +365,10 @@ static void automatic_refill_reserves_overdue_pcm(void) {
     host_scheduled_rate = schedule_feedback;
     fill_usb_queue_to(1180);
     advance(28);
-    playback_game = (playback_game_t){.target = 150};
-    playback_adjust_request(&playback_adjust, 1140, 150);
+    playback_game = (playback_game_t){.target = target};
+    // Both initial normal playback and a Game Mode return request 36 ms of gain.
+    playback_adjust_request(&playback_adjust, target == 150 ? 1140 : 140, target);
+    assert(playback_adjust.goal_frames == 36u * 48u);
     playback_adjust.automatic_refill = true;
     encode_cost = 9;
     unsigned start = now;
@@ -529,7 +531,8 @@ int main(void) {
     cancel_low_usb_reserve_game_off();
 #if AIRPODS_USB_EXPLICIT_FEEDBACK
     game_off_preserves_one_burst();
-    automatic_refill_reserves_overdue_pcm();
+    automatic_refill_reserves_overdue_pcm(150);
+    automatic_refill_reserves_overdue_pcm(60);
     automatic_refill_respects_clock_phase();
     usb_feedback_preserves_playback_after_normal_refill();
 #endif

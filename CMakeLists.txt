@@ -6,7 +6,7 @@ set(PICO_BOARD pico2_w CACHE STRING "Board type")
 set(PICOTOOL_FORCE_FETCH_FROM_GIT 1)
 set(PICOTOOL_GIT_BRANCH 2041936441b48a3cc53ae3da9e805229fe8f4e18)
 include(pico_sdk_import.cmake)
-project(airpods_dongle VERSION 0.2.2 LANGUAGES C CXX ASM)
+project(airpods_dongle VERSION 0.2.3 LANGUAGES C CXX ASM)
 option(AIRPODS_USB_FLOAT "Expose float and integer PCM32 USB input alongside S16 compatibility" ON)
 option(AIRPODS_HEAD_TRACKING "Expose the AirPods Pro 3 motion preview over USB HID" OFF)
 option(AIRPODS_MIC_QUEUE_TIMING "Trace compressed microphone queue overruns" OFF)
@@ -14,8 +14,17 @@ option(AIRPODS_PIXEL_PACKET_PACING "Pace USB AAC-ELD transitions using fixed PCM
 option(AIRPODS_USB_ELD_RTP_RESTART "Restart USB AAC-ELD counters after accepted AVDTP Suspend and Start" ON)
 option(AIRPODS_USB_EXPLICIT_FEEDBACK "Use asynchronous UAC2 playback with explicit 48 kHz clock feedback" ON)
 option(AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL "Use steady Game Mode pacing with 50 Hz head tracking; OFF selects legacy 60 ms / 30 Hz" ON)
+option(AIRPODS_LEGACY_PHONE_RELAY "Include Bluetooth phone input codecs, pairing and RFCOMM control" OFF)
 option(AIRPODS_ENABLE_BLUETOOTH_CALLS "Experimental HFP/SCO calls; CYW43 firmware can stall (pico-sdk issue 1461)" OFF)
+if(AIRPODS_ENABLE_BLUETOOTH_CALLS AND NOT AIRPODS_LEGACY_PHONE_RELAY)
+    message(FATAL_ERROR "Bluetooth calls require AIRPODS_LEGACY_PHONE_RELAY")
+endif()
 option(AIRPODS_EXPERIMENTAL_RADIO0076 "Offline-review .0076 radio preview; not hardware-qualified" OFF)
+option(AIRPODS_RADIO_STUDY "Capture CYW43 timing and allow USB-requested clock or retry samples" OFF)
+option(AIRPODS_TEST_USB_A2DP_PRIORITY "Radio study B: prioritize ordinary USB stereo on .0076" OFF)
+if(AIRPODS_TEST_USB_A2DP_PRIORITY AND NOT AIRPODS_RADIO_STUDY)
+    message(FATAL_ERROR "The priority comparison requires AIRPODS_RADIO_STUDY")
+endif()
 set(AACELD_CBR_BANDWIDTH 20000 CACHE STRING "AAC-ELD CBR bandwidth in Hz; 0 uses FDK automatic selection")
 set_property(CACHE AACELD_CBR_BANDWIDTH PROPERTY STRINGS 0 16000 18000 20000)
 if(NOT AACELD_CBR_BANDWIDTH MATCHES "^(0|16000|18000|20000)$")
@@ -49,14 +58,7 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build static codec libraries" FORCE)
 set(BUILD_PROGRAMS OFF CACHE BOOL "No desktop codec tools" FORCE)
 add_subdirectory(3rd-party/fdk-aac)
 target_compile_definitions(fdk-aac PUBLIC FDK_DONGLE_PCM32=1 PRIVATE FDK_AIRPODS_PROFILE=1)
-file(GLOB lhdc_sources CONFIGURE_DEPENDS "3rd-party/lhdcv5/decoder/*.c")
-add_library(lhdcv5 STATIC 3rd-party/lhdcv5/lhdc48.c ${lhdc_sources})
-target_include_directories(lhdcv5 PUBLIC 3rd-party/lhdcv5
-    PRIVATE 3rd-party/lhdcv5/decoder 3rd-party/lhdcv5/port)
-target_compile_options(lhdcv5 PRIVATE -ffp-contract=off)
-target_link_libraries(lhdcv5 PRIVATE pico_stdlib m)
 set(codec_fingerprint "${CMAKE_CURRENT_BINARY_DIR}/codec_fingerprint.c")
-set(lhdc_fingerprint "${CMAKE_CURRENT_BINARY_DIR}/lhdc_fingerprint.c")
 set(source_identity "${CMAKE_CURRENT_BINARY_DIR}/source_identity.c")
 # Check HEAD on every build, including reuse of a build directory after switching commits.
 add_custom_target(airpods_source_stamp
@@ -69,11 +71,6 @@ add_custom_command(OUTPUT "${codec_fingerprint}"
         --library "$<TARGET_FILE:fdk-aac>" --output "${codec_fingerprint}"
     DEPENDS fdk-aac "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/stamp.py"
     VERBATIM)
-add_custom_command(OUTPUT "${lhdc_fingerprint}"
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/stamp.py"
-        --label LHDC --library "$<TARGET_FILE:lhdcv5>" --output "${lhdc_fingerprint}"
-    DEPENDS lhdcv5 "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/stamp.py"
-    VERBATIM)
 set(airpods_project_sources
     src/main.c
     src/pico_w_led.c
@@ -85,18 +82,12 @@ set(airpods_project_sources
     src/btstack/bluetooth_debug_console.c
     src/btstack/btstack_hci.c
     src/btstack/btstack_ble_scan.c
+    src/btstack/case_find.c
     src/btstack/btstack_aacp.c
     src/btstack/btstack_att.c
     src/btstack/aacp_mic_dec.c
-    src/btstack/phone_sink.c
-    src/btstack/phone_call.c
-    src/btstack/phone_call_audio.c
-    src/btstack/phone_control.c
     src/btstack/dongle_finder.c
     src/btstack/dongle_case_battery.c
-    src/btstack/phone_codec.c
-    src/btstack/phone_worker.c
-    src/btstack/phone_benchmark.c
     src/tinyusb/uac.c
     src/tinyusb/usb_descriptors.c
     src/tinyusb/debug_cdc.c
@@ -106,26 +97,61 @@ set(airpods_project_sources
     src/tinyusb/dongle_features.c
     src/tinyusb/airpods_update.c
 )
+if(AIRPODS_LEGACY_PHONE_RELAY)
+    file(GLOB lhdc_sources CONFIGURE_DEPENDS "3rd-party/lhdcv5/decoder/*.c")
+    add_library(lhdcv5 STATIC 3rd-party/lhdcv5/lhdc48.c ${lhdc_sources})
+    target_include_directories(lhdcv5 PUBLIC 3rd-party/lhdcv5
+        PRIVATE 3rd-party/lhdcv5/decoder 3rd-party/lhdcv5/port)
+    target_compile_options(lhdcv5 PRIVATE -ffp-contract=off)
+    target_link_libraries(lhdcv5 PRIVATE pico_stdlib m)
+    if(AIRPODS_RADIO_STUDY)
+        # Reclaim the LHDC decoder's 644-byte reciprocal cache for tracing.
+        target_compile_definitions(lhdcv5 PRIVATE LHDC_DIRECT_RECIPROCAL=1)
+    endif()
+    set(lhdc_fingerprint "${CMAKE_CURRENT_BINARY_DIR}/lhdc_fingerprint.c")
+    add_custom_command(OUTPUT "${lhdc_fingerprint}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/stamp.py"
+            --label LHDC --library "$<TARGET_FILE:lhdcv5>" --output "${lhdc_fingerprint}"
+        DEPENDS lhdcv5 "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/stamp.py"
+        VERBATIM)
+    list(APPEND airpods_project_sources "${lhdc_fingerprint}"
+        src/btstack/phone_sink.c
+        src/btstack/phone_call.c
+        src/btstack/phone_call_audio.c
+        src/btstack/phone_control.c
+        src/btstack/phone_codec.c
+        src/btstack/phone_worker.c
+        src/btstack/phone_benchmark.c)
+endif()
 if(AIRPODS_HEAD_TRACKING)
     list(APPEND airpods_project_sources src/btstack/head_motion.c src/tinyusb/motion_usb.c)
+endif()
+if(AIRPODS_RADIO_STUDY)
+    if(NOT AIRPODS_EXPERIMENTAL_RADIO0076)
+        message(FATAL_ERROR "The radio comparison requires the .0076 production radio")
+    endif()
+    list(APPEND airpods_project_sources src/btstack/radio_study.c)
 endif()
 # The project's own C is held to the same warning bar as the host tests; SDK, BTstack,
 # TinyUSB and 3rd-party sources keep their upstream flags.
 set(airpods_project_warning_flags -Wall -Wextra -Werror)
-set_source_files_properties(${airpods_project_sources} "${codec_fingerprint}" "${lhdc_fingerprint}" "${source_identity}"
+set_source_files_properties(${airpods_project_sources} "${codec_fingerprint}" "${source_identity}"
     PROPERTIES COMPILE_OPTIONS "${airpods_project_warning_flags}")
 add_executable(airpods_dongle
     "${codec_fingerprint}"
-    "${lhdc_fingerprint}"
     "${source_identity}"
     ${airpods_project_sources}
-    3rd-party/libfreeaptx/freeaptx.c
 )
 add_dependencies(airpods_dongle airpods_source_stamp)
+if(AIRPODS_RADIO_STUDY)
+    target_compile_definitions(airpods_dongle PRIVATE AIRPODS_RADIO_STUDY=1
+        AIRPODS_TEST_USB_A2DP_PRIORITY=$<BOOL:${AIRPODS_TEST_USB_A2DP_PRIORITY}>)
+    target_link_options(airpods_dongle PRIVATE -Wl,--wrap=cybt_get_bt_buf_index
+        -Wl,--wrap=cyw43_bluetooth_hci_read -Wl,--wrap=cyw43_bluetooth_hci_write)
+endif()
 target_include_directories(airpods_dongle PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}"
     3rd-party/fdk-aac
-    3rd-party/libfreeaptx
 )
 # FDK's public headers define static helpers (FDK_audio.h) that every includer leaves unused;
 # treat them as system headers so the project warning flags judge only project code.
@@ -136,9 +162,16 @@ target_include_directories(airpods_dongle SYSTEM PRIVATE
 )
 target_link_libraries(airpods_dongle PRIVATE
     pico_stdlib pico_multicore pico_btstack_ble pico_btstack_classic pico_btstack_cyw43
-    pico_cyw43_arch_threadsafe_background pico_btstack_sbc_encoder pico_btstack_sbc_decoder
-    tinyusb_device tinyusb_board fdk-aac lhdcv5
+    pico_cyw43_arch_threadsafe_background pico_btstack_sbc_encoder
+    tinyusb_device tinyusb_board fdk-aac
 )
+if(AIRPODS_LEGACY_PHONE_RELAY)
+    target_sources(airpods_dongle PRIVATE 3rd-party/libfreeaptx/freeaptx.c)
+    target_include_directories(airpods_dongle PRIVATE 3rd-party/libfreeaptx)
+    target_link_libraries(airpods_dongle PRIVATE pico_btstack_sbc_decoder lhdcv5)
+    target_link_options(airpods_dongle PRIVATE "-Wl,--undefined=airpods_lhdc_fingerprint"
+        "-Wl,--undefined=airpods_phone_worker_storage_bytes")
+endif()
 if(AIRPODS_EXPERIMENTAL_RADIO0076)
     set(radio0076_dir "${CMAKE_CURRENT_LIST_DIR}/src/radio0076")
     execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/tools/check_radio0076.py"
@@ -169,8 +202,6 @@ pico_enable_stdio_uart(airpods_dongle 0)
 target_link_options(airpods_dongle PRIVATE "-Wl,--undefined=airpods_codec_fingerprint")
 target_link_options(airpods_dongle PRIVATE "-Wl,--undefined=airpods_source_identity")
 target_link_options(airpods_dongle PRIVATE "-Wl,--undefined=airpods_eld_cbr_bandwidth_hz")
-target_link_options(airpods_dongle PRIVATE "-Wl,--undefined=airpods_lhdc_fingerprint"
-    "-Wl,--undefined=airpods_phone_worker_storage_bytes")
 target_compile_definitions(airpods_dongle PRIVATE
     $<$<BOOL:${AIRPODS_PIXEL_PACKET_PACING}>:AIRPODS_PIXEL_PACKET_PACING=1>
     $<$<BOOL:${AIRPODS_USB_ELD_RTP_RESTART}>:AIRPODS_USB_ELD_RTP_RESTART=1>
@@ -183,6 +214,7 @@ target_compile_definitions(airpods_dongle PRIVATE
     AIRPODS_USB_FLOAT=$<BOOL:${AIRPODS_USB_FLOAT}>
     AIRPODS_HEAD_TRACKING=$<BOOL:${AIRPODS_HEAD_TRACKING}>
     $<$<BOOL:${AIRPODS_MIC_QUEUE_TIMING}>:DONGLE_MIC_QUEUE_TIMING=1>
+    AIRPODS_LEGACY_PHONE_RELAY=$<BOOL:${AIRPODS_LEGACY_PHONE_RELAY}>
     AIRPODS_ENABLE_BLUETOOTH_CALLS=$<BOOL:${AIRPODS_ENABLE_BLUETOOTH_CALLS}>
     CYW43_LWIP=0 CYW43_PIO_CLOCK_DIV_DYNAMIC=1 ENABLE_RIJNDAEL_DECRYPT=1 PICO_MALLOC_PANIC=0 PICO_USE_MALLOC_MUTEX=1
     PICO_CORE1_STACK_SIZE=0 PICO_STACK_SIZE=16384 PICO_USE_STACK_GUARDS=1
@@ -202,11 +234,19 @@ include(tools/codec_probe/publish.cmake)
 set(codec_check_command
     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/run.py"
     --firmware "$<TARGET_FILE:airpods_dongle>" --library "$<TARGET_FILE:fdk-aac>"
-    --lhdc-library "$<TARGET_FILE:lhdcv5>"
     --compiler "${CMAKE_C_COMPILER}" --nm "${CMAKE_NM}"
     --picotool "$<TARGET_FILE:picotool>" --uf2-family "${PICO_PLATFORM}"
     --eld-cbr-bandwidth "${AACELD_CBR_BANDWIDTH}"
     --output "${CMAKE_CURRENT_BINARY_DIR}/codec-probe")
+if(AIRPODS_LEGACY_PHONE_RELAY)
+    list(APPEND codec_check_command --lhdc-library "$<TARGET_FILE:lhdcv5>")
+    set_property(TARGET airpods_dongle APPEND PROPERTY LINK_DEPENDS
+        "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/lhdc_quality.h"
+        "${CMAKE_CURRENT_LIST_DIR}/3rd-party/lhdcv5/lhdc48_bench_fixture.h"
+        "${CMAKE_CURRENT_LIST_DIR}/tests/lhdc/music_reference.h")
+else()
+    list(APPEND codec_check_command --usb-only)
+endif()
 if(AIRPODS_USB_EXPLICIT_FEEDBACK)
     list(APPEND codec_check_command --usb-explicit-feedback)
 endif()
@@ -223,15 +263,12 @@ set_property(TARGET airpods_dongle APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/run.py"
     "${CMAKE_CURRENT_LIST_DIR}/tools/check_usb_audio.py"
     "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/probe.c"
-    "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/lhdc_quality.h"
     "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/publish.cmake"
     "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/profile_checks.h"
     "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/startup.c"
-    "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/probe.ld"
-    "${CMAKE_CURRENT_LIST_DIR}/3rd-party/lhdcv5/lhdc48_bench_fixture.h"
-    "${CMAKE_CURRENT_LIST_DIR}/tests/lhdc/music_reference.h")
+    "${CMAKE_CURRENT_LIST_DIR}/tools/codec_probe/probe.ld")
 add_custom_target(check_codec_memory COMMAND ${codec_check_command}
-    DEPENDS airpods_dongle fdk-aac lhdcv5 VERBATIM)
+    DEPENDS airpods_dongle fdk-aac VERBATIM)
 add_custom_target(check_sdk ALL
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/tools/prepare_sdk.py"
         --sdk "${PICO_SDK_PATH}" --check

@@ -9,6 +9,7 @@
 #include "btstack/btstack_hci.h"
 #include "btstack/btstack_ble_scan.h"
 #include "btstack/btstack_aacp.h"
+#include "tinyusb/media_control.h"
 #if AIRPODS_HEAD_TRACKING
 #include "btstack/head_motion.h"
 #include "tinyusb/motion_usb.h"
@@ -16,10 +17,12 @@
 #include "btstack/aacp_mic_dec.h"
 #include "btstack/mic_decoder_lifecycle.h"
 #include "btstack/phone_sink.h"
+#include "btstack/phone_call.h"
+#if AIRPODS_LEGACY_PHONE_RELAY
 #include "btstack/phone_worker.h"
 #include "btstack/phone_benchmark.h"
 #include "btstack/phone_control.h"
-#include "btstack/phone_call.h"
+#endif
 #include "btstack/dongle_finder.h"
 #include "tinyusb/dongle_features.h"
 
@@ -99,6 +102,23 @@ static void install_bluetooth_irq_measurement(async_context_threadsafe_backgroun
     restore_interrupts(flags);
 }
 
+static void run_prepared_encoder(void) {
+    uint32_t irq = save_and_disable_interrupts();
+    uint32_t encode_started = time_us_32(), usb_before = usb_service_metric.total_us;
+    uint32_t bt_before = bt_irq_us;
+    restore_interrupts(irq);
+    if (!dongle_playback_encode_run()) return;
+    irq = save_and_disable_interrupts();
+    uint32_t step = time_us_32() - encode_started;
+    uint32_t usb = usb_service_metric.total_us - usb_before;
+    uint32_t bt = bt_irq_us - bt_before;
+    restore_interrupts(irq);
+    ++encode_step_count;
+    encode_step_us += step;
+    encode_usb_us += usb;
+    encode_bt_us += bt;
+}
+
 static void realtime_work_print(diagnostic_write_t write, unsigned row) {
     if (row == 0) {
         uint32_t irq = save_and_disable_interrupts();
@@ -158,12 +178,16 @@ static void realtime_metrics_print(diagnostic_write_t write, unsigned row) {
         restore_interrupts(irq);
         uint32_t system_hz = clock_get_hz(clk_sys);
         uint32_t divider256 = radio_clock_divider256(system_hz);
+        unsigned long phone_decode_max = 0;
+#if AIRPODS_LEGACY_PHONE_RELAY
+        phone_decode_max = phone_worker_max_decode_us();
+#endif
         write("[TIMING] cpu_hz=%lu spi_hz=%lu usb_calls=%lu usb_max_us=%lu usb_gap_max_us=%lu usb_over500=%lu bt_calls=%lu bt_max_us=%lu bt_gap_max_us=%lu phone_decode_max_us=%lu\n",
                (unsigned long)system_hz, (unsigned long)((uint64_t)system_hz * 128u / divider256),
                (unsigned long)usb.count, (unsigned long)usb.max_us, (unsigned long)usb.max_gap_us,
                (unsigned long)usb.overruns, (unsigned long)bluetooth.count,
                (unsigned long)bluetooth.max_us, (unsigned long)bluetooth.max_gap_us,
-               (unsigned long)phone_worker_max_decode_us());
+               phone_decode_max);
     } else if (row == 1) {
         write("[ENCODER] cancelled=%lu\n", (unsigned long)dongle_playback_encode_cancelled());
     } else if (row == 2) {
@@ -214,7 +238,9 @@ void aacp_mic_dec_wake_worker(void) {
     __sev();
 }
 
+#if AIRPODS_LEGACY_PHONE_RELAY
 void phone_worker_wake(void) { __sev(); }
+#endif
 
 static void codec_core_entry(void) {
     bool safe = flash_safe_execute_core_init();
@@ -222,7 +248,10 @@ static void codec_core_entry(void) {
     __sev();
     for (;;) {
         if (!safe) { __wfe(); continue; }
-        if (!phone_worker_step() && !aacp_mic_dec_worker_step()) __wfe();
+#if AIRPODS_LEGACY_PHONE_RELAY
+        if (phone_worker_step()) continue;
+#endif
+        if (!aacp_mic_dec_worker_step()) __wfe();
     }
 }
 
@@ -276,7 +305,9 @@ static bool __no_inline_not_in_flash_func(get_bootsel_button)() {
 static atomic_bool btn_single_pending;
 static atomic_bool btn_double_pending;
 static atomic_bool btn_long_pending;
+#if AIRPODS_LEGACY_PHONE_RELAY
 static atomic_bool btn_phone_pending;
+#endif
 
 void on_single_press(void){
     atomic_store(&btn_single_pending, true);
@@ -294,6 +325,7 @@ void on_long_press(void){
 static void process_button_actions(void){
     async_context_t *ctx = cyw43_arch_async_context();
 
+#if AIRPODS_LEGACY_PHONE_RELAY
     if (atomic_exchange(&btn_phone_pending, false)) {
         runtime_watch_set(WATCH_BUTTON_ACTION_LOCK);
         async_context_acquire_lock_blocking(ctx);
@@ -302,6 +334,7 @@ static void process_button_actions(void){
         runtime_watch_set(WATCH_BUTTON_ACTION_UNLOCK);
         async_context_release_lock(ctx);
     }
+#endif
 
     if (atomic_exchange(&btn_single_pending, false)) {
         runtime_watch_set(WATCH_BUTTON_ACTION_LOCK);
@@ -376,7 +409,10 @@ void check_bootsel_state(void)
 
                 // classify type of this press
                 if (press_len >= 3000000u) {
+#if AIRPODS_LEGACY_PHONE_RELAY
                     atomic_store(&btn_phone_pending, true);
+#endif
+                    // This hold stays reserved even when phone pairing is disabled.
                     button_gesture.pending = false;
                 } else if (press_len >= LONG_PRESS_MIN_US) {
                     on_long_press();
@@ -390,11 +426,14 @@ void check_bootsel_state(void)
         }
     }
 
-    // timeout: single tap
-    if (button_gesture_poll(&button_gesture, now) == BUTTON_GESTURE_SINGLE) on_single_press();
+    // Let a held second press cancel a pending tap before the timeout fires.
+    if (!debounced_state && button_gesture_poll(&button_gesture, now) == BUTTON_GESTURE_SINGLE) on_single_press();
 }
 
 
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
+__not_in_flash("usb_timer_callback")
+#endif
 bool usb_timer_callback(repeating_timer_t *rt){
     hw_set_bits(&watchdog_hw->scratch[0],RUNTIME_WATCH_USB);
     uint32_t started = time_us_32();
@@ -411,17 +450,19 @@ static void ble_diagnostics_task(diagnostic_write_t write) {
     static ble_scan_stats_t current;
     static uint32_t last_accepted, last_malformed, last_evicted, last_pauses = UINT32_MAX;
     static bool last_requested;
+    static uint8_t last_window;
     uint32_t now = btstack_run_loop_get_time_ms();
     if ((uint32_t)(now - last_ms) < 5000u) return;
     last_ms = now;
     ble_scan_get_stats(&current);
     if (current.accepted == last_accepted && current.malformed == last_malformed &&
         current.evicted == last_evicted && current.pause_reasons == last_pauses &&
-        current.scan_requested == last_requested) return;
-    write("[BLE] requested=%u paused=%lu cached=%u reports=%lu malformed=%lu evicted=%lu\n",
+        current.scan_requested == last_requested && current.window_units == last_window) return;
+    write("[BLE] requested=%u paused=%lu cached=%u reports=%lu malformed=%lu evicted=%lu window_units=%u\n",
            current.scan_requested, (unsigned long)current.pause_reasons, current.cache_count,
            (unsigned long)current.accepted, (unsigned long)current.malformed,
-           (unsigned long)current.evicted);
+           (unsigned long)current.evicted, current.window_units);
+    last_window = current.window_units;
     last_accepted = current.accepted;
     last_malformed = current.malformed;
     last_evicted = current.evicted;
@@ -433,27 +474,38 @@ static void ble_diagnostics_task(diagnostic_write_t write) {
 // bounded record, keeping the Bluetooth lock available between records.
 static bool diagnostic_report_row(char command, unsigned row, diagnostic_write_t write) {
     if (command == 'r') {
-        aacp_route_history_report(write, row);
-        return row == 1;
+        if (row == 4) usb_media_delivery_report(write);
+        else if (row == 5) dongle_case_finder_report(write);
+        else aacp_route_history_report(write, row);
+        return row == 5;
     }
     if (command == 'w') {
         realtime_work_print(write, row);
-        return row == (AIRPODS_HEAD_TRACKING ? 10 : 8);
+        return row == (AIRPODS_HEAD_TRACKING ? 11 : 9);
     }
     if (row == 0) ble_diagnostics_task(write);
     else if (row <= 8) realtime_metrics_print(write, row - 1);
+#if AIRPODS_LEGACY_PHONE_RELAY
     else if (row == 9) phone_sink_report(write);
     else if (row == 10) phone_call_report(write);
+#else
+    else if (row == 9) write("[PHONE_RATE] ms=%lu codec=0 packets=0 payload_bytes=0 media_bytes=0 decoded_frames=0\n",
+                             (unsigned long)btstack_run_loop_get_time_ms());
+    else if (row == 10) write("[CALL] acl=%04x sco=%04x codec=0 requested=0 ready=0 rx=0 tx=0 malformed=0 bad=0 mic_frames=0\n",
+                              (unsigned)HCI_CON_HANDLE_INVALID, (unsigned)HCI_CON_HANDLE_INVALID);
+#endif
     else if (row <= 12) bt_volume_report(write, row - 11);
     else aacp_routing_report(write);
     return row == 13;
 }
 
+#if AIRPODS_LEGACY_PHONE_RELAY
 static bool benchmark_idle(void) {
     tinyusb_task();
     sleep_ms(1);
     return true;
 }
+#endif
 
 // Manual volume history: callbacks only store words; main drains one short row
 // after earlier CDC output, preserving the existing bounded USB drain.
@@ -634,10 +686,11 @@ int main() {
         printf("boot reason: normal power-on/reset\n");
     }
 
-    // USB may deliver PCM while the silent startup benchmark services its tasks.
+    // Initialize the PCM queue before USB can deliver audio.
     audio_slot_queue_init();
     tinyusb_main();
 
+#if AIRPODS_LEGACY_PHONE_RELAY
     phone_benchmark_result_t phone_benchmark;
     bool lhdc_ready = phone_benchmark_lhdc(time_us_32, benchmark_idle, &phone_benchmark);
     printf("[PHONE] LHDC benchmark: enabled=%u frames=%lu max_us=%lu cleanup=%u\n",
@@ -647,6 +700,7 @@ int main() {
         printf("Phone decoder did not detach; Bluetooth startup cancelled\n");
         return 1;
     }
+#endif
 
     printf("init ctw43.\n");
 
@@ -672,13 +726,14 @@ int main() {
 
     require_pairing_storage();
 
-    // Codec benchmarking is finished; cover HCI startup too.
+    // Cover HCI startup too.
     watchdog_enable(8000, true);
     if (btstack_main(0, NULL) != 0) {
         printf("Bluetooth audio services unavailable\n");
         return 1;
     }
     async_context_t *startup_context = cyw43_arch_async_context();
+#if AIRPODS_LEGACY_PHONE_RELAY
     async_context_acquire_lock_blocking(startup_context);
     bool controls_ready = phone_control_init();
     async_context_release_lock(startup_context);
@@ -686,6 +741,7 @@ int main() {
         printf("Phone controls unavailable\n");
         return 1;
     }
+#endif
     sleep_ms(200);
     install_bluetooth_irq_measurement((async_context_threadsafe_background_t *)startup_context);
 
@@ -726,9 +782,13 @@ int main() {
         }
         runtime_watch_set(WATCH_HCI);
         bt_hci_phone_poll();
+#if AIRPODS_LEGACY_PHONE_RELAY
         phone_call_poll();
         usb_audio_set_route(get_a2dp_connected_flag(), phone_sink_usb_exclusion_requested() ||
                                                      phone_call_usb_exclusion_requested());
+#else
+        usb_audio_set_route(get_a2dp_connected_flag(), false);
+#endif
         // Retire updater storage on observed audio intent before codec preparation.
         // The later RPC poll still handles commands, transport changes and leases.
         airpods_update_poll();
@@ -737,20 +797,42 @@ int main() {
             // Preserve coalesced close/open revisions even when the final request stays true.
             mic_decoder_lifecycle_request(&decoder, aacp_mic_requested(), aacp_mic_dec_ready());
         }
+        // Finish at most one already-overdue pair before the general control
+        // pass. Release the Bluetooth lock throughout both encoder calls.
+        if (dongle_playback_prepare_duplex_pair()) {
+            realtime_metric_record(&bluetooth_main_metric, bluetooth_started, time_us_32(), UINT32_MAX);
+            runtime_watch_set(WATCH_UNLOCK);
+            async_context_release_lock(ctx);
+            run_prepared_encoder();
+            runtime_watch_set(WATCH_LOCK);
+            lock_started = time_us_32();
+            async_context_acquire_lock_blocking(ctx);
+            bluetooth_started = time_us_32();
+            realtime_metric_record(&bluetooth_lock_metric, lock_started, bluetooth_started, UINT32_MAX);
+            dongle_playback_encode_complete();
+            now_ms = to_ms_since_boot(get_absolute_time());
+        }
         // The idle microphone decoder is too large to retain during a phone
         // session. Core 1 detaches it before core 0 frees its allocations.
         mic_decoder_lifecycle_release(&decoder,
             phone_sink_connected() && !aacp_mic_requested() && !aacp_mic_active());
+#if AIRPODS_LEGACY_PHONE_RELAY
         if (aacp_mic_requested() && phone_sink_connected())
             phone_sink_yield();
         runtime_watch_set(WATCH_PHONE);
         if (!decoder.releasing) phone_sink_poll();
+#endif
         ble_scan_set_runtime_pauses(!usb_host_active() && !phone_sink_connected() && !dongle_finder_active(),
-                                    aacp_mic_requested() || aacp_mic_active(), dongle_playback_defer_scan());
+                                    aacp_mic_requested() || aacp_mic_active(), dongle_playback_defer_scan(),
+                                    dongle_playback_narrow_scan());
         // Keep decoder allocation in thread context and serialize malloc with
         // Bluetooth encoder callbacks. The USB service timer remains active.
+        bool phone_released = true;
+#if AIRPODS_LEGACY_PHONE_RELAY
+        phone_released = phone_sink_decoder_released();
+#endif
         mic_decoder_prepare_t prepared = mic_decoder_lifecycle_prepare(&decoder,
-            aacp_mic_requested(), phone_sink_decoder_released());
+            aacp_mic_requested(), phone_released);
         if (prepared == MIC_DECODER_FAILED) printf("Microphone decoder unavailable; reopen recording to retry\n");
         aacp_mic_dec_poll();
         bool measuring = dongle_playback_probe_armed();
@@ -777,7 +859,9 @@ int main() {
         }
         runtime_watch_set(WATCH_FEATURES);
         dongle_features_poll();
+#if AIRPODS_LEGACY_PHONE_RELAY
         phone_control_poll();
+#endif
         if (debug_cdc_report_ready()) {
             if (measuring) dongle_playback_probe_phase(DONGLE_PLAYBACK_WORK_CDC);
             debug_cdc_report_poll(diagnostic_report_row);
@@ -800,21 +884,7 @@ int main() {
             dongle_playback_encode_due();
             async_context_release_lock(ctx);
         }
-        uint32_t irq = save_and_disable_interrupts();
-        uint32_t encode_started = time_us_32(), usb_before = usb_service_metric.total_us;
-        uint32_t bt_before = bt_irq_us;
-        restore_interrupts(irq);
-        if (dongle_playback_encode_run()) {
-            irq = save_and_disable_interrupts();
-            uint32_t step = time_us_32() - encode_started;
-            uint32_t usb = usb_service_metric.total_us - usb_before;
-            uint32_t bt = bt_irq_us - bt_before;
-            restore_interrupts(irq);
-            ++encode_step_count;
-            encode_step_us += step;
-            encode_usb_us += usb;
-            encode_bt_us += bt;
-        }
+        run_prepared_encoder();
         runtime_watch_set(WATCH_IDLE);
         uint32_t idle_us = realtime_loop_idle_us(bluetooth_started, time_us_32(), fully_idle);
         if (duplex_due && idle_us > 250u) idle_us = 250u;

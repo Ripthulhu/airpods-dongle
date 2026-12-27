@@ -6,7 +6,7 @@ the upstream revisions and NTPods reference hashes used for comparison.
 | Area | Baseline problem | Current behavior |
 | --- | --- | --- |
 | Playback start | Audio begins before both ears have settled | Encode 100 ms of silence on each real AVDTP Start; retain at most 1,440 USB PCM frames during startup, with separate active stall capacity |
-| USB latency | Audio received during priming or disconnection leaves the queue almost full even when the encoder keeps pace | Keep the newest bounded USB audio, preserving whole stereo frames and independent startup priming; phone buffering is unchanged |
+| USB latency | Audio received during priming or disconnection leaves the queue almost full even when the encoder keeps pace | Keep the newest bounded USB audio, preserving whole stereo frames and independent startup priming |
 | Game Mode sends | A synchronous L2CAP callback can complete before the stream records its pending request | Arm the request before enqueueing and capture the delay-report revision at the actual successful send |
 | AAC-ELD | Encoder requests 265 kbps while negotiation caps 256 kbps | Validate capabilities and select matching CBR at or below the peer's ceiling and 256 kbps |
 | Unused LDAC path | Encoder output has no capacity argument and its configured packet size exceeds the transport limit | Remove LDAC selection and encoding; keep AAC-ELD, AAC-LC and SBC |
@@ -15,12 +15,12 @@ the upstream revisions and NTPods reference hashes used for comparison.
 | Idle playback | Encoding and radio transmission continue without an input | Request Suspend after one second idle; await confirmation, restart on demand and re-prime AAC-ELD while retaining new USB PCM |
 | Recovery | Encoder resets or playback resumes without confirmed remote state | Confirm Suspend before resetting; close on rejected or timed-out recovery |
 | Connection ownership | Late events can replace the selected peer or revive a cancelled connection | Validate address, CID and pending intent; ignore stale AVRCP and AVDTP events |
-| Case return | A failed connection attempt leaves the saved headset disconnected until a manual retry | Retry the selected address with 1–8 second backoff; cancel retries during pairing and pending codec changes |
+| Case return | A failed connection attempt leaves the saved headset disconnected until a manual retry | In Automatic mode retry the selected address with 1–8 second backoff. Cancel retries during pairing and pending codec changes. |
 | Saved slots | Key iteration order can substitute another paired device | Require the selected saved address and its matching bond |
 | Slot storage | Two custom buffers erase a sector on each slot/address update | Reuse the SDK's two-bank TLV journal, import the old page, skip unchanged writes and verify readback |
 | Media flushing | Expired controller media can stall control or trigger disconnect | Mark only the media CID flushable, use 200 ms when non-flushable control is supported, and keep flush events from tearing down the ACL |
 | Microphone lifecycle | Queued Start survives USB close; endless restart attempts | Check live USB demand, cancel queued Start, bound retries and wait for uplink quiet after Stop |
-| Microphone parsing | A valid prefix can be decoded before a malformed tail | Validate the whole SDU before any decode; reject zero-length/truncated AUs |
+| Microphone parsing | A valid prefix can be decoded before a malformed tail | Validate the entire subtype 1 packet before decoding. Reject truncated units and lengths below two bytes. Ignore subtype 0 control messages. |
 | Decoder | Codec work blocks the Bluetooth callback | Copy bounded AUs to core 1, acknowledge resets before Start and validate completed mono/480-sample output |
 | Codec allocation | Bluetooth encoder callbacks can interrupt decoder allocation and deadlock the heap mutex | Allocate the decoder in thread context while holding the Bluetooth async lock; USB servicing remains active |
 | Codec memory | Generic eight-channel workspaces consume nearly the entire heap | Use a guarded stereo-encoder/mono-microphone profile; validate the linked firmware's budget on every build |
@@ -29,18 +29,12 @@ the upstream revisions and NTPods reference hashes used for comparison.
 | USB controls | Invalid channel/format requests and repeated mute alter state | Reject unsupported requests; apply idempotent mute to PCM and preserve volume |
 | USB playback | Receive callback reads before TinyUSB copies the current packet | Consume PCM after OUT is rearmed; use a monotonic 50 ms idle deadline and publish ownership only on transitions |
 | Stem controls | Play/Pause mutes the dongle instead of controlling the player | Send explicit USB Consumer Control commands, with bounded queues and ordered key releases |
-| Phone bridge | No A2DP receiver or independent phone ownership | Negotiate guarded 48 kHz LHDC v5 with classic aptX/SBC fallback, decode into bounded PCM and route AVRCP by peer |
-| LHDC validation | Upstream decoder has approximate gain and unchecked malformed-data arithmetic | Correct the 48 kHz transform scale, bound arithmetic, check original PCM against the linked archive and require a core 1 startup timing check before advertising LHDC |
-| Phone fallback | Rejected Open or repeated decoder failures can leave an unusable codec selected | Bound active Open attempts and reconnect with aptX/SBC after rejecting the failed vendor codec |
-| Phone startup | Input could accumulate behind AirPods priming | Open and prime the AirPods output before accepting phone Start; use one ELD frame per phone-output packet |
-| Phone memory | A retained idle microphone decoder competes with the phone decoder | Let core 1 detach it, then free on core 0; close the phone codec before USB microphone takeover |
-| Phone CPU use | Phone decode and AirPods encode share core 0 while core 1 waits | Decode complete phone packets on core 1; publish bounded, generation-checked PCM on core 0 |
+| Phone handoff | PC playback can interrupt a second host | Track AirPods audio ownership while the phone connects directly to the buds |
 | NTPods controls | Host-specific Bluetooth drivers are required for app controls | Use standard USB HID for pairing, reconnect, reported batteries and ANC/transparency |
 | Hearing and diagnostics | USB controls cannot carry full settings records | Stage bounded HID fragments, commit once, use ATT on the existing Classic link and validate complete profile readback in NTPods |
-| BLE | BLE is linked but no scan lifecycle or receiver is implemented | Run a bounded passive receiver alongside stereo playback; pause during Classic inquiry, microphone demand/drain and USB inactivity without a phone connection |
+| BLE | BLE is linked but no scan lifecycle or receiver is implemented | [Pause passive scans](GAME-TRANSITION.md#background-case-scanning) during owned PC playback in either mode, Classic inquiry, microphone use and USB suspension. |
 | Build | Missing SDK patches can still produce a crashing or incompatible binary | Pin revisions and verify complete patched-file hashes before compilation |
 | Radio clock | CPU overclock also raises the CYW43 SPI clock | Set a rounded-up PIO divider before radio initialization, capping SPI at 31.25 MHz |
-| New phone pairing | Bond storage can overlap active audio | Require quiet routes to open pairing; preserve its window across idle output transitions, but cancel for playback/microphone demand or expiry; saved phones still reconnect |
 
 ## Hardware use
 
@@ -96,19 +90,17 @@ The tested allocator peak is 188,040 bytes. The historical 0.1.11 layout left
 197,744 bytes before other application allocations; the 0.1.25 float-capable
 layout has a 263,432-byte heap and leaves 75,392 bytes at that peak. Heap alignment
 and allocation order affect arena use.
-Every firmware link verifies its exact FDK/LHDC archive fingerprints, derives capacity
-from the ELF and reserves 64 KiB for other runtime use. The reserve is a build
-policy, not a measured bound on the application. Tests cover malformed input,
+Every firmware link checks the FDK archive fingerprint and, when linked, the
+LHDC fingerprint. It derives capacity from the ELF and reserves 64 KiB for
+other runtime use. This build policy does not measure application usage. Tests cover malformed input,
 limiter operation, playback recreation with the microphone retained and bit-exact
 encoding across ten AAC/AAC-ELD configurations and five ELD VBR frame ceilings. See
 [`tools/codec_probe`](../tools/codec_probe/README.md) for reproduction and limits.
 
-Unused Bluetooth HID and network profile pools are disabled. One HFP HF
-connection, two phone RFCOMM channels sharing one multiplexer, and three HCI
-connections (two ACL plus phone SCO/eSCO) are allocated. The HFP call bridge
-is disabled by default after a call setup stalled the CYW43 controller; the
-prototype remains available only through an explicit experimental build option.
-See [phone transport](PHONE-TRANSPORT.md) for the evidence and limitation.
+Standard and diagnostic builds use three AVDTP output endpoints for SBC,
+AAC-LC and AAC-ELD. CMake defaults `AIRPODS_LEGACY_PHONE_RELAY` to `OFF`,
+omitting phone pairing, the phone input codecs and worker, the RFCOMM
+control service and the HFP call bridge. The option exists for [historical reproduction](PHONE-TRANSPORT.md#legacy-bluetooth-relay).
 
 Playback and microphone queues use bounded contiguous copies instead of
 per-sample division/copy loops. Malformed USB playback packets clear the FIFO,
@@ -134,13 +126,11 @@ The hearing/diagnostic transport uses bounded static storage and one additional
 L2CAP channel. It uses the existing ACL and allocates no heap;
 fragment assembly, ATT and cached AACP reports stay on core 0.
 It allocates and configures the microphone decoder in thread context under the
-Bluetooth async lock, then publishes the handle. Core 1 owns phone LHDC/aptX/SBC decode
-or microphone decode, codec reset and decoder statistics. These inputs are
-mutually exclusive. It never calls Bluetooth, USB or logging APIs.
+Bluetooth async lock, then publishes the handle. Core 1 owns microphone
+decode, codec reset and decoder statistics. It never calls Bluetooth, USB
+or logging APIs.
 
-USB and the bonded phone's encrypted RFCOMM control service have independent
-receipts and bounded request buffers. They share one exclusive ATT/AACP request
-owner; a competing client cannot cancel or inspect its transaction. Settings,
+USB uses bounded request buffers and a single ATT/AACP request owner. Settings,
 codec/Game Mode policy and finder work stay on core 0, without per-packet heap
 allocation. The selected-pair finder borrows the eight-entry BLE cache and
 resolves private addresses with an AACP-derived IRK retained only in RAM.
@@ -154,8 +144,8 @@ microphone restrictions and deadlines. See [control extensions](CONTROL-EXTENSIO
 Volume requests and confirmed AirPods levels are separate. The latest request is
 coalesced while AVRCP is busy; accepted replies and notifications supply readback.
 Requests are bound to the selected peer, and connection changes invalidate old
-confirmation. Both hosts receive confirmed changes, so input takeover keeps the
-current AirPods loudness instead of replaying a cached level. USB's fixed-point
+confirmation. After a handoff, the Pico waits for fresh readback or a new
+USB request before sending a volume change. USB's fixed-point
 scale preserves all 128 AVRCP levels on a round trip; it is a compatibility mapping,
 not a calibrated acoustic gain. USB mute affects PCM and preserves that level.
 
@@ -165,6 +155,16 @@ consumer discards stale output, including an in-flight decode completed after
 cancellation. Start waits for reset acknowledgement; a stopped worker cannot feed
 the valid-audio watchdog merely by accepting queued input. Preparation times out
 after one second, and the existing valid-frame watchdog bounds capture recovery.
+
+An explicit history reset clears decoder concealment from the previous
+stream. The [decoder profile check](../tools/codec_probe/profile_checks.h)
+feeds a corrupt frame, resets history and checks that every PCM sample
+decoded from a valid silent frame equals zero. This check covers the decoder
+in isolation. [Microphone timing](USB-CONTROL.md#microphone-timing)
+describes the live transport counters.
+
+<details>
+<summary>Legacy phone relay worker and memory measurements</summary>
 
 Before phone codec preparation, core 0 requests release of an idle microphone
 decoder and waits for core 1's acknowledgement. Core 1 discards compressed work
@@ -189,6 +189,8 @@ bytes of retained decoder RAM before allocator rounding; decoder static state is
 stack frame from 752 to 144 bytes. Actual core 1 deadlines and full runtime memory
 remain hardware checks.
 
+</details>
+
 The diagnostics ring is 2 KiB instead of 8 KiB. Overflow retains a dropped-byte
 count, and each USB service tick still drains at most 64 bytes. The saved 6 KiB
 is available to the codec heap rather than reserved for old log messages.
@@ -204,11 +206,10 @@ to cap the bus at 31.25 MHz. At the inherited 250 MHz CPU clock this selects 4.0
 changing CPU speed does not implicitly overclock the radio bus. CPU overclock
 stability and sustained dual-link throughput remain board checks.
 
-The CDC console accepts only `t` as a diagnostic request, with one 64-byte receive
+The CDC console accepts `t` as a diagnostic request, with one 64-byte receive
 chunk per USB tick and a coalesced request flag. Core 0 formats the response in
 thread context. It reports maximum wall time for the 500 us USB service callback
-and main-loop Bluetooth lock-held section, plus the phone worker's maximum decode
-time for its current allocation. Start-to-start gap maxima expose stalls between
+and main-loop Bluetooth lock-held section. Start-to-start gap maxima expose stalls between
 services even when the callback itself is short. USB overruns count callbacks over 500 us, not
 missing USB packets. These are wall times including higher-priority preemption;
 they do not measure CPU utilization or the separate SDK Bluetooth IRQ's runtime.
@@ -218,10 +219,17 @@ XIP hit/access counters are read and cleared together with each console snapshot
 They cover both cores and may saturate before the first request. Read once to
 start a measurement window, then read again under the intended load; samples are
 approximate because the hardware counters keep running during read/reset.
-No cache contents or code placement change. Selective SRAM placement and bounded
-HCI batching require measured contention and callback fairness first.
+The firmware keeps the 480-sample AAC-ELD analysis and synthesis tables,
+their 240-point FFT, the mic decoder worker and the frequent USB audio
+callbacks in SRAM. Tables and FFT routines for other ELD sizes stay in
+flash. The codec probe checks the final ELF addresses and memory budget.
+The emulated codec tests verify sample and bitstream results. Only a
+hardware run with simultaneous capture and playback measures the timing gain.
 
 ## Protocol choices
+
+<details>
+<summary>Legacy phone relay codec negotiation and bonding</summary>
 
 Phone codec proposals are validated before the pinned BTstack acceptor assigns
 the remote stream endpoint. That proposal callback can therefore contain remote
@@ -239,17 +247,25 @@ revoke an open window. Previously an idle transition could silently close the
 window early, leading to an ACL security rejection that Android reports as an
 incorrect PIN even though no PIN exchange occurred.
 
-Boot enables saved-peer connection intent and starts in normal mode. Double-press
-BOOTSEL to enable Game Mode;
-the firmware poller runs without a HID or companion client. Existing model,
-firmware, codec and delay-report gates still apply. Unsupported headsets retain
-normal audio. Pairing cancellation still disarms retries for the old peer.
+</details>
+
+Boot loads the [reconnect policy](CONTROL-EXTENSIONS.md#reconnect-preference).
+Manual is the default. Automatic retries the saved pair in standby. Pairing
+cancellation disarms retries for the old peer.
+
+Game Mode starts off. Double-press BOOTSEL to enable it without a companion
+app. The [saved receiver target](CONTROL-EXTENSIONS.md#game-mode-receiver-buffer)
+defaults to 60 ms and can be set to 15, 30 or 60 ms. The model, firmware,
+codec and delay-report checks still apply. Unsupported headsets retain
+normal audio.
 
 The pinned BTstack AVRCP operation emitter declares its 19-byte scratch buffer
 in the event header but passes only the bytes used to the callback. The headset
 target accepts that known header or an exact header, validating actual size
-against the operand count before parsing. USB PLAY and PAUSE use Consumer
-Play/Pause (0xCD), so the USB host's player owns its playback state.
+against the operand count before parsing. Single-host stem commands use USB
+Consumer Play/Pause (0xCD). With both hosts listed the Pico sends separate
+Play (0xB0) and Pause (0xB1) commands, so a second Pause cannot toggle the
+PC player back on. See [two-host playback](PHONE-TRANSPORT.md#two-host-playback).
 
 The existing 48 kHz playback sample-counter RTP clock and encoder SBR setting are
 preserved. A Mac capture's different clock or framing is not enough to establish
@@ -266,21 +282,22 @@ when larger. Successful sends can drain another packet from that debt without
 advancing the clock again. Failed sends retry from the main loop, preserving the
 original 200 ms recovery deadline instead of recursively requesting callbacks.
 
-The [fixed-PCM sender](GAME-TRANSITION.md#fixed-pcm-packet-pacing) switches USB
-AAC-ELD packets from their usual 10 ms interval to 11 ms on entry or 9 ms on
-exit. Each accepted packet advances the RTP clock by 480 frames. The encoder
-takes 32-bit PCM at its original pitch. When a manual Off switch has too few
+The [fixed-PCM sender](GAME-TRANSITION.md#fixed-pcm-packet-pacing) keeps the
+10 ms USB AAC-ELD cadence when entering Game Mode above target. The buds
+drain the excess. A refill can use 9 ms intervals. Only legacy pacing uses
+11 ms intervals to drain on entry. Each accepted packet advances the RTP
+clock by 480 frames. The encoder takes 32-bit PCM at its original pitch.
+When a manual Off switch has too few
 input frames to fill the receiver buffer, the sender can crossfade a short
 stretch of recent stereo PCM. Pacing changes at a packet boundary and uses
 successfully sent frames to measure progress against elapsed time.
 
 The [asynchronous USB interface](GAME-TRANSITION.md#asynchronous-usb-playback)
 feeds the filtered queue depth back to the host. It targets 960 frames (20 ms)
-after the encoder read. A Game Mode On transition can temporarily accumulate
-more PCM in the existing ring. Once normal packet pacing resumes, feedback
-reduces incoming USB frames until that extra audio drains.
+after the encoder read. Feedback returns to nominal during an adjustment
+and corrects the queue again when steady pacing resumes.
 
-One second without USB playback, phone preparation/playback or HQ microphone
+One second without USB playback or HQ microphone
 demand requests AVDTP Suspend. Only its acknowledgement marks playback stopped.
 Fresh input restarts this locally suspended stream; AAC-ELD resets its encoder
 and sends 100 ms of priming before source PCM. Start/Suspend have three-second
@@ -315,13 +332,6 @@ bytes overwritten in its FIFO. Build with
 `-DAIRPODS_MIC_QUEUE_TIMING=ON` to capture queue depth, recent Bluetooth message
 spacing, and worker dequeue age on the first input overrun in a report interval.
 
-The phone sink advertises 48 kHz stereo LHDC v5 only after its startup check,
-alongside classic aptX and SBC. Discovery prefers LHDC, then aptX; a phone may
-initiate any available configuration. Each codec has a bounded parser, and
-malformed packets cannot publish partial PCM. Phone Start waits for successful
-AirPods silence transmission, with a three-second deadline. See
-[phone bridge](PHONE-TRANSPORT.md) for buffering, pairing and hardware checks.
-
 The USB configuration contains playback, microphone, CDC diagnostics and HID
 consumer controls. Its PID bitmap changes when the HID interface is added so
 Windows does not reuse a cached descriptor layout from the original fork.
@@ -329,8 +339,8 @@ The prototype retains the inherited development USB VID; Apple identity is an
 SDP Device ID record on Bluetooth, not a USB vendor-ID change.
 
 Classic and BLE share the CYW43 controller and its async-context lock. Scanning
-starts only after the controller reports Working and LE support, and after USB
-or phone connection policy permits it. Scan start/stop calls express intent; controller acceptance
+starts only after the controller reports Working and LE support and USB
+policy permits it. Scan start/stop calls express intent. Controller acceptance
 and reception cadence still need a capture. Repeated policy updates do not queue
 repeated scan commands.
 

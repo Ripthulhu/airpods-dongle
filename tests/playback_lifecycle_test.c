@@ -197,6 +197,7 @@ static void playback_audio_work(uint32_t time) {
     if(media_tracker.codec_ready_to_send==2)playback_prepare_packet(&media_tracker,time);
 }
 static void playback_bitrate_poll(uint32_t time) {(void)time;}
+static void playback_repair_refresh_poll(uint32_t time) {(void)time;}
 static bool suspend_recovery_pending, phone_output_recovery;
 static bool playback_phone_recovery_poll(void) {return false;}
 static void l2cap_set_flushable_local_cid(uint16_t cid) { (void)cid; }
@@ -205,6 +206,7 @@ static void avrcp_reconnect_reset(void) {}
 static unsigned avrcp_schedules;
 static void avrcp_reconnect_schedule(bool immediate) {assert(immediate);++avrcp_schedules;}
 static void avrcp_reconnect_poll(uint32_t time) {(void)time;}
+static void avrcp_playback_poll(uint32_t time) {(void)time;}
 static void audio_slot_queue_init(void) {}
 static uint8_t read_uint8_last_flash(void) { return pair_slot; }
 static uint8_t saved_address[6]={1};
@@ -291,7 +293,8 @@ static uint16_t avdtp_subevent_signaling_reject_get_avdtp_cid(const uint8_t *p) 
 static inline uint8_t avdtp_subevent_signaling_reject_get_is_initiator(const uint8_t *p) {return p[6];}
 static inline uint8_t avdtp_subevent_signaling_reject_get_local_seid(const uint8_t *p) {return p[5];}
 static uint8_t avdtp_subevent_signaling_reject_get_signal_identifier(const uint8_t *p) {return p[7];}
-static bool playback_park_unowned_open(void) {return false;} // Production SEP state is exercised by playback_idle_test.
+static bool playback_park_unowned_open(bool rejected_start) {(void)rejected_start;return false;} // SEP state is exercised by playback_idle_test.
+static bool playback_shared_pause_refused(void) {return false;}
 #include "playback_reject.inc"
 static void signaling_rejected(uint16_t cid, uint8_t seid, uint8_t signal, uint8_t initiator, bool general, unsigned size) {
     const uint8_t event[8]={0xD1,6,(uint8_t)(general?0x1E:0x1D),(uint8_t)cid,(uint8_t)(cid>>8),seid,initiator,signal};

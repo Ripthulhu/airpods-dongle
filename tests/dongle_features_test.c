@@ -2,6 +2,21 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../src/tinyusb/dongle_features.c"
+#if AIRPODS_RADIO_STUDY
+uint16_t radio_returns_pack(uint8_t *out, uint16_t capacity) {
+    if (capacity<20) return 0;
+    out[0]=1;
+    return 20;
+}
+uint16_t radio_study_pack(uint8_t *out, uint16_t capacity) {
+    (void)out; (void)capacity; return 0;
+}
+uint16_t bt_hci_radio_timing(uint8_t *out, uint16_t capacity, uint8_t selector) {
+    if (capacity<1) return 0;
+    out[0]=selector;
+    return 1;
+}
+#endif
 #if AIRPODS_HEAD_TRACKING
 head_motion_status_t head_motion_status(void) {
     return (head_motion_status_t){1023, 990, 41, 5, 16, 2, 2, 30, 50, true};
@@ -23,6 +38,30 @@ void aacp_primary_snapshot(uint8_t *primary, uint32_t *revision) {
 }
 static bool battery_ready;
 static uint32_t battery_session;
+static aacp_stem_state_t stem_status;
+static unsigned stem_renewals, stem_stops, stem_previous;
+aacp_stem_state_t aacp_stem_state(void) { return stem_status; }
+bool aacp_stem_renew(uint32_t session, uint32_t owner, uint32_t ack) {
+    assert(session == stem_status.session && owner);
+    if (owner != stem_status.owner) return false;
+    ++stem_renewals;
+    if (ack == stem_status.sequence) stem_status.event = 0;
+    return true;
+}
+uint8_t aacp_stem_previous(uint32_t session, uint32_t owner, uint32_t ack) {
+    assert(session == stem_status.session && owner && ack);
+    if (owner != stem_status.owner || ack != stem_status.sequence || !stem_status.event)
+        return DONGLE_RPC_ERROR_STALE;
+    ++stem_previous;
+    stem_status.event=0;
+    return 0;
+}
+void aacp_stem_stop(uint32_t owner) {
+    assert(owner && owner == stem_status.owner);
+    ++stem_stops;
+    stem_status.owner = 0;
+    stem_status.flags = 3;
+}
 static uint64_t battery_now;
 bool aacp_control_ready(void) {return battery_ready;}
 uint32_t aacp_control_session(void) {return battery_session;}
@@ -99,10 +138,12 @@ uint8_t dongle_volume_request(uint8_t client,const uint8_t *p,uint16_t size,
     return result;
 }
 void dongle_volume_client_disconnect(uint8_t client) {assert(client<2);++volume_disconnects;}
+#if AIRPODS_LEGACY_PHONE_RELAY
 uint16_t phone_sink_diagnostics(uint8_t *out,uint16_t cap) {
     if(cap<64)return 0;
     memset(out,0,64);out[0]=2;out[3]=15;return 64;
 }
+#endif
 void dongle_playback_inspect_enable(bool active) {inspection_active=active;}
 uint16_t dongle_playback_inspect(uint8_t *out,uint16_t cap) {
     if(cap<400)return 0;
@@ -150,6 +191,10 @@ uint16_t dongle_playback_trace(uint8_t *out,uint16_t cap) {
     if(cap<512)return 0;
     memset(out,0,512);out[0]=1;return 512;
 }
+uint16_t dongle_playback_incident(uint8_t *out,uint16_t cap) {
+    if(cap<8)return 0;
+    memset(out,0,8);out[0]=1;out[1]=16;return 8;
+}
 uint16_t dongle_playback_usb_queue(uint8_t *out,uint16_t cap) {
     if(cap<12)return 0;
     memset(out,0,12);out[0]=1;return 12;
@@ -165,6 +210,12 @@ uint16_t dongle_finder_snapshot(uint8_t client,uint8_t *out,uint16_t cap) {
 }
 void dongle_playback_poll(void) {polls++;}
 void dongle_finder_poll(void) {polls++;}
+uint8_t dongle_case_finder_request(uint8_t action,uint8_t *out) {
+    assert(action==1);
+    memset(out,0,24);
+    out[0]=1;
+    return DONGLE_ACCEPTED;
+}
 void dongle_finder_disconnect(uint8_t client) {assert(client<2);stops++;}
 
 static void battery_state_feature(void) {
@@ -221,7 +272,124 @@ static void battery_state_feature(void) {
     assert(dongle_features_request(0, request, 1, out, sizeof(out), &length) == DONGLE_RPC_ERROR_DISCONNECTED && !length);
 }
 
+static void stem_shortcuts_feature(void) {
+    // Same frames as the Rust client fixtures. The report-3 worker reuses the request buffer.
+    uint8_t probe[14] = {35}, renew[14] = {35,1,42,0,0,0,0x78,0x56,0x34,0x12,9};
+    uint8_t expected[18] = {1,15,7,1,42,0,0,0,0x78,0x56,0x34,0x12,10,0,0,0,44,1};
+    uint8_t out[18], visible[18] = {1,3,0,0,42};
+    uint16_t n = 0;
+    battery_session = 42;
+    stem_status = (aacp_stem_state_t){.session=42, .owner=0x12345678, .sequence=10,
+        .age_ms=300, .event=7, .bud=1, .flags=15};
+    battery_ready = false;
+    assert(dongle_features_request(0,probe,14,out,18,&n)==DONGLE_RPC_ERROR_DISCONNECTED && !n);
+    battery_ready = true;
+    assert(dongle_features_request(1,renew,14,out,18,&n)==DONGLE_RPC_ERROR_UNSUPPORTED);
+    assert(dongle_features_request(0,renew,13,out,18,&n)==DONGLE_RPC_ERROR_MALFORMED);
+    assert(dongle_features_request(0,renew,14,out,17,&n)==DONGLE_RPC_ERROR_MALFORMED);
+    assert(!dongle_features_request(0,probe,14,out,18,&n) && n==18 && !memcmp(out,visible,n));
+    probe[6] = 9;
+    assert(dongle_features_request(0,probe,14,out,18,&n)==DONGLE_RPC_ERROR_MALFORMED && !n);
+    probe[1] = 4;
+    assert(dongle_features_request(0,probe,14,out,18,&n)==DONGLE_RPC_ERROR_MALFORMED);
+    probe[1] = 1;
+    assert(dongle_features_request(0,probe,14,out,18,&n)==DONGLE_RPC_ERROR_MALFORMED);
+    probe[2] = 41;
+    assert(dongle_features_request(0,probe,14,out,18,&n)==DONGLE_RPC_ERROR_STALE);
+    probe[2] = 42;
+    assert(dongle_features_request(0,probe,14,out,18,&n)==DONGLE_RPC_ERROR_BUSY);
+    probe[1] = 2;
+    assert(dongle_features_request(0,probe,14,out,18,&n)==DONGLE_RPC_ERROR_STALE);
+    assert(!stem_renewals && !stem_stops);
+    for (unsigned i = 0; i < 2; ++i) {
+        memcpy(out,renew,14);
+        assert(!dongle_features_request(0,out,14,out,18,&n) && n==18 && !memcmp(out,expected,n));
+    }
+    renew[10] = 10;
+    assert(!dongle_features_request(0,renew,14,out,18,&n) && n==18 && stem_renewals==3);
+    assert(!out[2] && !out[3] && !dongle_u32(out+12) && !out[16] && !out[17]);
+    renew[1] = 3;
+    stem_status.sequence=11;stem_status.event=7;
+    assert(dongle_features_request(0,renew,14,out,18,&n)==DONGLE_RPC_ERROR_STALE);
+    renew[10] = 0;
+    assert(dongle_features_request(0,renew,14,out,18,&n)==DONGLE_RPC_ERROR_MALFORMED);
+    renew[10] = 11;
+    assert(dongle_features_request(1,renew,14,out,18,&n)==DONGLE_RPC_ERROR_UNSUPPORTED);
+    assert(!stem_previous);
+    memcpy(out,renew,14);
+    assert(!dongle_features_request(0,out,14,out,18,&n) && n==18 && !memcmp(out,visible,n));
+    assert(stem_previous==1 && stem_renewals==3 && !stem_stops);
+    renew[1] = 2;
+    assert(dongle_features_request(0,renew,14,out,18,&n)==DONGLE_RPC_ERROR_MALFORMED && !stem_stops);
+    renew[10] = 0;
+    assert(!dongle_features_request(0,renew,14,out,18,&n) && n==18 && !memcmp(out,visible,n));
+    assert(stem_stops==1);
+    battery_ready = false;
+    battery_session = 0;
+}
+
+static unsigned heart_requests;
+static aacp_heart_rate_state_t heart_status;
+uint8_t aacp_heart_rate_request(uint8_t action, uint32_t session, uint32_t owner,
+                                aacp_heart_rate_state_t *out) {
+    ++heart_requests;
+    if (action == 0) assert(!session && !owner);
+    else if (session != heart_status.session || owner != heart_status.owner) return DONGLE_RPC_ERROR_STALE;
+    *out = heart_status;
+    return 0;
+}
+static void heart_rate_feature(void) {
+    uint8_t cmd[20] = {37}, out[20];
+    uint16_t n = 99;
+    assert(dongle_features_request(1,cmd,10,out,20,&n)==DONGLE_RPC_ERROR_UNSUPPORTED && !n);
+    assert(dongle_features_request(0,cmd,9,out,20,&n)==DONGLE_RPC_ERROR_MALFORMED && !n);
+    assert(dongle_features_request(0,cmd,11,out,20,&n)==DONGLE_RPC_ERROR_MALFORMED && !n);
+    assert(dongle_features_request(0,cmd,10,out,19,&n)==DONGLE_RPC_ERROR_MALFORMED && !n);
+    for (unsigned action = 0; action <= 4; ++action) {
+        cmd[1] = action;
+        for (unsigned fields = 0; fields < 4; ++fields) {
+            cmd[2] = fields & 1;
+            cmd[6] = fields & 2;
+            if (action == 0 ? !fields : action <= 3 && fields == 3) continue;
+            assert(dongle_features_request(0,cmd,10,out,20,&n)==DONGLE_RPC_ERROR_MALFORMED && !n);
+        }
+    }
+    assert(!heart_requests);
+    // Even if the source supplies a full active sample, only Renew may expose it.
+    heart_status = (aacp_heart_rate_state_t){.session=0x44332211, .owner=0x88776655, .sequence=9,
+                                             .age_ms=2499, .flags=7, .bpm=220};
+    for (unsigned action = 0; action <= 3; ++action) {
+        memset(cmd,0,sizeof(cmd));
+        cmd[0]=37;cmd[1]=action;
+        uint8_t expected[20]={1,20,1,0,0x11,0x22,0x33,0x44};
+        if (action) { dongle_put32(cmd+2,heart_status.session);dongle_put32(cmd+6,heart_status.owner); }
+        if (action==1 || action==2) { expected[2]=3;dongle_put32(expected+8,heart_status.owner); }
+        if (action==2) { expected[2]=7;expected[3]=220;expected[12]=9;expected[16]=0xc3;expected[17]=9; }
+        assert(!dongle_features_request(0,cmd,10,cmd,20,&n) && n==20 && !memcmp(cmd,expected,20));
+    }
+    uint8_t renew[10]={37,2,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88};
+    for (unsigned i=0;i<5;++i) {
+        heart_status.bpm=i==0 ? 29 : i==1 ? 221 : 30;
+        heart_status.age_ms=i==2 ? 2500 : 0;
+        heart_status.sequence=i==3 ? 0 : 9;
+        heart_status.flags=i==4 ? 3 : 7;
+        assert(!dongle_features_request(0,renew,10,out,20,&n) && n==20 && out[2]==3);
+        assert(!out[3] && !dongle_u32(out+12) && !dongle_u32(out+16));
+    }
+    ++renew[6];
+    assert(dongle_features_request(0,renew,10,out,20,&n)==DONGLE_RPC_ERROR_STALE && !n);
+}
+
 int main(void) {
+    {
+        uint8_t cmd[24]={36,1};uint16_t size=0;
+        assert(dongle_features_request(1,cmd,2,cmd,24,&size)==DONGLE_RPC_ERROR_UNSUPPORTED);
+        assert(dongle_features_request(0,cmd,1,cmd,24,&size)==DONGLE_RPC_ERROR_MALFORMED);
+        assert(dongle_features_request(0,cmd,2,cmd,23,&size)==DONGLE_RPC_ERROR_MALFORMED);
+        assert(!dongle_features_request(0,cmd,2,cmd,24,&size) && size==24 && cmd[0]==1);
+    }
+    heart_rate_feature();
+    stem_shortcuts_feature();
     battery_state_feature();
     uint8_t out[64],p[64]={1,0x28,0xef,0xcd,0xab,0x89};uint16_t n=99;
     uint8_t priority_request[9]={25};
@@ -291,6 +459,31 @@ int main(void) {
     assert(dongle_features_request(1,p,2,trace,12,&n)==7 && !n);
     assert(dongle_features_request(0,p,2,trace,11,&n)==7 && !n);
     assert(dongle_features_request(0,p,2,trace,12,&n)==0 && n==12 && trace[0]==1);
+    p[1]=4;
+    assert(dongle_features_request(1,p,2,trace,8,&n)==7 && !n);
+    assert(dongle_features_request(0,p,2,trace,7,&n)==7 && !n);
+    assert(dongle_features_request(0,p,2,trace,8,&n)==0 && n==8 && trace[0]==1 && trace[1]==16);
+    assert(dongle_features_request(0,p,3,trace,8,&n)==1 && !n);
+    p[1]=8;
+    assert(dongle_features_request(0,p,3,trace,512,&n)==1 && !n);
+#if AIRPODS_RADIO_STUDY
+    assert(dongle_features_request(1,p,2,trace,512,&n)==7 && !n);
+    assert(dongle_features_request(0,p,2,trace,19,&n)==7 && !n);
+    assert(dongle_features_request(0,p,2,trace,512,&n)==0 && n==20 && trace[0]==1);
+#else
+    assert(dongle_features_request(0,p,2,trace,512,&n)==1 && !n);
+#endif
+    for (p[1]=9;p[1]<=15;++p[1]) {
+        assert(dongle_features_request(0,p,3,trace,512,&n)==1 && !n);
+#if AIRPODS_RADIO_STUDY
+        assert(dongle_features_request(1,p,2,trace,512,&n)==7 && !n);
+        assert(!dongle_features_request(0,p,2,trace,512,&n) && n==1 && trace[0]==p[1]);
+#else
+        assert(dongle_features_request(0,p,2,trace,512,&n)==1 && !n);
+#endif
+    }
+    p[1]=16;
+    assert(dongle_features_request(0,p,2,trace,512,&n)==1 && !n);
     p[1]=0;
     assert(dongle_features_request(0,p,2,trace,76,&n)==1 && !n);
     const uint8_t scan_off[]={12,0},scan_on[]={12,1},bad_scan[]={12,2};
@@ -306,7 +499,11 @@ int main(void) {
     p[0]=15;
     assert(dongle_features_request(1,p,1,out,63,&n)==7 && n==0);
     assert(dongle_features_request(1,p,2,out,64,&n)==1 && n==0);
+#if AIRPODS_LEGACY_PHONE_RELAY
     assert(dongle_features_request(1,p,1,out,64,&n)==0 && n==64 && out[0]==2 && out[3]==15);
+#else
+    assert(dongle_features_request(DONGLE_CLIENT_USB,p,1,out,64,&n)==DONGLE_RPC_ERROR_UNSUPPORTED && !n);
+#endif
     p[0]=16;
     assert(dongle_features_request(1,p,2,out,64,&n)==1 && !volume_reads);
     assert(dongle_features_request(1,p,1,out,23,&n)==1 && !volume_reads);

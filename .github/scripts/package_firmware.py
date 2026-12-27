@@ -19,16 +19,18 @@ CONFIGURATION = {"PICO_BOARD": "pico2_w", "CMAKE_BUILD_TYPE": "Release", "AIRPOD
                  "AIRPODS_PIXEL_PACKET_PACING": "ON", "AIRPODS_USB_EXPLICIT_FEEDBACK": "ON",
                  "AIRPODS_GAME_MODE_LOW_LATENCY_TRIAL": "ON", "AIRPODS_USB_ELD_RTP_RESTART": "ON",
                  "AIRPODS_EXPERIMENTAL_RADIO0076": "ON", "AIRPODS_ENABLE_BLUETOOTH_CALLS": "OFF",
+                 "AIRPODS_LEGACY_PHONE_RELAY": "OFF",
                  "AACELD_CBR_BANDWIDTH": "20000"}
 FIRMWARE = {"airpods_dongle.uf2", "airpods_dongle.bin", "airpods_dongle.elf", "airpods_dongle.elf.map", "memory-check.json"}
 PAYLOADS = FIRMWARE | {"COMMIT.txt", "COMPILER.txt", "BUILD.json", "SOURCES.json", "source.tar.gz", "airpods-cli.zip", "THIRD-PARTY-NOTICES.txt"}
 # The CLI ZIP: airpods.py and every module it imports, plus its documentation and licences.
-CLI_FILES = ("tools/airpods.py", "tools/audio_diagnostics.py", "tools/airpods_att.py", "tools/airpods_hearing.py",
+CLI_FILES = ("tools/airpods.py", "tools/audio_diagnostics.py", "tools/airpods_att.py", "tools/airpods_hearing.py", "tools/airpods_stems.py",
+             "tools/radio_timing.py", "tools/radio_returns.py", "tools/analyze_radio_timing.py",
              "tools/airpods_battery.py", "tools/airpods_export.py", "tools/airpods_mtic.py",
              "tools/airpods_catalog.py", "tools/airpods_case.py", "tools/airpods_update.py", "tools/airpods_update_usb.py", "tools/airpods_uarp.py",
              "tools/dongle_protocol.py", "tools/apple-root-ca.pem", "docs/CLI.md", "docs/USB-CONTROL.md", "LICENSE", "LICENSE.Apache-2.0",
              "docs/CONTROL-EXTENSIONS.md", "docs/HOST-VOLUME.md", "docs/VOLUME-EVIDENCE.md",
-             "docs/AUDIO-CONTINUITY.md", "protocol/dongle-protocol.json", "docs/releases/0.1.66.md",
+             "docs/AUDIO-CONTINUITY.md", "protocol/dongle-protocol.json", "protocol/vectors.json", "docs/releases/0.1.66.md",
              "docs/releases/0.1.65.md", "docs/GAME-TRANSITION.md", "docs/SETTINGS-PARITY.md",
              "docs/archive/2026-12-10-low-latency-continuity.md", "docs/archive/2026-12-10-game-recovery.md",
              "docs/archive/2026-10-usb-audio.md", "aac-eld-apple.md")
@@ -298,6 +300,7 @@ def self_test():
         seal()
         for changes in ({"commit": "b" * 40}, {"version": "0.1.61"},
                         {"configuration": {**CONFIGURATION, "AIRPODS_EXPERIMENTAL_RADIO0076": "OFF"}},
+                        {"configuration": {**CONFIGURATION, "AIRPODS_LEGACY_PHONE_RELAY": "ON"}},
                         {"configuration": {k: v for k, v in CONFIGURATION.items() if k != "AIRPODS_HEAD_TRACKING"}},
                         {"configuration": {**CONFIGURATION, "AIRPODS_MIC_QUEUE_TIMING": "ON"}},
                         {"configuration": {**CONFIGURATION, "AIRPODS_HEAD_TRACKING": "OFF"}}):

@@ -101,6 +101,7 @@ amm-info@iis.fraunhofer.de
 *******************************************************************************/
 
 #include "FDK_tools_rom.h"
+#include "FDK_dongle_profile.h"
 
 RAM_ALIGN
 LNK_SECTION_CONSTDATA
@@ -232,6 +233,7 @@ const FIXP_STP SineTable384[] = {
 
 RAM_ALIGN
 LNK_SECTION_CONSTDATA
+FDK_DUPLEX_TABLE
 const FIXP_STP SineTable480[] = {
     STCP(0x7fffffff, 0x00000000), STCP(0x7fffd315, 0x006b3b9b),
     STCP(0x7fff4c54, 0x00d676eb), STCP(0x7ffe6bbf, 0x0141b1a5),
@@ -1280,6 +1282,7 @@ const FIXP_STB RotVectorImag192[] = {
 
 RAM_ALIGN
 LNK_SECTION_CONSTDATA
+FDK_DUPLEX_TABLE
 const FIXP_STB RotVectorReal240[] = {
     STC(0x7ff4c56f), STC(0x7fd317b4), STC(0x7f9afcb9), STC(0x7f4c7e54),
     STC(0x7ee7aa4c), STC(0x7e6c9251), STC(0x7ddb4bfc), STC(0x7d33f0ca),
@@ -1338,6 +1341,7 @@ const FIXP_STB RotVectorReal240[] = {
 
 RAM_ALIGN
 LNK_SECTION_CONSTDATA
+FDK_DUPLEX_TABLE
 const FIXP_STB RotVectorImag240[] = {
     STC(0x0359c428), STC(0x06b2f1d2), STC(0x0a0af299), STC(0x0d61304e),
     STC(0x10b5150f), STC(0x14060b68), STC(0x17537e63), STC(0x1a9cd9ac),
@@ -2187,6 +2191,7 @@ const FIXP_WTP SineWindow384[] = {
 
 RAM_ALIGN
 LNK_SECTION_CONSTDATA
+FDK_DUPLEX_TABLE
 const FIXP_WTP SineWindow480[] = {
     WTCP(0x7ffff4c5, 0x00359dd2), WTCP(0x7fff9aef, 0x00a0d951),
     WTCP(0x7ffee744, 0x010c1460), WTCP(0x7ffdd9c4, 0x01774eb2),

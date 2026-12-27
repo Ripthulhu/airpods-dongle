@@ -28,8 +28,11 @@ LAYOUT_SHA256 = {
 }
 STACK_BYTES = 16384
 CODEC_RAM_OBJECTS = ("dct.cpp.o", "fft.cpp.o", "fft_rad2.cpp.o",
-                     "mdct.cpp.o", "scale.cpp.o", "fixpoint_math.cpp.o",
-                     "quantize.cpp.o", "bit_cnt.cpp.o", "dyn_bits.cpp.o", "aacenc_tns.cpp.o")
+                     "mdct.cpp.o", "ldfiltbank.cpp.o", "scale.cpp.o", "fixpoint_math.cpp.o",
+                     "quantize.cpp.o", "bit_cnt.cpp.o", "dyn_bits.cpp.o", "aacenc_tns.cpp.o",
+                     "transform.cpp.o", "band_nrg.cpp.o", "line_pe.cpp.o", "ms_stereo.cpp.o")
+USB_RAM_OBJECTS = ("*tusb_fifo.c.o", "*lib?.a:libc_a-memcpy.o", "*lib?.a:libc_a-memset.o",
+                   "*lib?.a:libc_a-memmove.o")
 
 def generate(sources):
     if set(sources) != set(ORIGINAL_SHA256) or any(
@@ -58,7 +61,8 @@ def generate(sources):
             ("*(EXCLUDE_FILE(*libgcc.a: *libm.a:) .text*)",
              "*(EXCLUDE_FILE(*libgcc.a: *libm.a: " +
              " ".join("*libfdk-aac.a:" + name for name in CODEC_RAM_OBJECTS) +
-             ") .text*)\n        *libfdk-aac.a:fft.cpp.o(.text.fdk_fft60)"
+             " " + " ".join(USB_RAM_OBJECTS) +
+             ") .text*)\n        *libfdk-aac.a:fft.cpp.o(.text.fdk_alt_fft)"
              "\n        *libfdk-aac.a:aacenc_tns.cpp.o(.text.fdk_tns_init)"),
         ),
         # Quantization and bit counting repeatedly look up these encoder tables.

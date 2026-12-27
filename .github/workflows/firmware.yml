@@ -66,8 +66,9 @@ jobs:
             gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib qemu-system-arm
       - name: Prepare pinned Pico SDK and verified patches
         run: python3 tools/prepare_sdk.py --sdk .sdk/pico-sdk
-      - name: Test RTP submission, AVRCP volume, phone decoders and jitter handling
+      - name: Test case connections, RTP submission, AVRCP volume, phone decoders and jitter handling
         run: |
+          python3 tools/test_case_sdk.py --sdk .sdk/pico-sdk --sanitize
           python3 tools/test_rtp_sdk.py --sdk .sdk/pico-sdk --sanitize
           python3 tools/test_volume_sdk.py --sdk .sdk/pico-sdk --sanitize
           python3 tools/test_cyw43_transport.py --sdk .sdk/pico-sdk --sanitize
@@ -80,6 +81,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DAIRPODS_USB_FLOAT=ON \
             -DAIRPODS_HEAD_TRACKING=ON \
+            -DAIRPODS_LEGACY_PHONE_RELAY=OFF \
             -DAIRPODS_PIXEL_PACKET_PACING=ON \
             -DAIRPODS_USB_ELD_RTP_RESTART=ON \
             -DAIRPODS_USB_EXPLICIT_FEEDBACK=ON \
@@ -95,6 +97,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DAIRPODS_USB_FLOAT=ON \
             -DAIRPODS_HEAD_TRACKING=OFF \
+            -DAIRPODS_LEGACY_PHONE_RELAY=OFF \
             -DAIRPODS_PIXEL_PACKET_PACING=ON \
             -DAIRPODS_USB_ELD_RTP_RESTART=ON \
             -DAIRPODS_USB_EXPLICIT_FEEDBACK=ON \

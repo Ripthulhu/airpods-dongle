@@ -218,7 +218,10 @@
     {"name": "mtic_read", "value": 31, "request_size": [6, 10, 13], "clients": ["usb"]},
     {"name": "mic_timing", "value": 32, "request_size": 1, "clients": ["usb"]},
     {"name": "charge_to_full", "value": 33, "request_size": 40, "clients": ["usb"]},
-    {"name": "primary_status", "value": 34, "request_size": 1, "clients": ["usb"]}
+    {"name": "primary_status", "value": 34, "request_size": 1, "clients": ["usb"]},
+    {"name": "stem_shortcuts", "value": 35, "request_size": 14, "clients": ["usb"]},
+    {"name": "case_finder", "value": 36, "request_size": 2, "clients": ["usb"]},
+    {"name": "heart_rate", "value": 37, "request_size": 10, "clients": ["usb"]}
   ],
   "settings_snapshot_selectors": [{"name": "legacy", "request": [2]}, {"name": "extended", "request": [2, 1], "selector": 1}],
   "reconnect_policies": [{"name": "manual", "value": 0}, {"name": "automatic", "value": 1}],
@@ -266,7 +269,7 @@
      "domain": {"kind": "enum", "values": [{"name": "default", "value": 0}, {"name": "slower", "value": 1}, {"name": "slowest", "value": 2}]}},
     {"index": 6, "id": 26, "name": "hold_modes", "cli": "hold-modes", "writable_with_unknown_model": true, "writable_without_report": true,
      "domain": {"kind": "mode_mask", "values": [{"name": "off", "value": 1}, {"name": "anc", "value": 2}, {"name": "transparency", "value": 4}, {"name": "adaptive", "value": 8}], "minimum_selected": 2}},
-    {"index": 7, "id": 27, "name": "one_bud_anc", "cli": "one-bud-anc", "writable_with_unknown_model": true, "writable_without_report": false,
+    {"index": 7, "id": 27, "name": "one_bud_anc", "cli": "one-bud-anc", "writable_with_unknown_model": false, "writable_without_report": false,
      "domain": {"kind": "toggle", "values": [{"name": "on", "value": 1}, {"name": "off", "value": 2}]}},
     {"index": 8, "id": 28, "name": "crown_direction", "cli": "crown-direction", "writable_with_unknown_model": false, "writable_without_report": false,
      "domain": {"kind": "enum", "values": [{"name": "default", "value": 2}, {"name": "reversed", "value": 1}]}},
@@ -679,6 +682,95 @@
         {"name": "reserved", "offset": 2, "size": 2},
         {"name": "generation", "offset": 4, "size": 4},
         {"name": "control_session", "offset": 8, "size": 4}
+      ]
+    },
+    {
+      "name": "case_finder",
+      "comment": "Feature 36 uses the nearby_finder reply layout. Identity requires a verified case. The lease flag is additional to the state. Probe never extends the lease.",
+      "feature": "case_finder",
+      "request_size": 2,
+      "fields": [
+        {"name": "feature", "offset": 0, "size": 1},
+        {"name": "action", "offset": 1, "size": 1}
+      ],
+      "groups": [{"name": "action", "values": [{"name": "probe", "value": 0}, {"name": "renew", "value": 1}, {"name": "stop", "value": 2}]}],
+      "constants": [
+        {"name": "lease_flag", "value": 64},
+        {"name": "lease_milliseconds", "value": 5000},
+        {"name": "old_reading_after_milliseconds", "value": 15000}
+      ]
+    },
+    {
+      "name": "stem_shortcuts",
+      "comment": "Feature 35. Probe with zero arguments. Renew or stop the USB triple-press lease for a current session and nonzero owner. Previous consumes the exact pending sequence to send a USB Previous Track key.",
+      "feature": "stem_shortcuts",
+      "request_size": 14,
+      "fields": [
+        {"name": "feature", "offset": 0, "size": 1},
+        {"name": "action", "offset": 1, "size": 1},
+        {"name": "control_session", "offset": 2, "size": 4},
+        {"name": "owner", "offset": 6, "size": 4},
+        {"name": "ack", "offset": 10, "size": 4}
+      ],
+      "groups": [{"name": "action", "values": [{"name": "probe", "value": 0}, {"name": "renew", "value": 1}, {"name": "stop", "value": 2}, {"name": "previous", "value": 3}]}]
+    },
+    {
+      "name": "stem_shortcuts_status",
+      "comment": "Only renew returns private lease fields. Mask sent means local submission. An empty queue has zero event, bud, sequence and age.",
+      "version": 1,
+      "size": 18,
+      "fields": [
+        {"name": "version", "offset": 0, "size": 1},
+        {"name": "flags", "offset": 1, "size": 1},
+        {"name": "event", "offset": 2, "size": 1},
+        {"name": "bud", "offset": 3, "size": 1},
+        {"name": "control_session", "offset": 4, "size": 4},
+        {"name": "owner", "offset": 8, "size": 4},
+        {"name": "sequence", "offset": 12, "size": 4},
+        {"name": "age_ms", "offset": 16, "size": 2}
+      ],
+      "groups": [
+        {"name": "flag", "flags": true, "values": [
+          {"name": "supported", "value": 1}, {"name": "eligible", "value": 2},
+          {"name": "leased", "value": 4}, {"name": "mask_sent", "value": 8}]},
+        {"name": "event", "values": [{"name": "none", "value": 0}, {"name": "triple_press", "value": 7}]},
+        {"name": "bud", "values": [{"name": "none", "value": 0}, {"name": "left", "value": 1}, {"name": "right", "value": 2}]}
+      ],
+      "constants": [{"name": "lease_ms", "value": 3000}, {"name": "max_age_ms", "value": 1500}]
+    },
+    {
+      "name": "heart_rate",
+      "comment": "Feature 37. Probe with zero arguments. Start an idle lease with the current control session and a fresh nonzero owner. Renew and stop require a live matching lease.",
+      "feature": "heart_rate",
+      "request_size": 10,
+      "fields": [
+        {"name": "feature", "offset": 0, "size": 1},
+        {"name": "action", "offset": 1, "size": 1},
+        {"name": "control_session", "offset": 2, "size": 4},
+        {"name": "owner", "offset": 6, "size": 4}
+      ],
+      "groups": [{"name": "action", "values": [{"name": "probe", "value": 0}, {"name": "start", "value": 1}, {"name": "renew", "value": 2}, {"name": "stop", "value": 3}]}]
+    },
+    {
+      "name": "heart_rate_status",
+      "comment": "Probe and stop withhold owner and sample. Start and renew echo the active owner. Only renew can return a valid sample with a nonzero sequence and age below max_age_ms. Unused fields are zero.",
+      "version": 1,
+      "size": 20,
+      "fields": [
+        {"name": "version", "offset": 0, "size": 1},
+        {"name": "length", "offset": 1, "size": 1},
+        {"name": "flags", "offset": 2, "size": 1},
+        {"name": "bpm", "offset": 3, "size": 1},
+        {"name": "control_session", "offset": 4, "size": 4},
+        {"name": "owner", "offset": 8, "size": 4},
+        {"name": "sequence", "offset": 12, "size": 4},
+        {"name": "age_milliseconds", "offset": 16, "size": 4}
+      ],
+      "groups": [{"name": "flag", "flags": true, "values": [
+        {"name": "supported", "value": 1}, {"name": "active", "value": 2}, {"name": "valid", "value": 4}]}],
+      "constants": [
+        {"name": "lease_ms", "value": 2500}, {"name": "max_age_ms", "value": 2500},
+        {"name": "min_bpm", "value": 30}, {"name": "max_bpm", "value": 220}
       ]
     },
     {

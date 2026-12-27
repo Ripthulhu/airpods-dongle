@@ -101,6 +101,7 @@ amm-info@iis.fraunhofer.de
 *******************************************************************************/
 
 #include "aacEnc_rom.h"
+#include "FDK_dongle_profile.h"
 
 /*
    Huffman Tables
@@ -1162,6 +1163,7 @@ const UCHAR FDKaacEnc_specExpTableComb[4][14] = {
 #define WTS1 0
 #define WTS2 -2
 
+FDK_OTHER_ELD_TABLE
 const FIXP_WTB ELDAnalysis512[1536] = {
     /* part 0 */
     WTC0(0xfac5a770), WTC0(0xfaafbab8), WTC0(0xfa996a40), WTC0(0xfa82bbd0),
@@ -1915,6 +1917,7 @@ const FIXP_WTB ELDAnalysis480[1440] = {
     WTC2(0x2ce431c0), WTC2(0x2c789080), WTC2(0x2c0c3bc0), WTC2(0x2b9f2bc0),
     WTC2(0x2b315940), WTC2(0x2ac2bc00), WTC2(0x2a534cc0), WTC2(0x29e303c0)};
 
+FDK_OTHER_ELD_TABLE
 const FIXP_WTB ELDAnalysis256[768] = {
     WTC(0xfababde8), WTC(0xfa8e1e6a), WTC(0xfa6012a9), WTC(0xfa30c8dd),
     WTC(0xfa006f4b), WTC(0xf9cf32c4), WTC(0xf99d1cc8), WTC(0xf96a148d),
@@ -2110,6 +2113,7 @@ const FIXP_WTB ELDAnalysis256[768] = {
     WTC(0x2c4ca42f), WTC(0x2b805cca), WTC(0x2ab162aa), WTC(0x29df7b17),
 };
 
+FDK_OTHER_ELD_TABLE
 const FIXP_WTB ELDAnalysis240[720] = {
     WTC(0xfab9477b), WTC(0xfa899344), WTC(0xfa5845dd), WTC(0xfa259762),
     WTC(0xf9f1c005), WTC(0xf9bcefe6), WTC(0xf9871e8b), WTC(0xf9503397),
@@ -2293,6 +2297,7 @@ const FIXP_WTB ELDAnalysis240[720] = {
     WTC(0x2c7bf035), WTC(0x2ba2975b), WTC(0x2ac63552), WTC(0x29e686ca),
 };
 
+FDK_OTHER_ELD_TABLE
 const FIXP_WTB ELDAnalysis128[384] = {
     WTC(0xfaa49e98), WTC(0xfa48929f), WTC(0xf9e7eb39), WTC(0xf983b829),
     WTC(0xf91bc5cb), WTC(0xf8b0376f), WTC(0xf8408d62), WTC(0xf7cd8c1e),
@@ -2392,6 +2397,7 @@ const FIXP_WTB ELDAnalysis128[384] = {
     WTC(0x2f03c44d), WTC(0x2d7a6b86), WTC(0x2be6d3d4), WTC(0x2a48d219),
 };
 
+FDK_OTHER_ELD_TABLE
 const FIXP_WTB ELDAnalysis120[360] = {
     WTC(0xfaa1a40a), WTC(0xfa3f173d), WTC(0xf9d7760c), WTC(0xf96bcc12),
     WTC(0xf8fbe82c), WTC(0xf887bb26), WTC(0xf80f131a), WTC(0xf7930d03),

@@ -101,6 +101,7 @@ amm-info@iis.fraunhofer.de
 *******************************************************************************/
 
 #include "aac_rom.h"
+#include "FDK_dongle_profile.h"
 
 /* Prescale InverseQuantTable by 4 to save
    redundant shifts in invers quantization
@@ -2808,6 +2809,7 @@ const FIXP_WTB LowDelaySynthesis512[1536] = {
     WTC(0xffea32f4), WTC(0xfffa0735), WTC(0x0004aa43), WTC(0x000a0a47),
     WTC(0x000a156c), WTC(0x0004b9de), WTC(0xfff9e5c5), WTC(0xffe9874e)};
 
+FDK_DUPLEX_TABLE
 const FIXP_WTB LowDelaySynthesis480[1440] = {
     WTC(0xdad2e6c0), WTC(0xdb1da900), WTC(0xdb68ce40), WTC(0xdbb45840),
     WTC(0xdc004940), WTC(0xdc4ca280), WTC(0xdc996500), WTC(0xdce69140),

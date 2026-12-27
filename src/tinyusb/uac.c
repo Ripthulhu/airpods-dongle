@@ -145,6 +145,10 @@
 
  #define USB_PLAYBACK_IDLE_US 50000u
 
+ static bool usb_speaker_timed_out(uint32_t now_us) {
+   return now_us - speaker_last_packet_us >= USB_PLAYBACK_IDLE_US;
+ }
+
  void usb_audio_set_route(bool airpods_connected, bool bluetooth_requested) {
    // A USB mic SET_INTERFACE can arrive between main's policy read and this
    // publication. Recording beats Bluetooth input, but cannot outlive the headset.
@@ -266,6 +270,9 @@
        REALTIME_USB_SERVICE_BUDGET_US : REALTIME_USB_IDLE_INTERVAL_US;
  }
 
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
+__not_in_flash("tinyusb_task")
+#endif
  void tinyusb_task(void){
     usb_audio_mode_task();
     tud_task(); // TinyUSB device task
@@ -622,7 +629,7 @@ void tinyusb_control_task(void){
  void tud_audio_fb_done_cb(uint8_t func_id) {
    if (!speaker_interface_open || !usb_mounted || usb_suspended) return;
    last_feedback_poll_us = time_us_32();
-   bool active = speaker_active && usb_audio_available() && last_feedback_poll_us - speaker_last_packet_us < USB_PLAYBACK_IDLE_US;
+   bool active = speaker_active && usb_audio_available() && !usb_speaker_timed_out(last_feedback_poll_us);
    uint32_t rate = active ? audio_slot_usb_feedback_q16(last_feedback_poll_us) : 48u << 16;
    // TinyUSB rearms the previous value after this callback unless we submit a fresh one.
    if (rate != last_feedback_q16)
@@ -692,6 +699,9 @@ void tinyusb_control_task(void){
  }
 
  // TinyUSB has copied this packet and rearmed OUT before calling post_read.
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
+__not_in_flash("tud_audio_rx_done_post_read_cb")
+#endif
  bool tud_audio_rx_done_post_read_cb(uint8_t rhport, uint16_t n_bytes_received, uint8_t func_id, uint8_t ep_out, uint8_t cur_alt_setting)
  {
    (void)rhport;
@@ -716,7 +726,10 @@ void tinyusb_control_task(void){
 
    if (spk_data_size)
    {
-    speaker_last_packet_us = time_us_32();
+    // tud_task can deliver the first returning packet before audio_task runs.
+    uint32_t now_us = time_us_32();
+    if (usb_speaker_timed_out(now_us)) usb_speaker_stop();
+    speaker_last_packet_us = now_us;
     if (!speaker_active) {
       speaker_active = true;
       set_usb_streaming(true);
@@ -750,6 +763,9 @@ void tinyusb_control_task(void){
  // Feed the mic EP IN: called by the audio driver before each IN transfer is
  // loaded. Pull 1ms of samples (64 @ 64 kHz) from the decoder's PCM ring and
  // zero-fill any shortfall so the host always gets a full frame.
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
+__not_in_flash("tud_audio_tx_done_pre_load_cb")
+#endif
  bool tud_audio_tx_done_pre_load_cb(uint8_t rhport, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting)
  {
    if (!usb_audio_available()) return false;
@@ -786,7 +802,7 @@ void tinyusb_control_task(void){
 
  void audio_task(void)
  {
-   if (speaker_active && (uint32_t)(time_us_32() - speaker_last_packet_us) >= USB_PLAYBACK_IDLE_US)
+   if (speaker_active && usb_speaker_timed_out(time_us_32()))
      usb_speaker_stop();
 #if AIRPODS_USB_EXPLICIT_FEEDBACK
    // A failed arm yields no further completion. Restart the IN endpoint after eight missed polls.

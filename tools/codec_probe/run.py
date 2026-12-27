@@ -18,6 +18,23 @@ CODEC_RAM_FUNCTIONS = {
     "fft": "_Z3fftiPlPi",
     "fft_rad2": "_Z7dit_fftPliPK8FIXP_SPKi",
     "mdct": "_Z10mdct_blockP6mdct_tPKliPliiPK8FIXP_SPKiPs",
+    "ldfiltbank": "_Z28InvMdctTransformLowDelay_fdkPliS_S_i",
+    "transform": "_Z28FDKaacEnc_Transform_Real_EldPKlPliiPiiS2_iS1_",
+    "band_nrg": "_Z33FDKaacEnc_CalcBandEnergyOptimLongPKlPiPKiiPlS4_",
+    "line_pe": "_Z19FDKaacEnc_calcSfbPeP15PE_CHANNEL_DATAPKlS2_iiiPKiS4_",
+    "ms_stereo": "_Z28FDKaacEnc_MsStereoProcessingPP8PSY_DATAPP15PSY_OUT_CHANNELPKiPiS7_iiiiS6_",
+    "mic_worker": "aacp_mic_dec_worker_step",
+    "mic_pcm": "aacp_mic_pcm_read",
+    "usb_fifo": "tu_fifo_write_n",
+    "usb_timer": "usb_timer_callback",
+    "usb_task": "tinyusb_task",
+    "usb_tx": "tud_audio_tx_done_pre_load_cb",
+    "usb_rx": "tud_audio_rx_done_post_read_cb",
+    "usb_mic": "aacp_mic_usb_read",
+    "usb_ingress": "audio_slot_push_data",
+    "memcpy": "memcpy",
+    "memmove": "memmove",
+    "memset": "memset",
     "scale": "_Z11scaleValuesPlii",
     "fixpoint_math": "_Z8fDivNormllPi",
     "quantize": "_Z26FDKaacEnc_QuantizeSpectrumiiiPKiPKliS0_PsiPj",
@@ -25,7 +42,15 @@ CODEC_RAM_FUNCTIONS = {
     "dyn_bits": "_Z21FDKaacEnc_dynBitCountP13BITCNTR_STATEPKsPKjPKiiiiiS6_P12SECTION_DATAS6_S6_S6_j",
     "aacenc_tns": "_Z19FDKaacEnc_TnsDetectP8TNS_DATAPK10TNS_CONFIGP8TNS_INFOiPKlii",
 }
-CODEC_RAM_TABLES = {"aacEnc_rom": "FDKaacEnc_mTab_3_4"}
+CODEC_RAM_TABLES = {
+    "aacEnc_rom": "FDKaacEnc_mTab_3_4",
+    "eld_analysis": "ELDAnalysis480",
+    "eld_synthesis": "LowDelaySynthesis480",
+    "eld_window": "SineWindow480",
+    "eld_sine": "SineTable480",
+    "eld_rotation_real": "RotVectorReal240",
+    "eld_rotation_imag": "RotVectorImag240",
+}
 
 
 def codec_ram_functions(symbols):
@@ -41,7 +66,7 @@ def codec_ram_functions(symbols):
 
 
 def codec_ram_tables(symbols):
-    """The monolithic encoder ROM member must be copied into RAM with .data."""
+    """Verify duplex transform and quantizer tables in the SDK's SRAM copy."""
     rows = [[field.strip() for field in line.split("|")] for line in symbols.splitlines()]
     result = {}
     for member, name in CODEC_RAM_TABLES.items():
@@ -131,6 +156,30 @@ def phone_worker_bytes(firmware, symbols):
     return size
 
 
+def verify_usb_only(firmware, symbols):
+    """A relay-enabled ELF must never skip the LHDC/worker memory check."""
+    if b"APDG_LHDC_SHA256:" in firmware:
+        raise ValueError("USB-only firmware contains an LHDC fingerprint")
+    forbidden = ("airpods_phone_worker_storage_bytes", "airpods_lhdc_fingerprint",
+                 "phone_codec_", "phone_benchmark_", "a2dp_sink_init", "avdtp_sink_init",
+                 "lhdc48_", "aptx_", "OI_CODEC_SBC_Decode")
+    for line in symbols.splitlines():
+        fields = line.split()
+        if len(fields) != 3:
+            continue
+        _, kind, name = fields
+        # Local inline compatibility stubs may remain in an unoptimized build.
+        if name.startswith(forbidden) or (kind == "T" and name.startswith(("phone_sink_", "phone_worker_"))):
+            raise ValueError(f"USB-only firmware contains phone relay code: {name}")
+
+
+def relay_library(args):
+    library = args.lhdc_library
+    if getattr(args, "usb_only", False) != (library is None):
+        raise ValueError("Specify exactly one of --usb-only or --lhdc-library")
+    return library.resolve() if library is not None else None
+
+
 def eld_cbr_bandwidth(firmware, symbols):
     value = firmware_word(firmware, symbols, "airpods_eld_cbr_bandwidth_hz")
     if value not in (0, 16000, 18000, 20000):
@@ -157,13 +206,14 @@ def convert_uf2(picotool, firmware, pending, family, abs_block):
 def input_hashes(firmware, library, lhdc_library):
     directory = pathlib.Path(__file__).resolve().parent
     root = directory.parents[1]
-    checks = [directory / name for name in ("run.py", "probe.c", "lhdc_quality.h",
-                                           "profile_checks.h", "startup.c", "probe.ld")]
-    checks += [root / "3rd-party/lhdcv5/lhdc48_bench_fixture.h", root / "tests/lhdc/music_reference.h"]
+    checks = [directory / name for name in ("run.py", "probe.c", "profile_checks.h", "startup.c", "probe.ld")]
+    if lhdc_library is not None:
+        checks += [directory / "lhdc_quality.h", root / "3rd-party/lhdcv5/lhdc48_bench_fixture.h",
+                   root / "tests/lhdc/music_reference.h"]
     checks += [root / "tools/check_usb_audio.py"]
     checks += [root / "src/btstack/aaceld_quality.h"]
     return {"firmware_sha256": digest(firmware), "codec_sha256": digest(library),
-            "lhdc_sha256": digest(lhdc_library),
+            "lhdc_sha256": digest(lhdc_library) if lhdc_library is not None else None,
             "validation_sha256": hashlib.sha256(b"\0".join(path.read_bytes() for path in checks)).hexdigest()}
 
 
@@ -176,7 +226,7 @@ def current_output(args, firmware, receipt):
                 or saved.get("fdk_pcm_bits") != 32):
             return False
         return isinstance(saved, dict) and saved.get("passed") is True and all(saved.get(key) == value for key, value in
-            input_hashes(firmware, args.library.resolve(), args.lhdc_library.resolve()).items()) and \
+            input_hashes(firmware, args.library.resolve(), relay_library(args)).items()) and \
             saved.get("uf2_sha256") == digest(firmware.with_suffix(".uf2"))
     except (ValueError, OSError):
         return False
@@ -209,9 +259,11 @@ def run(args):
 
 
 def validate(args, directory, root, output, receipt, firmware):
-    library, lhdc_library = args.library.resolve(), args.lhdc_library.resolve()
-    if not firmware.is_file() or not library.is_file() or not lhdc_library.is_file():
-        raise ValueError("The built firmware ELF, FDK archive and LHDC archive are required")
+    library, lhdc_library = args.library.resolve(), relay_library(args)
+    if not firmware.is_file() or not library.is_file():
+        raise ValueError("The built firmware ELF and FDK archive are required")
+    if lhdc_library is not None and not lhdc_library.is_file():
+        raise ValueError("The relay firmware's LHDC archive is required")
     compiler = shutil.which(args.compiler)
     nm = shutil.which(args.nm)
     emulator = shutil.which("qemu-system-arm")
@@ -234,15 +286,20 @@ def validate(args, directory, root, output, receipt, firmware):
         usb_formats=json.loads(checked.stdout)
     firmware_data = firmware.read_bytes()
     verify_library(firmware_data, before["codec_sha256"])
-    verify_library(firmware_data, before["lhdc_sha256"], "LHDC")
+    if lhdc_library is not None:
+        verify_library(firmware_data, before["lhdc_sha256"], "LHDC")
     symbols = subprocess.run([nm, "--defined-only", str(firmware)], capture_output=True,
                              text=True, timeout=10, check=True).stdout
+    if lhdc_library is None:
+        verify_usb_only(firmware_data, symbols)
+        worker_bytes = 0
+    else:
+        worker_bytes = phone_worker_bytes(firmware_data, symbols)
     capacity = firmware_heap(firmware_data[:52], symbols)
     codec_ram = codec_ram_functions(symbols)
     table_symbols = subprocess.run([nm, "--defined-only", "--format=sysv", str(firmware)],
                                    capture_output=True, text=True, timeout=10, check=True).stdout
     codec_tables = codec_ram_tables(table_symbols)
-    worker_bytes = phone_worker_bytes(firmware_data, symbols)
     bandwidth = eld_cbr_bandwidth(firmware_data, symbols)
     if bandwidth != getattr(args, "eld_cbr_bandwidth", 20000):
         raise ValueError("Requested ELD CBR bandwidth does not match linked firmware")
@@ -252,15 +309,19 @@ def validate(args, directory, root, output, receipt, firmware):
                "-mfloat-abi=softfp", "-mcmse", "-O2", "-g", "-ffreestanding",
                "-Wall", "-Wextra", "-Werror", "-DFDK_AIRPODS_PROFILE=1",
                "-DFDK_DONGLE_PCM32=1", f"-DAACELD_CBR_BANDWIDTH={bandwidth}",
-               f"-DPROBE_HEAP_BYTES={budget}", f"-DPROBE_PHONE_WORKER_BYTES={worker_bytes}",
-               "-I", str(root / "3rd-party" / "lhdcv5"), "-I", str(root / "src/btstack")]
+               f"-DPROBE_HEAP_BYTES={budget}", "-I", str(root / "src/btstack")]
     for module in ("libAACenc", "libAACdec", "libSYS"):
         command += ["-isystem", str(fdk / module / "include")]
     command += ["-nostartfiles", f"-Wl,-T,{directory / 'probe.ld'}",
-                str(directory / "startup.c"), str(directory / "probe.c"), str(library), str(lhdc_library),
-                "-Wl,--start-group", "-lc", "-lm", "-lnosys", "-Wl,--end-group"]
+                str(directory / "startup.c"), str(directory / "probe.c"), str(library)]
+    required_modes = ["usb_mic"]
+    if lhdc_library is not None:
+        command += [f"-DPROBE_PHONE_WORKER_BYTES={worker_bytes}",
+                    "-I", str(root / "3rd-party" / "lhdcv5"), str(lhdc_library)]
+        required_modes.append("phone_lhdc")
+    command += ["-Wl,--start-group", "-lc", "-lm", "-lnosys", "-Wl,--end-group"]
     modes, builds, transcripts = {}, [], []
-    for mode in ("usb_mic", "phone_lhdc"):
+    for mode in required_modes:
         elf = output / f"codec-probe-{mode}.elf"
         compiled = subprocess.run(command + [f"-DPROBE_PHONE_MODE={int(mode == 'phone_lhdc')}",
                                              "-o", str(elf)],
@@ -339,8 +400,10 @@ def main():
                         help="exact linked airpods_dongle.elf")
     parser.add_argument("--library", required=True, type=pathlib.Path,
                         help="codec archive linked into that firmware")
-    parser.add_argument("--lhdc-library", required=True, type=pathlib.Path,
-                        help="exact LHDC archive linked into that firmware")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--usb-only", action="store_true", help="verify that Bluetooth phone input is absent")
+    inputs.add_argument("--lhdc-library", type=pathlib.Path,
+                        help="exact LHDC archive linked into the Bluetooth phone relay firmware")
     parser.add_argument("--compiler", default="arm-none-eabi-gcc")
     parser.add_argument("--nm", default="arm-none-eabi-nm")
     parser.add_argument("--picotool", default="picotool", help="matching Pico SDK picotool executable")

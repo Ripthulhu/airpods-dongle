@@ -10,15 +10,15 @@ app on supported AirPods.
 · [NTPods for Windows](https://github.com/Ripthulhu/ntpods/releases/tag/dongle-nightly)
 · [Release notes and checksums](https://github.com/Ripthulhu/airpods-dongle/releases/latest)
 
-[What's in 0.2.2](docs/releases/0.2.2.md) covers recovery after Bluetooth
-stalls, volume after USB wake and switching the microphone on and off.
+[What's in 0.2.3](docs/releases/0.2.3.md) covers phone handoff, volume sync,
+Game Mode recovery, stem shortcuts and finding a nearby case.
 
 ## What do I need?
 
 | What you want to do | What you need |
 | --- | --- |
 | [Listen, make USB calls and use the stems](#set-up-usb-audio) | Pico 2 W, USB data cable and the built-in USB Audio Class 2 driver. The original Pico W has too little RAM. |
-| [Switch between PC and phone](#switch-between-pc-and-phone) | A phone paired directly to the AirPods for two-host switching, or paired to the Pico for Bluetooth music relay. |
+| [Switch between PC and phone](#switch-between-pc-and-phone) | A phone paired directly to the AirPods. |
 | [Use Game Mode](#game-mode) | AirPods Pro 3 with firmware version 8 or later, AAC-ELD and Bluetooth delay reporting. |
 | [Hear head-tracked surround](#windows-spatial-audio) | AirPods Pro 3, Windows 11 x64, NTPods and Steam Streaming Speakers. |
 | [Adjust AirPods settings](#controls-and-diagnostics) | NTPods on Windows or Python 3.10+ on Windows or Linux. |
@@ -55,7 +55,7 @@ use the [AirPods updater](#update-the-airpods-from-windows).
 | One short press | Connect to the saved AirPods and request audio. With no saved pair, start searching for AirPods in pairing mode. |
 | Two short presses | Toggle Game Mode on a supported AirPods connection. Game Mode starts off at power-up. |
 | Hold for at least 1 second, release before 3 seconds | Start AirPods pairing. |
-| Hold for at least 3 seconds, then release | Open phone Bluetooth pairing for 2 minutes. Pause playback and microphone use first. |
+| Hold for at least 3 seconds, then release | No action. |
 
 The LED is off while disconnected, solid while connected, and blinks while
 searching for AirPods to pair. Game Mode On gives two brief pulses. Off gives
@@ -63,7 +63,7 @@ three seconds of darkness before the LED returns to its connection indication.
 
 ## Feature availability
 
-The following covers the **0.2.2 source tree**. Check the version on the
+The following covers the current source tree. Check the version on the
 [release page](https://github.com/Ripthulhu/airpods-dongle/releases/latest)
 and use the CLI from the same release as the UF2. A model can support settings
 without supporting head tracking or updates.
@@ -72,21 +72,29 @@ without supporting head tracking or updates.
 | --- | --- | --- |
 | Stereo, microphone and [hardware volume](docs/HOST-VOLUME.md) | Available | The USB endpoint appears once Bluetooth audio connects. Stem swipes and USB master volume share AirPods gain on supported hosts. |
 | [Battery, wear state and listening controls](docs/SETTINGS-PARITY.md) | Model dependent | Settings profiles cover AirPods 1–5, Pro 1–3 and Max models. The CLI shows what the connected device reports. |
-| Automatic Ear Detection and Conversation Awareness | Available | Pause and resume compatible USB players. Speech lowers USB or relay music without changing the volume slider. The new speech stages still need listening checks. |
-| [Low-latency playback and recovery](docs/GAME-TRANSITION.md) | Available | 60 ms receiver target by default. Change it with the CLI. A brief glitch can still occur at the start of a phone handoff. |
+| Automatic Ear Detection and Conversation Awareness | Available | Pause and resume compatible USB players. Speech lowers USB music without changing the volume slider. The new speech stages still need listening checks. |
+| [Triple-press shortcuts](docs/CLI.md#triple-press-shortcuts) | Preview with NTPods or the CLI | On Pro 2 and Pro 3, choose Previous Track, Hearing Aid or Conversation Awareness separately for each side. Hearing Aid uses an existing fitting. Both stems start on Previous Track. |
+| [Low-latency playback and recovery](#game-mode) | Available | 60 ms receiver target by default. A brief glitch can still occur at the start of a phone handoff. |
 | [Recovery without restarting music](docs/AUDIO-CONTINUITY.md#recovering-on-the-same-usb-stream) | Preview | During USB AAC-ELD playback with Game Mode and the mic off, the Pico can keep the stream open after a Bluetooth stall. A short skip is still possible. |
 | [Head tracking](docs/USB-CONTROL.md#head-tracking-preview) | Pro 3 | Up to 100 Hz requested, capped at 50 Hz in Game Mode. NTPods renders the surround mix on the PC. |
-| [Hearing profile backup](docs/CLI.md#hearing-profile-backup) | Read-only | Pro 3 on 9B47. Save a plain file and compare it after reconnecting. Keep the file private. |
+| [Heart rate](docs/USB-CONTROL.md#heart-rate) | Experimental | The [NTPods dongle edition](https://github.com/Ripthulhu/ntpods/blob/dongle-only/docs/WINDOWS-FEATURES.md#heart-rate) can request live readings on Pro 3 with 9-series firmware. USB delivery still needs a hardware test. |
+| [Find nearby](docs/USB-CONTROL.md#find-nearby) | Preview with NTPods | Compare earbud and charging case signals. On Pro 3 with 9B47, the optional 24-hour timer helps keep a nearby, broadcasting case discoverable. |
+| [Hearing settings](docs/SETTINGS-PARITY.md#how-settings-reach-the-airpods) | Model dependent | Hearing Aid and Media Assist need an existing enrolled fitting. [Read or adjust supported settings](docs/CLI.md#hearing-adjustments) without editing hearing thresholds. |
+| [Hearing profile backup](docs/CLI.md#hearing-profile-backup) | Read-only | Pro 3 on 9B47. NTPods or the CLI can save and compare an unencrypted file for the same pair. Keep the file private. |
 | [AirPods firmware updates](docs/CLI.md#update-support) | Preview | Seven model and case combinations. Case installs and support beyond Pro 3 are experimental. |
-| [Charge to Full Now](docs/ANDROID-PROTOCOL-PARITY.md#temporary-full-charge) | Experimental | Request a four-hour exception on Pro 3 with 9B47 and optimized charging enabled. Only submission can be confirmed. |
-| [Bluetooth phone calls through the relay](docs/PHONE-TRANSPORT.md#phone-calls-over-bluetooth-disabled-by-default) | Disabled in releases | The relay carries music. Use the USB microphone for PC calls. |
+| [Charge to Full Now](docs/CLI.md#request-full-charging) | Experimental | Request a four-hour exception on Pro 3 with 9B47 and optimized charging enabled. Only submission can be confirmed. |
+
+The dongle has no head-gesture controls or hearing test. [Saved diagnostics](docs/CLI.md#read-stored-results)
+describe earlier hardware checks.
 
 ## Game Mode
 
-Double-press **BOOTSEL** during playback to switch modes. The switch starts
-off after power-up. The Pico remembers your [receiver target](docs/CLI.md#game-mode-receiver-buffer)
-across restarts. Choose **60 ms** for more tolerance of uneven packet
-delivery, or try 30 or 15 ms while playback and the mic are idle.
+Double-press **BOOTSEL** during playback to switch modes. Game Mode starts
+off at power-up. The Pico remembers the [receiver target](docs/CLI.md#game-mode-receiver-buffer)
+across restarts. **60 ms** gives the most tolerance of uneven packet delivery.
+To try 30 or 15 ms, stop playback, head tracking and microphone use. In
+NTPods for Windows, open **AirPods Dongle** and choose **Game Mode buffer**.
+You can also use the CLI.
 
 ```sh
 python tools/airpods.py get game-buffer
@@ -99,9 +107,14 @@ listening latency. After a phone handoff or a pause that suspends Bluetooth,
 the Pico refills the normal 150 ms buffer before requesting Game Mode again.
 The USB sender changes packet timing to maintain pitch.
 
+During PC playback, the dongle [pauses background scanning](docs/GAME-TRANSITION.md#background-case-scanning)
+in both modes. Pause the player to refresh nearby case signals and lid updates.
+
 ## Switch between PC and phone
 
-### Phone connected directly to the AirPods
+Pair the phone directly to the AirPods. Standard and diagnostic builds no
+longer accept Bluetooth pairing, music, hands-free calls or app controls
+from a phone. Updating the Pico leaves old phone bonds stored but inactive.
 
 **Manual** is the default. Press once or choose **Connect** to request audio.
 The AirPods can also initiate a connection themselves.
@@ -118,20 +131,6 @@ that automatic request. Two-host call handoff still needs a live call test.
 If the phone cannot share the connection, [disconnect the dongle from the
 AirPods](docs/CLI.md#pairing-and-connections) before using the phone.
 Use `connect` to take them back without pairing again.
-
-### Bluetooth music relay
-
-Keep the Pico powered. Hold **BOOTSEL** for at least three seconds and release.
-In the phone’s Bluetooth settings, pair **AirPods Dongle** within two minutes.
-This sends phone music to the AirPods already paired to the Pico. The relay
-accepts LHDC v5 on compatible setups, with classic aptX or SBC available as
-fallbacks.
-
-The phone’s Bluetooth music connection selects the relay input and normally
-hides the dongle’s USB audio endpoints. Disconnect **AirPods Dongle** in the
-phone’s Bluetooth settings to return to USB, even if the phone player is
-already paused.
-[Phone bridge and call support](docs/PHONE-TRANSPORT.md)
 
 ## Windows spatial audio
 
@@ -174,7 +173,9 @@ After reconnecting, verify the **active** build on each updated component.
 Use [NTPods](https://github.com/Ripthulhu/ntpods/tree/dongle-only) on Windows,
 or extract the [CLI ZIP](https://github.com/Ripthulhu/airpods-dongle/releases/latest/download/airpods-cli.zip)
 and run these commands from the `airpods-cli` folder. Close other control
-apps before using the CLI. On Linux, allow access to the dongle's `hidraw` device.
+apps for direct USB changes. Leave NTPods running to [save triple-press
+assignments](docs/CLI.md#save-in-ntpods-on-windows). On Linux, allow access
+to the dongle's `hidraw` device.
 
 ```sh
 python tools/airpods.py status
@@ -185,12 +186,12 @@ python tools/airpods.py set mode transparency
 
 | If you notice… | Try this |
 | --- | --- |
-| No USB headphones | Check `python tools/airpods.py status`. Connect the saved AirPods with one press. Disconnect a phone paired to the Pico's music relay. |
+| No USB headphones | Check `python tools/airpods.py status`. Connect the saved AirPods with one press. |
 | Audio stays distorted | Keep AAC-ELD music playing, close microphone input and run `python tools/airpods.py restart-audio`. It briefly interrupts audio on the same connection and preserves the Game Mode choice. |
-| The listening room stops following you | Run `python tools/airpods.py motion-status` to see which bud is primary and where reports stop. |
+| The listening room stops following you | Check the mic is idle and the PC owns playback. Compare two [motion snapshots](docs/CLI.md#check-head-tracking) to see where reports stop. |
 | Hitches while the mic is open | `python tools/airpods.py mic-timing` shows the current or last high-quality mic session without opening the microphone. |
 
-See the [CLI command list](docs/CLI.md#commands), [saved diagnostics and receiver reports](docs/ANDROID-PROTOCOL-PARITY.md#diagnostics),
+See the [CLI command list](docs/CLI.md#commands), [saved diagnostics and receiver reports](docs/CLI.md#motion-and-receiver-diagnostics),
 [USB protocol](protocol/README.md), [build instructions](docs/BUILD.md) and
 [documentation index](docs/README.md).
 

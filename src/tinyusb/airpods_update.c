@@ -176,6 +176,7 @@ void airpods_update_receive(const uint8_t *p, uint16_t n) {
     update.rx_sizes[(update.head+update.count)%UARP_RX_DEPTH]=n;
     update.used+=n; ++update.count;
 }
+static uint8_t uarp_request(const uint8_t *p,uint16_t n,uint8_t *out,uint16_t cap,uint16_t *len);
 uint8_t airpods_update_request(uint8_t client,bool cdc,const uint8_t *p,uint16_t n,
                                uint8_t *out,uint16_t cap,uint16_t *len) {
     *len=0;
@@ -217,7 +218,11 @@ uint8_t airpods_update_request(uint8_t client,bool cdc,const uint8_t *p,uint16_t
         return 0;
     }
     if (data_action && cdc!=update.cdc_armed) return DONGLE_RPC_ERROR_BUSY;
-    update.touched=btstack_run_loop_get_time_ms();
+    uint8_t result=uarp_request(p,n,out,cap,len);
+    if (!result) update.touched=btstack_run_loop_get_time_ms();
+    return result;
+}
+static uint8_t uarp_request(const uint8_t *p,uint16_t n,uint8_t *out,uint16_t cap,uint16_t *len) {
     uint16_t head_size=update.count?update.rx_sizes[update.head]:0;
     uint32_t head_number=update.count?next_number(update.rx_ack):0;
     switch (p[1]) {

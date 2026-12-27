@@ -175,6 +175,25 @@ class UsbAudioDescriptorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check.validate(data)
 
+    def test_exact_terminated_symbol_and_duplicate_detection(self):
+        image = bytearray(256)
+        image[:7] = b'\x7fELF\x01\x01\x01'
+        struct.pack_into('<I', image, 32, 52)
+        struct.pack_into('<HH', image, 46, 40, 3)
+        struct.pack_into('<10I', image, 52, 0, 2, 0, 0, 172, 32, 1, 0, 0, 16)
+        struct.pack_into('<10I', image, 92, 0, 3, 0, 0, 204, 12, 0, 0, 0, 0)
+        struct.pack_into('<10I', image, 132, 0, 1, 0, 100, 216, 3, 0, 0, 0, 0)
+        image[204:219] = b'descX\0desc\0\0abc'
+        for at, label in ((172, 0), (188, 6)):
+            struct.pack_into('<IIIBBH', image, at, label, 100, 3, 0, 0, 2)
+        self.assertEqual(check.elf_symbol(image, 'desc'), b'abc')
+        struct.pack_into('<I', image, 172, 6)
+        with self.assertRaises(ValueError):
+            check.elf_symbol(image, 'desc')
+        struct.pack_into('<I', image, 92+20, 10)
+        with self.assertRaises(ValueError):
+            check.elf_symbol(image, 'desc')
+
     def test_refuses_non_arm_elf(self):
         with self.assertRaises(ValueError):
             check.elf_symbol(b'not a firmware image', 'desc_configuration')

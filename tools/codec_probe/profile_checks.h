@@ -41,6 +41,10 @@ static AAC_DECODER_ERROR profile_decode(HANDLE_AACDECODER decoder,
         profile_require(info != NULL && info->numChannels == 1 &&
                         info->sampleRate == 48000 && info->frameSize == 480 &&
                         info->aot == 39, "profile decoded format");
+        if ((flags & AACDEC_CLRHIST) && length == 2 && !packet[0] && !packet[1]) {
+            for (unsigned i = 0; i < 480; ++i)
+                profile_require(output.samples[i] == 0, "profile noise after history reset");
+        }
     }
     return error;
 }
@@ -165,6 +169,12 @@ static void profile_checks(const unsigned char fixtures[16][1024],
         DEC_OK(aacDecoder_SetParam(decoder, AAC_TPDEC_CLEAR_BUFFER, 1));
         DEC_OK(profile_decode(decoder, fixtures[first], lengths[first], AACDEC_CLRHIST));
     }
+    // Bad max_sfb triggers concealment. A clean reset followed by an empty spectrum is silent.
+    const UCHAR damaged[] = {0xff, 0xff}, silence[] = {0, 0};
+    profile_require(profile_decode(decoder, damaged, sizeof(damaged), 0) != AAC_DEC_OK,
+                    "profile invalid max_sfb");
+    DEC_OK(aacDecoder_SetParam(decoder, AAC_TPDEC_CLEAR_BUFFER, 1));
+    DEC_OK(profile_decode(decoder, silence, sizeof(silence), AACDEC_CLRHIST));
     DEC_OK(aacDecoder_SetParam(decoder, AAC_PCM_LIMITER_ENABLE, 1));
     DEC_OK(aacDecoder_SetParam(decoder, AAC_TPDEC_CLEAR_BUFFER, 1));
     DEC_OK(profile_decode(decoder, fixtures[first], lengths[first], AACDEC_CLRHIST));

@@ -58,20 +58,10 @@
 #include "avrcp_connection.h"
 #include "avrcp_connection_internal.h"
 
-typedef struct {
-    uint8_t track_id[8];
-    uint32_t song_length_ms;
-    avrcp_playback_status_t status;
-    uint32_t song_position_ms; // 0xFFFFFFFF if not supported
-} avrcp_play_status_info_t;
-
-
 avrcp_track_t tracks[] = {
     {.track_id = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02}, .track_nr = 2, .title = "USB Audio",
      .artist = "Pico", .album = "wasdwasd0105", .genre = "vivid", .song_length_ms = 12345},
 };
-
-avrcp_play_status_info_t play_info;
 
 static uint8_t sdp_avrcp_target_service_buffer[200];
 static uint8_t sdp_avrcp_controller_service_buffer[200];
@@ -79,6 +69,40 @@ static uint8_t sdp_avrcp_controller_service_buffer[200];
 PRIVATE_UNLESS_HOST_TEST avrcp_reconnect_attempt_t avrcp_retry;
 // Owned here: the AVRCP channel to the selected AirPods, zero when closed.
 PRIVATE_UNLESS_HOST_TEST uint16_t avrcp_cid;
+
+// avrcp_connect can allocate a CID before setup completes. Only an accepted
+// target has a playback state, and a reopened CID must get a fresh baseline.
+#define AVRCP_PLAYBACK_POLL_MS 25u
+static uint32_t playback_checked_at;
+
+static avrcp_playback_status_t current_playback_status(void) {
+    if (!get_a2dp_connected_flag() || !aacp_media_controls_owned() || phone_call_active())
+        return AVRCP_PLAYBACK_STATUS_STOPPED;
+    bool relay = phone_sink_owns_controls();
+    if (relay ? (get_usb_streaming() || aacp_mic_requested()) : !usb_host_active())
+        return AVRCP_PLAYBACK_STATUS_STOPPED;
+    return media_session_program_playing() ? AVRCP_PLAYBACK_STATUS_PLAYING : AVRCP_PLAYBACK_STATUS_PAUSED;
+}
+
+void avrcp_playback_poll(uint32_t now) {
+    if (!avrcp_cid || now - playback_checked_at < AVRCP_PLAYBACK_POLL_MS) return;
+    playback_checked_at = now;
+    avrcp_connection_t *target = avrcp_get_connection_for_avrcp_cid_for_role(AVRCP_TARGET, avrcp_cid);
+    if (!target) return;
+    avrcp_playback_status_t status = current_playback_status();
+    if (status != target->target_playback_status) {
+        // BTstack stores the interim value and notifies a registered peer.
+        (void)avrcp_target_set_playback_status(avrcp_cid, status);
+        return;
+    }
+    // The pinned stack coalesces send requests. An outstanding query or
+    // INTERIM can use the grant intended for CHANGED. Re-arm only that
+    // pending notification, retaining its original transaction label.
+    if (target->target_playback_status_changed && !target->wait_to_send &&
+        target->state == AVCTP_CONNECTION_OPENED &&
+        (target->notifications_enabled & (1u << AVRCP_NOTIFICATION_EVENT_PLAYBACK_STATUS_CHANGED)))
+        avrcp_request_can_send_now(target, target->l2cap_signaling_cid);
+}
 
 void avrcp_reconnect_reset(void) {
     memset(&avrcp_retry, 0, sizeof(avrcp_retry));
@@ -99,9 +123,13 @@ void avrcp_reconnect_schedule(bool immediate) {
         avrcp_retry.media_cid = media_session_cid();
         memcpy(avrcp_retry.peer, media_session_active_device(), 6);
     }
+    if (!avrcp_reconnect_current()) {
+        avrcp_reconnect_reset();
+        return;
+    }
+    if (immediate && avrcp_retry.pending) return;
     avrcp_retry.pending = false;
     avrcp_retry.since = btstack_run_loop_get_time_ms() - (immediate ? AVRCP_RETRY_MS : 0u);
-    if (!avrcp_reconnect_current()) avrcp_reconnect_reset();
 }
 
 void avrcp_reconnect_poll(uint32_t now) {
@@ -117,12 +145,15 @@ void avrcp_reconnect_poll(uint32_t now) {
     avrcp_retry.since = now;
     // BTstack can already be establishing the same peer and return no new CID.
     // Keep that setup pending; restarting it cannot safely cancel its SDP query.
-    if (avrcp_connect(avrcp_retry.peer, &avrcp_cid) != ERROR_CODE_SUCCESS)
+    avrcp_retry.setup_cid = 0;
+    if (avrcp_connect(avrcp_retry.peer, &avrcp_retry.setup_cid) != ERROR_CODE_SUCCESS)
         avrcp_retry.pending = false;
 }
 
 PRIVATE_UNLESS_HOST_TEST void avrcp_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size){
+#if AIRPODS_LEGACY_PHONE_RELAY
     if (phone_sink_handle_avrcp(packet_type, channel, packet, size)) return;
+#endif
     UNUSED(channel);
     bd_addr_t event_addr;
     uint16_t local_cid;
@@ -139,14 +170,13 @@ PRIVATE_UNLESS_HOST_TEST void avrcp_packet_handler(uint8_t packet_type, uint16_t
             avrcp_subevent_connection_established_get_bd_addr(packet, event_addr);
             if (status != ERROR_CODE_SUCCESS){
                 printf("AVRCP: Connection failed, local cid 0x%02x, status 0x%02x\n", local_cid, status);
-                if (get_a2dp_connected_flag() && !memcmp(event_addr, media_session_active_device(), 6) &&
-                    ((!avrcp_cid && avrcp_retry.pending) ||
-                     (local_cid != 0 && local_cid == avrcp_cid))) {
-                    avrcp_cid = 0;
+                if (avrcp_retry.pending && !memcmp(event_addr, avrcp_retry.peer, 6) &&
+                    (!avrcp_retry.setup_cid || local_cid == avrcp_retry.setup_cid)) {
                     avrcp_reconnect_schedule(false);
                 }
                 return;
             }
+            if (!local_cid) return;
             const uint8_t *expected = get_a2dp_connected_flag() ? media_session_active_device() : (const uint8_t *)get_device_addr();
             if (!media_session_accepts_incoming() || expected == NULL ||
                 memcmp(event_addr, expected, sizeof(bd_addr_t)) != 0) {
@@ -169,6 +199,9 @@ PRIVATE_UNLESS_HOST_TEST void avrcp_packet_handler(uint8_t packet_type, uint16_t
             avrcp_target_support_event(avrcp_cid, AVRCP_NOTIFICATION_EVENT_TRACK_CHANGED);
             avrcp_target_support_event(avrcp_cid, AVRCP_NOTIFICATION_EVENT_NOW_PLAYING_CONTENT_CHANGED);
             avrcp_target_set_now_playing_info(avrcp_cid, NULL, sizeof(tracks)/sizeof(avrcp_track_t));
+            uint32_t now = btstack_run_loop_get_time_ms();
+            playback_checked_at = now - AVRCP_PLAYBACK_POLL_MS;
+            avrcp_playback_poll(now);
             
             printf("Enable Volume Change notification\n");
             avrcp_controller_enable_notification(avrcp_cid, AVRCP_NOTIFICATION_EVENT_VOLUME_CHANGED);
@@ -177,8 +210,15 @@ PRIVATE_UNLESS_HOST_TEST void avrcp_packet_handler(uint8_t packet_type, uint16_t
             return;
         
         case AVRCP_SUBEVENT_CONNECTION_RELEASED:
-            if (size != 5 || avrcp_subevent_connection_released_get_avrcp_cid(packet) != avrcp_cid) return;
-            printf("AVRCP Target: Disconnected, avrcp_cid 0x%02x\n", avrcp_subevent_connection_released_get_avrcp_cid(packet));
+            if (size != 5) return;
+            local_cid = avrcp_subevent_connection_released_get_avrcp_cid(packet);
+            if (!local_cid) return;
+            if (avrcp_retry.pending && local_cid == avrcp_retry.setup_cid) {
+                avrcp_reconnect_schedule(false);
+                return;
+            }
+            if (local_cid != avrcp_cid) return;
+            printf("AVRCP Target: Disconnected, avrcp_cid 0x%02x\n", local_cid);
             avrcp_cid = 0;
             bluetooth_volume_connection_changed(0);
             phone_sink_volume_invalidated();
@@ -195,7 +235,9 @@ PRIVATE_UNLESS_HOST_TEST void avrcp_packet_handler(uint8_t packet_type, uint16_t
 
 
 PRIVATE_UNLESS_HOST_TEST void avrcp_target_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size){
+#if AIRPODS_LEGACY_PHONE_RELAY
     if (phone_sink_handle_target(packet_type, channel, packet, size)) return;
+#endif
     UNUSED(channel);
     uint8_t  status = ERROR_CODE_SUCCESS;
 
@@ -218,7 +260,8 @@ PRIVATE_UNLESS_HOST_TEST void avrcp_target_packet_handler(uint8_t packet_type, u
             (void)bt_volume_target_event(packet,size);
             break;
         case AVRCP_SUBEVENT_PLAY_STATUS_QUERY:
-            status = avrcp_target_play_status(avrcp_cid, play_info.song_length_ms, play_info.song_position_ms, play_info.status);            
+            // Neither USB nor the relay supplies a track duration or position.
+            status = avrcp_target_play_status(avrcp_cid, UINT32_MAX, UINT32_MAX, current_playback_status());
             break;
         // case AVRCP_SUBEVENT_NOW_PLAYING_INFO_QUERY:
         //     status = avrcp_target_now_playing_info(avrcp_cid);
@@ -233,14 +276,44 @@ PRIVATE_UNLESS_HOST_TEST void avrcp_target_packet_handler(uint8_t packet_type, u
             if (!button_pressed){
                 break;
             }
-            if (!aacp_audio_owned()) break;
+            bool owned = get_a2dp_connected_flag() && aacp_media_controls_owned();
+            aacp_route_key_event((uint8_t)operation_id, owned);
+            if (!owned) break;
+#if AIRPODS_LEGACY_PHONE_RELAY
+            if (!get_usb_streaming() && !usb_mic_requested()) {
+                if (phone_call_media_control((uint8_t)operation_id) || phone_call_active()) break;
+            }
+            // A control-only USB host is still mounted while the phone owns
+            // audio. Never fall through to its HID collection on a missing route.
+            bool relay = phone_sink_owns_controls();
+            if (relay ? (get_usb_streaming() || aacp_mic_requested()) : !usb_host_active()) break;
+#else
+            if (!usb_host_active()) break;
+#endif
             if(operation_id==AVRCP_OPERATION_ID_PLAY || operation_id==AVRCP_OPERATION_ID_PAUSE ||
                operation_id==AVRCP_OPERATION_ID_STOP || operation_id==AVRCP_OPERATION_ID_FORWARD ||
                operation_id==AVRCP_OPERATION_ID_BACKWARD)playback_accessory_cancel_automatic_media();
             bluetooth_volume_record_operation((uint8_t)operation_id);
-            if (!get_usb_streaming() && !usb_mic_requested() && phone_call_media_control((uint8_t)operation_id)) break;
-            if (phone_sink_owns_controls() && !get_usb_streaming() && !aacp_mic_requested()) {
+#if AIRPODS_LEGACY_PHONE_RELAY
+            if (relay) {
                 phone_sink_media_control((uint8_t)operation_id);
+                break;
+            }
+#endif
+            if (aacp_shared_media_route() &&
+                (operation_id == AVRCP_OPERATION_ID_PLAY || operation_id == AVRCP_OPERATION_ID_PAUSE)) {
+                // A competing source can ask us to pause more than once
+                // before the buds announce it. Never convert that to Resume.
+                // USB OUT can still be open while the player is paused.
+                if (phone_call_active() || usb_mic_requested() || aacp_mic_active()) break;
+                bool play = operation_id == AVRCP_OPERATION_ID_PLAY;
+                bool playing = media_session_program_playing();
+                if (play) {
+                    if (!playing) usb_media_enqueue(USB_MEDIA_SHARED_PLAY);
+                } else if ((playing || dongle_playback_shared_pause_recent()) &&
+                           usb_media_enqueue(USB_MEDIA_SHARED_PAUSE)) {
+                    dongle_playback_shared_pause();
+                }
                 break;
             }
             switch (operation_id) {
@@ -262,7 +335,9 @@ PRIVATE_UNLESS_HOST_TEST void avrcp_target_packet_handler(uint8_t packet_type, u
 }
 
 PRIVATE_UNLESS_HOST_TEST void avrcp_controller_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size){
+#if AIRPODS_LEGACY_PHONE_RELAY
     if (phone_sink_handle_controller(packet_type, channel, packet, size)) return;
+#endif
     UNUSED(channel);
     
     if (packet_type != HCI_EVENT_PACKET || size < 5 || packet[1] + 2u != size) return;

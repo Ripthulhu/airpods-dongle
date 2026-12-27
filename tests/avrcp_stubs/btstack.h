@@ -18,6 +18,12 @@
 #define AVRCP_SUBEVENT_NOTIFICATION_VOLUME_CHANGED 5
 #define AVRCP_SUBEVENT_NOTIFICATION_EVENT_BATT_STATUS_CHANGED 6
 #define AVRCP_SUBEVENT_NOTIFICATION_STATE 7
+#define AVRCP_PLAYBACK_STATUS_STOPPED 0
+#define AVRCP_PLAYBACK_STATUS_PLAYING 1
+#define AVRCP_PLAYBACK_STATUS_PAUSED 2
+#define AVRCP_TARGET 1
+#define AVCTP_CONNECTION_OPENED 1
+#define AVCTP_W2_SEND_RESPONSE 2
 #define AVRCP_NOTIFICATION_EVENT_PLAYBACK_STATUS_CHANGED 1
 #define AVRCP_NOTIFICATION_EVENT_TRACK_CHANGED 2
 #define AVRCP_NOTIFICATION_EVENT_NOW_PLAYING_CONTENT_CHANGED 9
@@ -36,6 +42,14 @@
 
 typedef uint8_t avrcp_operation_id_t;
 typedef uint8_t avrcp_playback_status_t;
+typedef struct {
+    uint16_t l2cap_signaling_cid, notifications_enabled;
+    uint8_t state;
+    bool wait_to_send, target_playback_status_changed;
+    avrcp_playback_status_t target_playback_status;
+} avrcp_connection_t;
+avrcp_connection_t *avrcp_get_connection_for_avrcp_cid_for_role(uint8_t role, uint16_t cid);
+void avrcp_request_can_send_now(avrcp_connection_t *target, uint16_t cid);
 typedef void (*btstack_packet_handler_t)(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size);
 typedef struct {
     uint8_t track_id[8];
@@ -64,6 +78,7 @@ uint8_t avrcp_target_set_now_playing_info(uint16_t avrcp_cid, const avrcp_track_
 uint8_t avrcp_controller_enable_notification(uint16_t avrcp_cid, uint8_t event);
 uint8_t avrcp_target_play_status(uint16_t avrcp_cid, uint32_t length_ms, uint32_t position_ms,
                                  avrcp_playback_status_t status);
+uint8_t avrcp_target_set_playback_status(uint16_t avrcp_cid, avrcp_playback_status_t status);
 const char *avrcp_operation2str(uint8_t operation);
 const char *avrcp_event2str(uint8_t event);
 

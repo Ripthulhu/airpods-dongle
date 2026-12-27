@@ -12,6 +12,8 @@ void avrcp_connection_init(void);
 void avrcp_connection_register_service_records(void);
 // Current AVRCP channel, zero when none is open.
 uint16_t avrcp_connection_cid(void);
+// Keep the target's playback notifications current on an established channel.
+void avrcp_playback_poll(uint32_t now);
 
 // AVRCP-only reconnect for the current A2DP media session.
 void avrcp_reconnect_reset(void);

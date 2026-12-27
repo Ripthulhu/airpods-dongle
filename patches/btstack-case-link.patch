@@ -1,0 +1,34 @@
+diff --git a/src/hci.c b/src/hci.c
+--- a/src/hci.c
++++ b/src/hci.c
+@@ -3518,6 +3518,9 @@
+             if (status != ERROR_CODE_SUCCESS){
+ #ifdef ENABLE_LE_CENTRAL
+-                hci_stack->le_connecting_state = LE_CONNECTING_IDLE;
+-                hci_stack->le_connecting_request = LE_CONNECTING_IDLE;
++                // A failed classic ACL/SCO command must leave a pending LE link cancelable.
++                if (opcode == HCI_OPCODE_HCI_LE_CREATE_CONNECTION){
++                    hci_stack->le_connecting_state = LE_CONNECTING_IDLE;
++                    hci_stack->le_connecting_request = LE_CONNECTING_IDLE;
++                }
+ #endif
+                 // error => outgoing connection failed
+@@ -3684,7 +3687,17 @@
+ 	                conn->state = SEND_CREATE_CONNECTION;
+ 	            }
++	        } else {
++	            // Terminal direct failure (e.g. 0x3e). The event address can be
++	            // empty. Retire only the pending initiator, never an open peer.
++	            conn = gap_get_outgoing_le_connection();
++	            if ((conn != NULL) && (conn->state == SENT_CREATE_CONNECTION)){
++	                hci_stack->le_connecting_state = LE_CONNECTING_IDLE;
++	                hci_stack->le_connecting_request = LE_CONNECTING_IDLE;
++	            } else {
++	                conn = NULL;
++	            }
+ 	        }
+ 
+-	        // free connection if cancelled by user (request == IDLE)
++	        // Free the direct connection on terminal failure or user cancel.
+ 	        bool cancelled_by_user = hci_stack->le_connecting_request == LE_CONNECTING_IDLE;
+ 	        if ((conn != NULL) && cancelled_by_user){

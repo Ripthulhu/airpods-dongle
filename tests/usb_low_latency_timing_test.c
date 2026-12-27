@@ -324,6 +324,22 @@ static void primer_grant_cannot_borrow_future_music(void) {
     waveform_fixture=false;
 }
 
+static void slow_game_return_preserves_usb_reserve(void) {
+    low_latency_fixture(60);
+    sink_frames=34u*48u;
+    playback_adjust_request(&playback_adjust,340,60);
+    playback_adjust.automatic_refill=true;
+    // At 10 ms per encode the 9 ms clock built up debt and later padded an entire AU.
+    unsigned start=now;
+    while (now-start<700 && media_tracker.streaming) {
+        encode_cost=now-start<340 ? 10 : 7;
+        step();
+    }
+    assert(!playback_adjust_busy(&playback_adjust) && !playback_game.failed);
+    assert(!playback_metrics.pcm_underflows && !playback_metrics.pcm_drops && !sink_underruns);
+    assert(media_tracker.streaming && playback_pcm.used>=PLAYBACK_USB_RESERVE);
+}
+
 static void depleted_return_rebuilds_normal_buffer(void) {
     const unsigned reports_ms[]={0,1,13,21,28,39};
     for (unsigned i=0;i<sizeof(reports_ms)/sizeof(reports_ms[0]);++i) {
@@ -384,6 +400,90 @@ static void full_refill_respects_the_next_audio_deadline(void) {
         assert(!playback_metrics.recoveries && !rtp_skipped_numbers && eld_units == eld_packets);
         assert(media_tracker.rtp_timestamp == eld_packets * 480);
         waveform_fixture = false;
+    }
+}
+
+static void manual_off_refill_keeps_room_for_send_gaps(void) {
+    // The 145 Hz channel selects a long final overlap. The 401 Hz control
+    // finishes the same refill with almost no surplus.
+    const unsigned left_hz[] = {401, 145};
+    for (unsigned i = 0; i < 2; ++i)
+    for (unsigned gap = 35; gap <= 45; gap += 5) {
+        waveform_start(left_hz[i], 997, false, true);
+        allow_recovery = true;
+        encode_cost = 5;
+        playback_game = (playback_game_t){.target=150};
+        reported_delay = 600;
+        sink_started = true;
+        sink_frames = 60 * 48;
+        playback_adjust_request(&playback_adjust, reported_delay, 150);
+        unsigned start = now;
+        while (playback_adjust_busy(&playback_adjust) && now - start < 2000) step();
+        assert(!playback_adjust_busy(&playback_adjust) && !playback_game.failed);
+        assert(sink_frames >= 140 * 48 && sink_frames <= 160 * 48);
+        unsigned ready = eld_packets + 3;
+        while (eld_packets < ready && now - start < 2100) step();
+        assert(eld_packets == ready);
+        unsigned parked = playback_pcm.usb_pacing_reserve;
+        blocked_until = last_local_send + gap;
+        while (media_tracker.streaming && now < blocked_until + 400) step();
+        assert(media_tracker.streaming && !playback_metrics.recoveries && !sink_underruns);
+        assert(!playback_metrics.pcm_drops && !playback_metrics.pcm_underflows);
+        assert(eld_units == eld_packets && media_tracker.rtp_timestamp == eld_packets * 480);
+        assert(!rtp_skipped_numbers && eld_packets >= ready + 40);
+        if (left_hz[i] == 145) {
+            assert(parked > 2000 && parked <= REFILL_MAX_LAG);
+            assert(playback_pcm.usb_pacing_reserve < parked);
+        } else assert(!parked);
+        waveform_fixture = false;
+    }
+    reported_delay = 1500;
+}
+
+static void completed_game_refill_keeps_its_lead(void) {
+    const unsigned reports_ms[] = {59, 45, 34};
+    for (unsigned cost = 5; cost <= 9; ++cost)
+    for (unsigned i = 0; i < sizeof(reports_ms) / sizeof(reports_ms[0]); ++i) {
+        low_latency_fixture(60);
+        encode_cost = cost;
+        while (eld_packets < 30) step();
+        unsigned start = last_local_send;
+        playback_adjust_request(&playback_adjust, reports_ms[i] * 10u, 60);
+        playback_adjust.usb_revision = usb_playback_revision;
+        assert(playback_adjust.pending && playback_adjust.interval == 9);
+        unsigned goal_ms = playback_adjust.goal_frames / 48u;
+        while (eld_packets < 80 && now - start < 600) step();
+        assert(eld_packets == 80 && !playback_adjust_busy(&playback_adjust) && !playback_game.failed);
+        // A 5 ms encode can finish a short refill on the first AU. Waiting
+        // another full tick after that grant used to leave playback 5 ms late.
+        unsigned elapsed = last_local_send - start;
+        assert(elapsed < 500 && 500 - elapsed <= goal_ms);
+        assert(!playback_metrics.pcm_drops && !playback_metrics.pcm_underflows);
+        assert(!playback_metrics.recoveries && !rtp_skipped_numbers && !sink_underruns);
+    }
+}
+
+static void only_completed_current_game_refills_advance_the_timer(void) {
+    enum { COMPLETE, CANCEL, FAILED, DEFERRED, REOPEN, UNCONFIRMED, NORMAL, LOW_30, LOW_15 };
+    for (unsigned kind = COMPLETE; kind <= LOW_15; ++kind) {
+        unsigned target = kind == NORMAL ? 150u : kind == LOW_30 ? 30u : kind == LOW_15 ? 15u : 60u;
+        low_latency_fixture(target);
+        playback_adjust_request(&playback_adjust, (target - 5u) * 10u, target);
+        playback_adjust.usb_revision = usb_playback_revision;
+        playback_adjust_start(&playback_adjust, now);
+        now += 5u;
+        if (kind != CANCEL) playback_adjust_sent(&playback_adjust, 480, now, true);
+        if (kind == FAILED) playback_adjust.failed = true;
+        if (kind == DEFERRED) playback_adjust.deferred = true;
+        if (kind == REOPEN) ++usb_playback_revision;
+        if (kind == UNCONFIRMED) playback_game.low_latency_confirmed = false;
+        // 320 frames on the 9 ms clock convert to 288 frames, or 6 ms.
+        media_tracker.samples_ready = 320;
+        media_tracker.time_audio_data_sent = now;
+        playback_adjust_cancel_stream(&media_tracker, now, 9);
+        assert(media_tracker.samples_ready == 288);
+        assert(media_tracker.audio_timer.timeout == now + (kind == COMPLETE ? 4u : 10u));
+        assert(!playback_adjust_busy(&playback_adjust));
     }
 }
 
@@ -563,7 +663,7 @@ static void usb_stalled_normal_packet(bool second) {
 }
 
 static void usb_repair_rejects_unrelated_or_repeated_loss(void) {
-    enum { SHORT_INPUT, GAME, MIC, EXPIRED, COOLDOWN, OLD_GRANT, USB_EDGE };
+    enum { SHORT_INPUT, GAME, MIC, EXPIRED, COOLDOWN, OLD_GRANT, INVALID_DELAY, USB_EDGE };
     for (unsigned fault=SHORT_INPUT; fault<=USB_EDGE; ++fault) {
         usb_stalled_normal_packet(false);
         switch (fault) {
@@ -573,12 +673,176 @@ static void usb_repair_rejects_unrelated_or_repeated_loss(void) {
             case EXPIRED: packet_oldest_us=time_us_32()-150000u; break;
             case COOLDOWN: stream_repair.phase=REPAIR_COOLDOWN; break;
             case OLD_GRANT: media_tracker.codec_ready_to_send=2; break;
+            case INVALID_DELAY: reported_delay=6501; break; // Above the normal report limit.
             case USB_EDGE: ++usb_playback_revision; break;
         }
         uint32_t used=playback_pcm.used;
         assert(!playback_repair_begin(now,time_us_32()));
         assert(playback_pcm.used==used && !playback_metrics.pcm_drops);
     }
+}
+
+static void usb_tick_during_repair_submit(void) {
+    submit_hook=NULL;
+    // The USB interrupt arrives inside the stack send, before its acceptance
+    // is published. Losing the repair headroom here discarded 336 frames.
+    assert(playback_pcm.used==4608 && media_tracker.samples_ready==3552);
+    advance(1);
+    assert(playback_pcm.used==4656 && !usb_recovery_drops);
+}
+
+static void usb_repair_waits_for_the_original_grant(void) {
+    // At 14:06:25 the 47 ms after the trim rebuilt 3,216 frames of debt
+    // over an intact 960-frame reserve. The return time is a modeled input.
+    static const unsigned grants[]={137,144,146,149,150,151};
+    for (unsigned i=0;i<sizeof(grants)/sizeof(*grants);++i) {
+        usb_stalled_normal_packet(false);
+        unsigned start=now, count=eld_packets, stamp=media_tracker.rtp_timestamp;
+        media_tracker.audio_timer.timeout=start+7;
+        encode_cost=5;
+        step();
+        assert(stream_repair.phase==REPAIR_DRAIN && send_requested);
+        unsigned lost=playback_metrics.pcm_drops;
+        advance(47-(now-start));
+        avdtp_audio_timeout_handler(&media_tracker.audio_timer);
+        assert(time_us_32()-media_last_sent_us==137000u);
+        assert(playback_pcm.used==4176 && media_tracker.samples_ready==3216);
+        playback_audio_work(now);
+        assert(media_tracker.streaming && stream_repair.phase==REPAIR_DRAIN && !suspend_recovery_pending);
+        blocked_until=start+grants[i]-90;
+        if (grants[i]==146) media_tracker.audio_timer.timeout=start+54;
+        if (grants[i]>=150) {
+            // A can-send callback may arrive before the next worker poll.
+            advance(blocked_until-now);
+            send_requested=false;
+            a2dp_demo_send_media_packet();
+            assert(eld_packets==count && media_tracker.rtp_timestamp==stamp);
+            playback_audio_work(now);
+            assert(suspend_recovery_pending && playback_metrics.recoveries==1);
+            continue;
+        }
+        while (now<blocked_until && media_tracker.streaming) step();
+        assert(now==blocked_until && send_requested && media_tracker.streaming);
+        assert(!usb_recovery_drops && playback_metrics.pcm_drops==lost);
+        if (grants[i]==146) submit_hook=usb_tick_during_repair_submit;
+        step();
+        assert(!submit_hook && eld_packets==count+1 && media_tracker.rtp_timestamp==stamp+480);
+        while (now-start<600 && media_tracker.streaming) step();
+        assert(stream_repair.phase==REPAIR_MEASURE && media_tracker.streaming);
+        assert(!playback_metrics.recoveries && !encoder_resets && !rtp_skipped_numbers);
+        assert(eld_packets>=count+55 && playback_metrics.pcm_drops==lost && !playback_metrics.pcm_underflows);
+        assert(playback_pcm.used>=media_tracker.samples_ready+PLAYBACK_USB_RESERVE);
+    }
+    repair_allowed=false;
+    reported_delay=1500;
+}
+
+static void usb_repair_retry_has_no_extra_headroom(void) {
+    usb_stalled_normal_packet(false);
+    unsigned start=now, count=eld_packets;
+    step();
+    assert(stream_repair.phase==REPAIR_DRAIN && send_requested);
+    advance(35-(now-start));
+    avdtp_audio_timeout_handler(&media_tracker.audio_timer);
+    send_requested=false;
+    send_failures=1;
+    a2dp_demo_send_media_packet();
+    assert(media_tracker.codec_ready_to_send==2 && eld_packets==count);
+    playback_audio_work(now);
+    assert(send_requested && media_tracker.streaming);
+    // A retry can still send promptly, but the original grant's allowance ended.
+    advance(12);
+    avdtp_audio_timeout_handler(&media_tracker.audio_timer);
+    assert(media_tracker.samples_ready==3216 && !usb_recovery_drops);
+    playback_audio_work(now);
+    assert(suspend_recovery_pending && playback_metrics.recoveries==1 && eld_packets==count);
+}
+
+static void usb_check_post_refill_delay(void) {
+    // At 400 s the AirPods reported 50 ms before the refill. That old
+    // reading was still blocking the next grant recovery at 572 s.
+    enum { REFRESH, HIGH, ZERO, FAILED, UNSUPPORTED, BUSY,
+           NEW_REPORT, OWNER, CAPTURE, REOPEN, LOW, NEW_TX, EXPIRED };
+    for (unsigned fault=REFRESH;fault<=EXPIRED;++fault) {
+        fixture(0);repair_allowed=true;
+        playback_game=(playback_game_t){.target=150};
+        while(now<1100)step();
+        reported_delay=fault==HIGH ? 900 : fault==ZERO ? 0 : 500;
+        stream_repair=(playback_stream_repair_t){
+            .phase=REPAIR_MEASURE,.since=now,.channel=1,.usb=usb_playback_revision,
+            .epoch=atomic_load(&encoder_job.epoch),.ownership=owner_visit,
+            .session=aacp_control_session(),.mic=repair_mic};
+        playback_repair_end(fault==FAILED ? REPAIR_FALLBACK : REPAIR_COMPLETE,now);
+        unsigned start=now;
+        while(now-start<500) {
+            playback_repair_refresh_poll(now);
+            assert(!repair_refreshes);
+            step();
+        }
+        // Model a busy control queue at 500 ms. Retry at 550 ms only if
+        // the repair and its receiver observation are still current.
+        if (fault>=UNSUPPORTED) {
+            refresh_result=fault==UNSUPPORTED ? DONGLE_UNSUPPORTED : DONGLE_BUSY;
+            playback_repair_refresh_poll(now);
+            assert(repair_refreshes==1);
+            assert((stream_repair.refresh_after_ms!=0)==(fault!=UNSUPPORTED));
+            refresh_result=DONGLE_ACCEPTED;
+            while(now-start<550) {
+                playback_repair_refresh_poll(now);
+                assert(repair_refreshes==1);
+                step();
+            }
+        }
+        if (fault==NEW_REPORT) ++delay_revision;
+        if (fault==OWNER) ++owner_visit;
+        if (fault==CAPTURE) ++repair_mic;
+        if (fault==REOPEN) ++usb_playback_revision;
+        if (fault==LOW) playback_game.requested=true;
+        if (fault==NEW_TX) ++repair_serial;
+        if (fault==EXPIRED) {
+            // Hold the queue busy all the way to expiry with healthy media.
+            refresh_result=DONGLE_BUSY;
+            while (now-start<2000) {
+                playback_repair_refresh_poll(now);
+                step();
+            }
+            assert(repair_refreshes>1 && repair_refreshes<=30);
+            assert(stream_repair.refresh_after_ms && time_us_32()-media_last_sent_us<20000u);
+            refresh_result=DONGLE_ACCEPTED;
+        }
+        unsigned before=repair_refreshes;
+        playback_repair_refresh_poll(now);
+        playback_repair_refresh_poll(now+1);
+        assert(!stream_repair.refresh_after_ms);
+        assert(repair_refreshes==before+(fault==REFRESH || fault==BUSY));
+        if (fault==REFRESH || fault==BUSY) {
+            assert(dongle_playback_refresh_current());
+            assert(!playback_usb_grant_has_receiver_margin());
+            assert(!playback_adjust_busy(&playback_adjust) && !playback_game.changed);
+            ++delay_revision;reported_delay=1370;
+            assert(!dongle_playback_refresh_current() && playback_usb_grant_has_receiver_margin());
+        }
+    }
+    // Reconstruct the 80 ms high-water transition at 572.616 s. The last
+    // 48-frame arrival is modeled. The decision retained 4320, lost 497
+    // and owed 3504 frames with a 77 ms old packet and 480 trim credit.
+    for (unsigned refreshed=0;refreshed<2;++refreshed) {
+        usb_stalled_normal_packet(false);
+        reported_delay=refreshed ? 1370 : 500;
+        media_last_sent_us=time_us_32()-80000;
+        packet_oldest_us=time_us_32()-77000;
+        media_tracker.samples_ready=3504;
+        playback_pcm.used=4769;
+        ingress(48);
+        assert(media_tracker.usb_trim_credit==480);
+        assert(playback_pcm.used==(refreshed ? 4817u : 4320u));
+        assert(usb_recovery_drops==(refreshed ? 0u : 497u));
+        playback_audio_work(now);
+        assert(media_tracker.streaming==(bool)refreshed);
+        if (refreshed) assert(send_requested && !playback_metrics.recoveries);
+        else assert(playback_metrics.recoveries==1);
+    }
+    reported_delay=1500;repair_allowed=false;
 }
 
 static void usb_repair_keeps_the_prepared_packet(void) {
@@ -855,8 +1119,14 @@ int main(void) {
     usb_suspended_drop_counts_preserve_history();
     usb_grants_finish_shrinking_backlog();
     usb_repair_rejects_unrelated_or_repeated_loss();
+    usb_repair_waits_for_the_original_grant();
+    usb_repair_retry_has_no_extra_headroom();
+    usb_check_post_refill_delay();
     usb_repair_keeps_the_prepared_packet();
     usb_restart_delayed_primer();
+    usb_duplex_pair_before_controls();
+    usb_duplex_publication_expires();
+    usb_duplex_recovery_finishes_held_pair();
     usb_normal_consecutive_send_gaps(-50);
     usb_normal_consecutive_send_gaps(-500);
     catchup_grace_survives_the_microsecond_wrap();
@@ -870,9 +1140,13 @@ int main(void) {
     confirmation_preserves_only_unrepaid_time();
     zero_only_restore_requires_independent_loss();
     primer_grant_cannot_borrow_future_music();
+    slow_game_return_preserves_usb_reserve();
     depleted_return_rebuilds_normal_buffer();
     game_off_preserves_one_burst();
     full_refill_respects_the_next_audio_deadline();
+    manual_off_refill_keeps_room_for_send_gaps();
+    completed_game_refill_keeps_its_lead();
+    only_completed_current_game_refills_advance_the_timer();
     finite_clock_adjustment_owns_its_phase();
     invalidated_work_cannot_carry_the_old_phase_deficit();
     nominal_grants_do_not_repay_an_established_deficit();

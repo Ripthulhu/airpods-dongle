@@ -47,16 +47,17 @@ and write. A distinct dB edit still works immediately. A new read replaces
 the previous one. USB has no way to distinguish a deliberate return to the
 exact old value from an echo during this short window.
 
-For a phone paired to the Pico as a music source, a volume request may
-arrive before playback starts. Its five-second limit runs from the original
-phone request through the final Bluetooth send grant. Waiting for playback
-or retrying a busy command does not renew it. This rule applies only to
-the Pico's music relay. A phone connected directly to AirPods controls
-its own volume.
+Each USB request records the current Bluetooth volume channel generation,
+so even a reused channel ID cannot revive an earlier request. A phone
+connected directly to the AirPods controls its own volume.
 
-The five seconds start when the USB control request arrives. Each request
-records the current Bluetooth volume channel generation, so even a reused
-channel ID cannot revive an earlier request.
+When the PC regains control on the same Bluetooth channel, the phone may
+have changed the level without notifying the dongle. If no fresh reading
+or explicit edit has replaced the old level, the dongle asks once for
+the current gain and reports the reply to USB. It never writes the old
+slider value back. A second takeover invalidates the first reply. The
+dongle still accepts stem changes on the previous subscription while
+waiting for a reply and keeps it if the read fails or times out after 500 ms.
 
 USB can reconnect while the Bluetooth volume channel stays open. The
 dongle discards obsolete host requests but keeps track of outstanding
@@ -108,8 +109,7 @@ Feature `16` is a one-byte request and returns this exact 24-byte snapshot:
 Physical observations and requested gain are separate. A successful write RPC
 only queues a request; wait for pending/in-flight to clear and confirmed readback.
 Revisions identify accepted device observations, not acoustic calibration or
-per-ear balance. An AVRCP percentage is not a measured dB scale. Read-only phone
-clients may inspect the snapshot but cannot acquire authority or receive its token.
+per-ear balance. An AVRCP percentage is not a measured dB scale.
 
 Feature `17` is exactly seven bytes: subcommand 17, action u8, token u32
 little-endian, level u8. All successful actions return the same snapshot.
@@ -153,8 +153,7 @@ Bluetooth loop publishes the confirmed gain separately from pending requests.
 USB resume uses that snapshot for the first GET_CUR, even when Windows wakes
 the bus before another control poll or a previous host lease has ended.
 If the gain is unknown, the dongle ignores an echoed read until it receives
-a different request or a fresh gain report. Phone relay volume registration
-receives the same confirmed gain even when the exact USB dB value is retained.
+a different request or a fresh gain report.
 
 If the Bluetooth stack cannot register for volume notifications or its
 initial reply is missing for 250 ms, the dongle can register once more
@@ -164,9 +163,9 @@ successful report allows a new change to get its own retry.
 
 AVRCP uses a short transaction label to match replies. Other commands can
 cycle through all the intervening labels before the next volume request.
-The controller skips the immediately preceding volume label in that case,
-so a delayed reading or rejection for the old request cannot answer its
-replacement.
+The next registration skips the preceding volume label and the label of
+a timed-out refresh when the original subscription is restored. A delayed
+reading or rejection on either label cannot answer that registration.
 
 Release or uncertain loss cancels unsent authority writes and retains actual
 gain. An already transmitted AVRCP command may finish; it must not be retried

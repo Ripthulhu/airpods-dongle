@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import pathlib
 import struct
 import sys
@@ -41,7 +42,7 @@ class FakeHid:
         self.report = data[:]
         if data[7] == 7:
             assert ((data[20] == 1 and data[22] in (5, 9, 11, 13, 15, 19)) or
-                    (data[20] == 2 and data[22] == 11 and data[23] in (1, 2)) or
+                    (data[20] == 2 and data[22] == 11 and data[23] in (1, 2, 4, 5)) or
                     (data[20] == 2 and data[22] == 18 and data[23] in (0, 1)))
             self.report[21] = 1
             struct.pack_into('<H', self.report, 18, data[20])
@@ -316,6 +317,138 @@ class AudioDiagnosticsTests(unittest.TestCase):
         data[2] = 25
         with self.assertRaises(RuntimeError):
             diagnostics.decode_trace(data)
+
+    def test_incident_retains_radio_counters_and_shared_event_format(self):
+        events = b''.join(struct.pack('<4I', *event) for event in (
+            (0xfffffffe, 26, 0, 3168), (0xffffffff, 25, 0x00070700, 90),
+            (0, 28, 0x7fff0042, 0x0006ffff), (1, 28, 0x80000043, 0x00070000),
+            (3, 26, 3, 47), (5, 24, 0, 0)))
+        data = struct.pack('<4BI', 1, 16, 6, 0, 0xffffffff) + events
+        incident = diagnostics.decode_incident(data)
+        self.assertEqual(incident['incident_serial'], 0xffffffff)
+        trim, queue, blocked, grant, fallback, begin = incident['events']
+        self.assertEqual(trim['skipped_source_frames'], 3168)
+        self.assertEqual(queue['free_acl_slots'], 0)
+        self.assertEqual(blocked['time_us_wrapped'], 0)
+        self.assertTrue(blocked['bus_pending'])
+        self.assertEqual(blocked['bus_pending_age_ms'], 16383)
+        self.assertEqual(blocked['transport_blocked_mod_65536'], 66)
+        self.assertEqual(blocked['bus_committed_mod_65536'], 65535)
+        self.assertEqual(blocked['airpods_flushes_mod_65536'], 6)
+        self.assertFalse(blocked['first_returning_grant'])
+        self.assertTrue(grant['first_returning_grant'])
+        self.assertFalse(grant['bus_pending'])
+        self.assertIsNone(grant['bus_pending_age_ms'])
+        self.assertEqual(grant['bus_committed_mod_65536'], 0)
+        self.assertEqual(grant['airpods_flushes_mod_65536'], 7)
+        self.assertEqual(fallback['stage'], 'fallback')
+        self.assertEqual(begin['stage'], 'begin')
+        trace = bytearray(512)
+        trace[:4] = data[:4]
+        trace[128:128+len(events)] = events
+        self.assertEqual(diagnostics.decode_trace(trace)['events'], incident['events'])
+
+        device = FakeHid(data)
+        with patch.object(sys, 'argv', ['audio_diagnostics.py', '--incident']), \
+                patch.object(diagnostics, 'Hid', return_value=device), patch.object(FakeHid, 'close', create=True), \
+                patch('builtins.print') as output:
+            diagnostics.main()
+            output.assert_called_once()
+            self.assertEqual(json.loads(output.call_args.args[0])['events'], incident['events'])
+        self.assertEqual([x[22:24] for x in device.writes if x[7] == 7], [bytes((11, 4))])
+
+    def test_incident_validates_count_and_variable_length(self):
+        empty = bytes((1, 16, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(diagnostics.decode_incident(empty), dict(incident_serial=0, events=[]))
+        full = bytes((1, 16, 10)) + bytes(165)
+        self.assertEqual(len(diagnostics.decode_incident(full)['events']), 10)
+        for invalid in (b'', empty[:-1], empty+b'x', bytes(8), bytes((1, 12))+bytes(6),
+                        bytes((1, 16, 0, 1))+bytes(4), full[:-1], bytes((1, 16, 11))+bytes(181)):
+            with self.assertRaises(RuntimeError):
+                diagnostics.decode_incident(invalid)
+
+    def test_radio_study_preserves_order_and_wrapped_credit_interval(self):
+        complete = struct.pack('<6I16H8B', 0xffff0000, 3, 0xfffe0000, 0, 1010, 700,
+                               *range(101, 117), 0x7b, 0, 8, 8, 1, 1, 2, 0)
+        closed = struct.pack('<6I16H8B', 1024, 4, 0, 55, 87, 0xffffffff,
+                             *([0xffff]*16), 5, 2, 8, 6, 255, 255, 255, 255)
+        data = struct.pack('<4BI', 1, 64, 2, 1, 0xffffffff) + complete + closed
+        result = diagnostics.decode_radio_study(data)
+        self.assertEqual(result['variant'], 'test_priority')
+        self.assertEqual(result['radio_study_serial'], 0xffffffff)
+        first, second = result['records']
+        self.assertEqual(first, dict(
+            trigger_us_wrapped=0xffff0000, link_epoch=3, last_credit_us_wrapped=0xfffe0000,
+            first_return_us_wrapped=0, credit_age_us_at_trigger=65536, trigger_to_return_us=65536,
+            credit_gap_us=131072, max_poll_gap_us=1010, last_poll_age_us_at_trigger=700,
+            wait_ms_at_trigger=101, tx_backlog_bytes_at_trigger=102, rx_backlog_bytes_at_trigger=103,
+            tx_peak_bytes=104, rx_peak_bytes=105, tx_consumed_bytes=106, polls=107, empty_reads=108,
+            airpods_rx_acl=109, other_rx=110, tx_airpods_acl=111, first_returned_slots=112,
+            flushes=113, mode_interval_slots=114, tx_backlog_bytes_at_return=115, rx_errors=116,
+            last_credit_valid=True, returned=True, closed_before_return=False, mic=True, game=True,
+            packet_buffer_reserved=True, invalid_index_observed=True, free_acl_slots=0,
+            effective_acl_limit=8, airpods_outstanding_acl_packets=8, scan_confirmed=True,
+            priority='high', mode=2, role='central'))
+        self.assertTrue(second['closed_before_return'])
+        self.assertFalse(second['returned'])
+        self.assertEqual(second['credit_age_us_at_trigger'], 1024)
+        self.assertEqual(second['polls'], 0xffff)
+        for key in ('first_return_us_wrapped', 'credit_gap_us', 'trigger_to_return_us',
+                    'last_poll_age_us_at_trigger', 'tx_backlog_bytes_at_trigger',
+                    'rx_backlog_bytes_at_trigger', 'tx_backlog_bytes_at_return',
+                    'scan_confirmed', 'priority', 'mode', 'role'):
+            self.assertIsNone(second[key], key)
+
+    def test_radio_study_rejects_malformed_records_and_masks_missing_credit(self):
+        empty = bytes((1, 64)) + bytes(6)
+        self.assertEqual(diagnostics.decode_radio_study(empty),
+                         dict(radio_study_serial=0, variant='ordinary', records=[]))
+        data = bytearray(struct.pack('<4BI6I', 1, 64, 1, 0, 1, 17, 8, 7, 42, 0, 0)
+                         + bytes(32) + bytes((2, 1, 8, 7, 0, 0, 0, 1)))
+        r = diagnostics.decode_radio_study(data)['records'][0]
+        self.assertFalse(r['last_credit_valid'])
+        self.assertIsNone(r['last_credit_us_wrapped'])
+        self.assertIsNone(r['credit_age_us_at_trigger'])
+        self.assertIsNone(r['credit_gap_us'])
+        self.assertEqual(r['trigger_to_return_us'], 25)
+        self.assertEqual((r['priority'], r['role'], r['scan_confirmed']), ('ordinary', 'peripheral', False))
+        for bad in (b'', empty[:-1], data[:-1], data+b'x', bytes((1, 64, 8))+bytes(517)):
+            with self.assertRaises(RuntimeError):
+                diagnostics.decode_radio_study(bad)
+        for index, value in ((0, 2), (1, 63), (2, 0), (3, 2), (64, 128), (68, 2), (69, 2), (71, 2)):
+            bad = data.copy()
+            bad[index] = value
+            with self.assertRaises(RuntimeError):
+                diagnostics.decode_radio_study(bad)
+
+    def test_radio_study_one_shot_and_timed_only_read_selector_five(self):
+        data = bytes((1, 64, 7)) + bytes(5 + 7*64)
+        for extra, reads in (([], 1), (['--seconds', '2'], 2)):
+            device = FakeHid(data)
+            now = 0
+
+            def advance(seconds):
+                nonlocal now
+                now += seconds
+
+            with patch.object(sys, 'argv', ['audio_diagnostics.py', '--radio-study', *extra]), \
+                    patch.object(diagnostics, 'Hid', return_value=device), patch.object(FakeHid, 'close', create=True), \
+                    patch.object(diagnostics.time, 'monotonic', lambda: now), \
+                    patch.object(diagnostics.time, 'sleep', advance), patch('builtins.print') as output:
+                diagnostics.main()
+            self.assertEqual(now, 0 if reads == 1 else 2)
+            self.assertEqual(output.call_count, reads)
+            self.assertEqual(len(json.loads(output.call_args.args[0])['records']), 7)
+            self.assertEqual([x[22:24] for x in device.writes if x[7] == 7], [bytes((11, 5))]*reads)
+
+    def test_radio_study_conflicts_before_opening_hid(self):
+        for other in ('--legacy', '--inspect', '--phone', '--incident', '--radio', '--late-packet=arm'):
+            with patch.object(sys, 'argv', ['audio_diagnostics.py', '--radio-study', other]), \
+                    patch.object(diagnostics, 'Hid') as hid, patch.object(sys, 'stderr'), \
+                    self.assertRaises(SystemExit) as error:
+                diagnostics.main()
+            self.assertEqual(error.exception.code, 2)
+            hid.assert_not_called()
 
     def test_late_packet_snapshot(self):
         data = bytearray(76)

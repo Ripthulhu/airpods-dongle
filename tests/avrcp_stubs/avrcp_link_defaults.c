@@ -41,6 +41,15 @@ WEAK uint8_t avrcp_target_play_status(uint16_t avrcp_cid, uint32_t length_ms, ui
                                       avrcp_playback_status_t status) {
     (void)avrcp_cid;(void)length_ms;(void)position_ms;(void)status;return 0;
 }
+WEAK uint8_t avrcp_target_set_playback_status(uint16_t cid, avrcp_playback_status_t status) {
+    (void)cid;(void)status;return 0;
+}
+WEAK avrcp_connection_t *avrcp_get_connection_for_avrcp_cid_for_role(uint8_t role, uint16_t cid) {
+    (void)role;(void)cid;return NULL;
+}
+WEAK void avrcp_request_can_send_now(avrcp_connection_t *target, uint16_t cid) {
+    (void)target;(void)cid;
+}
 WEAK const char *avrcp_operation2str(uint8_t operation) {(void)operation;return "test";}
 WEAK const char *avrcp_event2str(uint8_t event) {(void)event;return "test";}
 
@@ -50,6 +59,14 @@ WEAK bool get_usb_streaming(void) {return false;}
 WEAK bool usb_mic_requested(void) {return false;}
 WEAK bool aacp_mic_requested(void) {return false;}
 WEAK bool aacp_audio_owned(void) {return false;}
+WEAK bool aacp_media_controls_owned(void) {return false;}
+WEAK bool aacp_shared_media_route(void) {return false;}
+WEAK void dongle_playback_shared_pause(void) {}
+WEAK bool dongle_playback_shared_pause_recent(void) {return false;}
+WEAK bool aacp_mic_active(void) {return false;}
+WEAK void aacp_route_key_event(uint8_t operation, bool owned) {(void)operation; (void)owned;}
+WEAK bool usb_host_active(void) {return false;}
+WEAK bool phone_call_active(void) {return false;}
 WEAK bool usb_media_enqueue(enum usb_media_command command) {(void)command;return true;}
 WEAK bool phone_sink_handle_avrcp(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size) {
     (void)type;(void)channel;(void)packet;(void)size;return false;
@@ -73,5 +90,6 @@ WEAK void bluetooth_volume_record_operation(uint8_t operation_id) {(void)operati
 WEAK uint16_t media_session_cid(void) {return 0;}
 WEAK bool media_session_accepts_incoming(void) {return false;}
 WEAK bool media_session_profile_change_pending(void) {return false;}
+WEAK bool media_session_program_playing(void) {return false;}
 WEAK const uint8_t *media_session_active_device(void) {static const uint8_t none[6];return none;}
 WEAK void playback_accessory_cancel_automatic_media(void) {}

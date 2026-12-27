@@ -73,8 +73,9 @@ def release_notes(version, commit):
     changes = path.read_text(encoding="utf-8").strip()
     require(changes, f"Release notes must not be blank: docs/releases/{version}.md")
     return (changes + "\n\n---\n\n"
-            "One **airpods_dongle.uf2** for both PC and phone Pico 2 W dongles. "
-            "Release build with the .0076 radio, PCM32/float32/S16 USB input, and Bluetooth calls off.\n\n"
+            "Use **airpods_dongle.uf2** for USB audio on a Pico 2 W. "
+            "This build uses the .0076 radio and accepts PCM32, float32 and S16 USB input. "
+            "Bluetooth phone relay and Bluetooth calls are disabled.\n\n"
             "The codec, memory, transport and regression checks passed in CI. "
             "This is not a hardware listening or latency qualification. "
             "Matching tracked source, dependency revisions, notices, CLI and SHA256SUMS are attached.\n\n"

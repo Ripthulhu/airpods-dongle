@@ -60,7 +60,12 @@ static void ownership_and_source(void) {
     for(size_t n=0;n<sizeof(source);++n) assert(!aacp_route_source(source,n,address,&type));
     assert(aacp_route_source(source,sizeof(source),address,&type) && type==2 && !memcmp(address,other,6));
     source[12]=1;assert(aacp_route_source(source,sizeof(source),address,&type) && type==1);
-    source[12]=3;assert(!aacp_route_source(source,sizeof(source),address,&type));
+    for(unsigned mask=3;mask<=255;++mask) {
+        source[12]=(uint8_t)mask;
+        assert(aacp_route_source(source,sizeof(source),address,&type)==(mask<=0x3f));
+        if(mask<=0x3f)assert(type==mask && !memcmp(address,other,6));
+    }
+    memset(source+6,0,6);source[12]=0x22;assert(!aacp_route_source(source,sizeof(source),address,&type));
     memset(source+6,0,6);source[12]=1;assert(!aacp_route_source(source,sizeof(source),address,&type));
     source[12]=0;assert(aacp_route_source(source,sizeof(source),address,&type) && !type);
     assert(!aacp_route_source(NULL,13,address,&type) && !aacp_route_source(source,13,NULL,&type));

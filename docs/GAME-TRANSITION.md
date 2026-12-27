@@ -1,10 +1,16 @@
 # USB Game Mode transitions
 
+Start with the [receiver target](#game-mode-receiver-target), [packet pacing](#fixed-pcm-packet-pacing)
+and [USB feedback](#asynchronous-usb-playback). For hitches during steady
+playback, check [sender waits](#hitches-during-steady-usb-playback),
+[background scanning](#background-case-scanning) and [radio priority](#game-mode-and-a2dp-scheduling-priority).
+The [earlier designs](#previous-builds-and-measurements) document older builds.
+
 ## Game Mode receiver target
 
 The default is **60 ms**. The [CLI](CLI.md#game-mode-receiver-buffer) saves
-15, 30 or 60 ms on the dongle while idle. The preference applies to USB and
-Bluetooth relay playback. It survives power loss, peer changes and reconnects.
+15, 30 or 60 ms on the dongle while idle. The preference survives power loss,
+peer changes and reconnects.
 The Game Mode switch still starts off. All three targets use the same 50 Hz
 motion cap and packet pacing in the standard build.
 
@@ -38,7 +44,7 @@ An accepted AVDTP Suspend retires the previous delay report. If the buds
 had already received the low target, the Pico restores 150 ms on the resumed
 stream. A short pause that leaves AVDTP running retains a confirmed low
 target. If USB stops during the initial refill, the Pico can measure again
-on resume. Bluetooth relay still prepares its target while suspended.
+on resume.
 
 On the same running Bluetooth stream, replacing a sent warm-up request
 uses the one automatic retry. Cancelling an unsent request leaves that
@@ -50,7 +56,7 @@ Start allow fresh recovery.
 If Suspend interrupts a switch to Off, the Pico cancels the queued write
 or retires the outstanding report. It lets USB playback start and warm up
 before sending 150 ms again. Only a report following that send can finish
-the repair. Relay and microphone recovery also discard reports from the
+the repair. Microphone recovery also discards reports from the
 stopping stream. An explicit disconnect closes the link even if the
 normal-buffer request fails or times out. The next eligible connection
 to the same pair retries the unconfirmed restore. Turning Game Mode
@@ -75,12 +81,6 @@ can resume the sender before the deferred restore. The Pico still needs a
 fresh 150 ms reply on the warm stream before reapplying Game Mode. If a
 late Start succeeds and the input then changes, the Pico confirms another
 Suspend before starting the replacement input on that channel.
-
-On Bluetooth relay the Pico prepares the selected Game Mode target while
-suspended. After settling, it allows two seconds to queue the low target.
-If the queue stays busy, playback can start with Game Mode marked failed.
-Restart Audio has an eight-second overall deadline for relay preparation.
-Switching Game Mode off cancels the low target.
 
 On USB, a sustained deficit after the catch-up interval while settling, or
 a fresh zero when verifying a retained target after Start, can request one
@@ -134,7 +134,135 @@ pitch and level when ordinary pacing resumes. On hardware, listen especially
 to sharp attacks during the low-queue refill, and check the receiver report
 and splice count after switching Off.
 
-## Earlier variable-speed transition
+## Asynchronous USB playback
+
+All three 48 kHz stereo formats in the release share asynchronous playback OUT
+and explicit feedback IN (0x86). The Pico reports a 16.16
+fixed-point average in samples per 1 ms USB frame. The feedback endpoint uses
+a 1 ms polling interval for Windows compatibility. The Pico estimates the queue
+after each stereo encode unit (480 frames, nominally 10 ms). At feedback
+transfer completion, the USB side reads that estimate for the next transfer.
+The host distributes fractional demand across packets. For example,
+47.953125 asks for three fewer samples over 64 frames.
+
+Steady USB AAC-ELD uses the filtered PCM queue depth to request 48 samples per
+frame, or about 977 ppm above or below that. The Pico plays that PCM at unity.
+Opening a playback alternate starts at nominal demand. Priming, Game Mode
+adjustments, loss of a usable queue reading, and a stopped audio stream return
+feedback to nominal. Speaker volume and the microphone keep their existing controls.
+
+The target is 960 stereo frames (20 ms) remaining after the encoder takes its
+input. This reserve covers late USB delivery. In a host simulation with
+repeated 16 ms delivery delays, the worst 30-second run at that target needed
+15 zero-filled frames. Reducing the target by just 1 ms raised that count to
+63. A 768-frame (16 ms) target needed 879 in its worst run.
+Updating feedback on USB completion removes the wait for a separate publishing
+timer. The reserve, the encoded frame duration and the AirPods' receiver buffer
+still contribute to playback latency.
+
+## Hitches during steady USB playback
+
+Three recorded USB bursts crossed the 3,840-frame backlog limit by 5, 22
+and 94 stereo frames. Each triggered the same recovery as a prolonged
+stall, including a Bluetooth stream restart. Active USB AAC-ELD now uses
+up to one extra 480-frame access unit (10 ms) in the existing ring before
+trimming. This extra room leaves both the USB queue target and receiver
+target unchanged. Overwriting unread PCM or exhausting the extra room still triggers
+recovery. The pipeline regression replays all three bursts and checks that
+the sender delivers every frame without a restart.
+
+During confirmed USB Game Mode playback the bitrate controller also
+checks how much time the sender spent waiting for Bluetooth. A 44 ms wait
+followed by a 54.7 ms gap between submissions leaves less than 10 ms of
+the 60 ms transport budget. Repeated, distinct waits like this can lower the bitrate
+one step even when they straddle a one-second observation boundary. An
+isolated wait still allows the stream to keep its current bitrate.
+
+When USB recovery cancels a queued AAC-ELD packet, the trace records
+`usb_cancelled_grant` with the pending Bluetooth wait and the transport
+budget in milliseconds. This stops the clock before waiting for Suspend.
+On a warm, steady stream with no USB loss, a backlog restart counts a
+wait over 20 ms once. A wait beyond the transport budget also feeds the
+same bitrate fallback as a late successful send. Time spent waiting for
+the encoder alone does not count. The 20 ms USB reserve remains 960
+stereo frames at 48 kHz.
+
+The audio trace records long gaps between controller credit returns on the
+selected AirPods connection. Use the timestamps and batch sizes alongside
+the sender trace and a listening check. A returned credit cannot establish
+when either earbud played the audio. See [Audio continuity](AUDIO-CONTINUITY.md).
+
+### Background case scanning
+
+During a PC Game Mode listening test, pausing passive Bluetooth scanning
+reduced controller credit gaps of 40 ms or longer from 295 to 17 in about
+90 seconds. Restoring scanning brought the count back to 307. In a separate
+three-minute run the listener reported clean playback until scanning resumed.
+
+The dongle pauses background BLE discovery as soon as it owns the route
+and detects PC audio, including before Bluetooth playback starts. This
+applies with Game Mode on or off. There is no need to wait for a late
+packet. Fresh music after a quiet passage pauses scanning again. The
+controller's internal Classic channel survey operates independently.
+
+The dongle keeps the pause across a Game Mode switch and its own brief
+Suspend and Start during automatic USB recovery on the same route.
+While scanning is paused, Nearby Finder, case battery and lid updates
+that depend on advertisements must wait. A microphone session or device
+search can independently keep the scan paused.
+
+Idle scanning uses 30 ms every 300 ms. While another device owns the
+audio, automatic return can still request 50 ms every 60 ms to collect
+idle reports. The burst ends after 1.5 seconds without a fresh report.
+A brief interruption cannot reset the ten-second burst budget.
+
+A closed USB audio stream releases the deferral immediately. If the host
+keeps the stream open, one second of digital silence counts as a pause.
+During ordinary playback, samples at or below 4/32768 also count as silence.
+An equally long silent passage in a track has the same effect.
+
+### Game Mode and A2DP scheduling priority
+
+On the .0076 radio, Game Mode automatically requests high scheduling
+priority for the selected, authenticated AirPods connection during USB
+AAC-ELD playback. An eligible local or peer AVDTP Start can submit the
+request before streaming starts. Enabling Game Mode during a stream can
+also request it. Audio continues while the radio processes the command.
+The request lasts for the eligible stream, including sessions longer
+than five minutes.
+
+Switching Game Mode off, suspending or closing the stream, or losing the
+eligible route releases priority. Resuming eligible playback requests it
+again. The Bluetooth stream can stay open while Windows sends silence,
+so a paused player alone does not prove that AVDTP has suspended.
+USB typed feature 25 exposes the most recent command result and transition
+reason. [Feature layout](CONTROL-EXTENSIONS.md#a2dp-source-priority-usb-typed-feature-25)
+
+The vendor command is `Write_A2DP_Connection` (`0xFD1A`). Its four
+parameter bytes are the little-endian classic connection handle, priority
+(`1` for A2DP, `0` for ordinary scheduling) and direction (`0` for
+the dongle acting as the source). A successful Command Complete contains
+only the opcode and status. Match it to the single outstanding request.
+Record the confirmation for both enabling priority and restoring normal
+scheduling. There is no independent readback of the scheduler in this test.
+[Infineon guidance](https://community.infineon.com/t5/Knowledge-Base-Articles/Bluetooth-Scan-Operation-and-A2DP-Streaming-in-CYW43xxx-Devices/ta-p/735062)
+
+In the three-minute PC listening test, the radio accepted high priority
+before the fresh stream start. All 179 samples showed high priority and
+255.2 kb/s AAC-ELD. The listener heard no hitches and the sender recorded
+zero recoveries or radio flushes. We observed no credit-return gap of
+60 ms or longer in 172.6 seconds of usable steady trace. The ordinary
+reference also had zero marked hitches, with five such gaps and a different
+receiver-reported delay (56 ms versus 45 ms). The high-priority capture
+lost two trace events. These runs establish compatibility on the tested
+link and leave the size of any audible benefit open.
+
+## Previous builds and measurements
+
+These observations describe the versions and test conditions identified
+below. The current sender uses [fixed-pitch playback](#fixed-pcm-packet-pacing).
+
+### Earlier variable-speed transition
 
 In 0.1.73, the default build used the ordinary USB sample-rate converter
 to change playback speed briefly when switching Game Mode. On that path the AirPods receive
@@ -164,7 +292,7 @@ to build a reserve. In that case the firmware abandons the refill early enough
 to sustain normal playback in the fixture. Live radio scheduling and audible
 continuity need a listening check on the candidate.
 
-## Earlier pitch-preserving implementation
+### Earlier pitch-preserving implementation
 
 Version 0.1.61 replaces the live USB transition's 0.9/1.1 PCM sample-rate
 conversion with bounded waveform-similarity overlap-add. The existing receiver
@@ -180,7 +308,7 @@ Android's native encoder changes packet pacing while reading unchanged samples
 on demand; its buffering cannot be copied directly into this fixed-rate USB
 pipeline.
 
-### Implementation and ownership in the pitch-preserving builds
+#### Implementation and ownership in the pitch-preserving builds
 
 In 0.1.67, Game Mode preserved both the controller-confirmed packet mask and
 the normal 200 ms controller flush timeout. It changed the receiver's 60/150 ms
@@ -215,8 +343,7 @@ one interval behind its next preparation deadline.
 Cancellation and reversal retain the finite, actual-sent-frame drift target.
 
 Direct USB AAC-ELD sends one 480-sample access unit per RTP packet in both modes,
-matching LibrePods' native encoder. The single-unit cap also applies through a
-relay handoff while the low target may still be active.
+matching LibrePods' native encoder.
 
 Both 0.1.69 and the first 0.1.70 preview reset the RTP timestamp and AAC-ELD
 access-unit sequence when reopening the encoder. Bluetooth media recovery can
@@ -237,32 +364,6 @@ Delay corrections above 500 ms are rejected before changing the sample clock,
 matching Android's finite-work admission bound. This does not reject the
 steady above-target path, which leaves that clock unchanged. The existing
 ten-second safeguard remains.
-
-## Asynchronous USB playback
-
-All three 48 kHz stereo formats in the release share asynchronous playback OUT
-and explicit feedback IN (0x86). The Pico reports a 16.16
-fixed-point average in samples per 1 ms USB frame. The feedback endpoint uses
-a 1 ms polling interval for Windows compatibility. The Pico estimates the queue
-after each stereo encode unit (480 frames, nominally 10 ms). At feedback
-transfer completion, the USB side reads that estimate for the next transfer.
-The host distributes fractional demand across packets. For example,
-47.953125 asks for three fewer samples over 64 frames.
-
-Steady USB AAC-ELD uses the filtered PCM queue depth to request 48 samples per
-frame, or about 977 ppm above or below that. The Pico plays that PCM at unity.
-Opening a playback alternate starts at nominal demand. Priming, Game Mode
-adjustments, loss of a usable queue reading, and a stopped audio stream return
-feedback to nominal. Speaker volume and the microphone keep their existing controls.
-
-The target is 960 stereo frames (20 ms) remaining after the encoder takes its
-input. This reserve covers late USB delivery. In a host simulation with
-repeated 16 ms delivery delays, the worst 30-second run at that target needed
-15 zero-filled frames. Reducing the target by just 1 ms raised that count to
-63. A 768-frame (16 ms) target needed 879 in its worst run.
-Updating feedback on USB completion removes the wait for a separate publishing
-timer. The reserve, the encoded frame duration and the AirPods' receiver buffer
-still contribute to playback latency.
 
 ### Earlier 60 ms entry and USB feedback tests
 
@@ -322,7 +423,7 @@ hosts. Capture feedback IN and actual PCM OUT packet sizes together during
 steady playback, pause/resume and both Game Mode switches. Check queue depth,
 volume and simultaneous microphone operation on each host.
 
-## Earlier validation
+### Earlier validation
 
 The November 16 PC report found crackle and a short interruption in both
 directions despite clean steady Game Mode playback. One repeated On/Off check
@@ -409,7 +510,7 @@ The explicit Off path now clears the old failure on fresh confirmation. A failur
 in the current clock adjustment can still surface. This addresses status and
 restoration bookkeeping. The cause of the silent AirPods stream remains open.
 
-## PC Game Mode Off investigation, November 23
+### PC Game Mode Off investigation, November 23
 
 The motion-capable 0.1.70 preview reproduced silent playback with the motion
 reader closed. The dongle sent the 60 ms request, received a fresh delay report,
@@ -444,98 +545,3 @@ preview removes that search entirely. Its 32-bit PCM converter reuses the
 same filter coefficients across output frames with the same fractional phase.
 
 Algorithm background: [Verhelst and Roelands, WSOLA (1993)](https://sps.ewi.tudelft.nl/Education/courses/ee4c03/assignments/audio_lpc/roelands93icassp.pdf).
-
-## Hitches during steady USB playback
-
-Three recorded USB bursts crossed the 3,840-frame backlog limit by 5, 22
-and 94 stereo frames. Each triggered the same recovery as a prolonged
-stall, including a Bluetooth stream restart. Active USB AAC-ELD now uses
-up to one extra 480-frame access unit (10 ms) in the existing ring before
-trimming. This extra room leaves both the USB queue target and receiver
-target unchanged. Overwriting unread PCM or exhausting the extra room still triggers
-recovery. The pipeline regression replays all three bursts and checks that
-the sender delivers every frame without a restart.
-
-During confirmed USB Game Mode playback the bitrate controller also
-checks how much time the sender spent waiting for Bluetooth. A 44 ms wait
-followed by a 54.7 ms gap between submissions leaves less than 10 ms of
-the 60 ms transport budget. Repeated, distinct waits like this can lower the bitrate
-one step even when they straddle a one-second observation boundary. An
-isolated wait still allows the stream to keep its current bitrate.
-
-When USB recovery cancels a queued AAC-ELD packet, the trace records
-`usb_cancelled_grant` with the pending Bluetooth wait and the transport
-budget in milliseconds. This stops the clock before waiting for Suspend.
-On a warm, steady stream with no USB loss, a backlog restart counts a
-wait over 20 ms once. A wait beyond the transport budget also feeds the
-same bitrate fallback as a late successful send. Time spent waiting for
-the encoder alone does not count. The 20 ms USB reserve remains 960
-stereo frames at 48 kHz.
-
-The audio trace records long gaps between controller credit returns on the
-selected AirPods connection. Use the timestamps and batch sizes alongside
-the sender trace and a listening check. A returned credit cannot establish
-when either earbud played the audio. See [Audio continuity](AUDIO-CONTINUITY.md).
-
-### Background case scanning
-
-During a PC Game Mode listening test, pausing passive Bluetooth scanning
-reduced controller credit gaps of 40 ms or longer from 295 to 17 in about
-90 seconds. Restoring scanning brought the count back to 307. In a separate
-three-minute run the listener reported clean playback until scanning resumed.
-
-The dongle defers background scanning while Game Mode audio plays. With
-Game Mode off, ordinary USB AAC-ELD playback keeps scanning unless a ready
-packet waits at least 30 ms for a send grant during active music. A gap
-between controller credit reports alone cannot trigger the pause. The radio
-can return several credits together while the sender keeps up.
-
-Once deferred, scanning stays off until playback pauses or the route changes,
-even if Game Mode switches off or the grant arrives. The dongle's own
-brief Suspend and Start during USB recovery preserve the hold while the
-same source keeps playing. A remote pause still releases it. This avoids starting
-the scanner again mid-track. Case battery and Nearby Finder can receive
-fresh advertisements again during the pause if the radio is available.
-A microphone session or device search can independently keep the scan paused.
-
-A closed USB audio stream releases the deferral immediately. If the host
-keeps the stream open, one second of digital silence counts as a pause.
-Outside Game Mode, samples at or below 4/32768 also count as silence.
-An equally long silent passage in a track has the same effect. The Bluetooth
-relay uses its input stream's start and suspend events.
-
-### Game Mode and A2DP scheduling priority
-
-On the .0076 radio, Game Mode automatically requests high scheduling
-priority for the selected, authenticated AirPods connection during USB
-AAC-ELD playback. An eligible local or peer AVDTP Start can submit the
-request before streaming starts. Enabling Game Mode during a stream can
-also request it. Audio continues while the radio processes the command.
-The request lasts for the eligible stream, including sessions longer
-than five minutes.
-
-Switching Game Mode off, suspending or closing the stream, or losing the
-eligible route releases priority. Resuming eligible playback requests it
-again. The Bluetooth stream can stay open while Windows sends silence,
-so a paused player alone does not prove that AVDTP has suspended.
-USB typed feature 25 exposes the most recent command result and transition
-reason. [Feature layout](CONTROL-EXTENSIONS.md#a2dp-source-priority-usb-typed-feature-25)
-
-The vendor command is `Write_A2DP_Connection` (`0xFD1A`). Its four
-parameter bytes are the little-endian classic connection handle, priority
-(`1` for A2DP, `0` for ordinary scheduling) and direction (`0` for
-the dongle acting as the source). A successful Command Complete contains
-only the opcode and status. Match it to the single outstanding request.
-Record the confirmation for both enabling priority and restoring normal
-scheduling. There is no independent readback of the scheduler in this test.
-[Infineon guidance](https://community.infineon.com/t5/Knowledge-Base-Articles/Bluetooth-Scan-Operation-and-A2DP-Streaming-in-CYW43xxx-Devices/ta-p/735062)
-
-In the three-minute PC listening test, the radio accepted high priority
-before the fresh stream start. All 179 samples showed high priority and
-255.2 kb/s AAC-ELD. The listener heard no hitches and the sender recorded
-zero recoveries or radio flushes. We observed no credit-return gap of
-60 ms or longer in 172.6 seconds of usable steady trace. The ordinary
-reference also had zero marked hitches, with five such gaps and a different
-receiver-reported delay (56 ms versus 45 ms). The high-priority capture
-lost two trace events. These runs establish compatibility on the tested
-link and leave the size of any audible benefit open.

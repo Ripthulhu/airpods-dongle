@@ -35,6 +35,22 @@ static void test_values(void) {
     }
     assert(!setting_value_valid(3,1) && !setting_value_valid(0x1a,1));
 }
+static void test_listening_write_requirements(void) {
+    dongle_settings_t s; settings_reset(&s);
+    reported(&s,DONGLE_SETTING_ONE_BUD_ANC,DONGLE_SETTING_ONE_BUD_ANC_OFF,0);
+    assert(!settings_supported(&s,DONGLE_SETTING_ONE_BUD_ANC,DONGLE_SETTING_ONE_BUD_ANC_ON));
+    identify(&s,"A2096","9B47",""); // Max has ANC but no single-earbud mode.
+    assert(!settings_supported(&s,DONGLE_SETTING_ONE_BUD_ANC,DONGLE_SETTING_ONE_BUD_ANC_ON));
+    identify(&s,"A3063","9B47","");
+    assert(settings_supported(&s,DONGLE_SETTING_ONE_BUD_ANC,DONGLE_SETTING_ONE_BUD_ANC_ON));
+    reported(&s,DONGLE_SETTING_ADAPTIVE_STRENGTH,42,1);
+    assert(!settings_supported(&s,DONGLE_SETTING_ADAPTIVE_STRENGTH,55));
+    reported(&s,DONGLE_SETTING_LISTENING_MODE,DONGLE_LISTENING_MODE_ADAPTIVE,2);
+    assert(settings_supported(&s,DONGLE_SETTING_ADAPTIVE_STRENGTH,55));
+    reported(&s,DONGLE_SETTING_LISTENING_MODE,DONGLE_LISTENING_MODE_TRANSPARENCY,3);
+    assert(!settings_supported(&s,DONGLE_SETTING_ADAPTIVE_STRENGTH,55));
+    assert(setting_report_is(&s,DONGLE_SETTING_ADAPTIVE_STRENGTH,42));
+}
 static void test_ppe_support_and_reports(void) {
     const uint8_t old_ids[]={0x01,0x0a,0x0d,0x16,0x17,0x18,0x1a,0x1b,0x1c,0x1f,0x20,0x23,
         0x24,0x25,0x26,0x28,0x2e,0x31,0x34,0x35,0x36,0x3b,0x40};
@@ -146,6 +162,10 @@ static void test_model_and_firmware(void) {
     assert(s.allow_off_requested==-1 && !settings_supported(&s,0x0d,1));
     identify(&s,"A3063","90.3431.6807","6619473");
     assert(s.firmware_major==0 && !settings_supported(&s,0x0d,4));
+    identify(&s,"A3063","90.3431.6807","9503472");
+    assert(s.firmware_major==9 && s.pro3_9b47);
+    identify(&s,"A3063","90.3431.6807","09503472");
+    assert(s.firmware_major==0 && !s.pro3_9b47 && !settings_supported(&s,0x0d,4));
     identify(&s,"A0000","9A348","");
     assert(!s.profile && !settings_supported(&s,1,0));
     identify(&s,"A1523","6.8.8","");
@@ -254,6 +274,7 @@ static void test_extended_snapshot_requires_explicit_opt_in(void) {
     assert(!settings_snapshot(&s,10,full,53,true) && full[0]==0xa5);
 }
 int main(void) {
+    test_listening_write_requirements();
     test_values(); test_ppe_support_and_reports(); test_hearing_gain_swipe();
     test_model_and_firmware(); test_all_hold_cycle_combinations();
     test_metadata_bounds(); test_report_replacement_and_snapshot();

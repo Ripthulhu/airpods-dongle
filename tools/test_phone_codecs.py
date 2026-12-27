@@ -148,6 +148,7 @@ def main():
             playback_lifecycle_sources(Path(temporary))
             pipeline = Path(temporary) / "phone-pipeline"
             subprocess.run(command + ["-Wno-unused-function", "-I", temporary,
+                           "-include", str(ROOT / "src/btstack/phone_relay.h"),
                            "-I", str(ROOT / "tests"), str(ROOT / "tests/phone_pipeline_test.c"),
                            str(sdk / "lib/btstack/src/btstack_resample.c"), "-lm", "-o", str(pipeline)],
                            check=True, timeout=30)

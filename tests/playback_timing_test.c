@@ -63,6 +63,8 @@ static bool playback_accessory_duck(void) {return accessory_duck_enabled;}
 static void playback_accessory_signal(const void *,uint16_t,bool);
 #endif
 static uint32_t aacp_control_session(void) {return control_session;}
+static uint32_t owner_visit;
+static uint32_t aacp_audio_ownership_epoch(void) {return owner_visit;}
 static void (*encode_hook)(void);
 static void (*pcm_read_hook)(void), (*pcm_lock_hook)(void);
 static unsigned encoder_closes, encoder_resets, configuration_callbacks;
@@ -115,6 +117,7 @@ typedef struct {
     uint32_t send_wait_start, rtp_timestamp;
     uint16_t usb_trim_credit;
     uint32_t usb_duplex_catchup;
+    uint32_t usb_duplex_retained_epoch, usb_duplex_retained_mic, usb_duplex_retained_send;
     uint32_t usb_duplex_drain_epoch, usb_duplex_drain_start;
     uint32_t usb_duplex_drain_send, usb_duplex_drain_debt;
     uint8_t codec_storage[986];
@@ -184,6 +187,7 @@ static bool hci_transport_cyw43_watch_rtp(const uint8_t *acl,uint32_t rtp,uint16
 }
 static void playback_encode_measured(unsigned a) { (void)a; }
 #ifndef PLAYBACK_PIPELINE
+static bool playback_repair_grant(void) {return true;}
 static uint16_t audio_pcm_read(uint16_t frames) {
     uint16_t source_frames=frames*playback_adjust_interval(&playback_adjust)/10u;
     consumed+=frames;
@@ -193,6 +197,7 @@ static uint16_t audio_pcm_read(uint16_t frames) {
 }
 #else
 #include "../src/btstack/playback_pcm.h"
+#include "../src/tinyusb/dongle_protocol.h"
 
 static playback_usb_clock_t usb_clock;
 static playback_trace_t playback_trace;
@@ -207,7 +212,10 @@ static unsigned playback_pcm_lock,usb_recovery_drops,pcm_frame_samples=480;
 static unsigned active_slot_count = AUDIO_SLOT_COUNT_ELD;
 static bool is_usb_streaming=true;
 static bool playback_released;
-static bool aacp_mic_usb_receiving(void) {return mic_usb_receiving;}
+static uint32_t mic_last_publication;
+static bool aacp_mic_usb_receiving(void) {
+    return mic_usb_receiving && (!mic_last_publication || now - mic_last_publication < 150u);
+}
 #ifdef PLAYBACK_REAL_PHONE
 #include "btstack_resample.h"
 #include "../src/btstack/phone_clock.h"
@@ -246,21 +254,28 @@ static void playback_prepare_packet(a2dp_media_sending_context_t *,uint32_t);
 static bool playback_encoder_scope_current(void);
 static bool playback_eld_steady_route(void);
 static void playback_transport_recover(a2dp_media_sending_context_t *);
-static uint32_t owner_visit, game_session=1;
-static uint32_t aacp_audio_ownership_epoch(void) {return owner_visit;}
+static uint32_t game_session=1;
 static bool control_ready=true;
 static bool aacp_control_ready(void) {return control_ready;}
 static bool restart_current;
 static bool playback_restart_current(void) {assert(!pcm_locked);return restart_current;}
 static bool repair_allowed;
 static uint32_t repair_serial, repair_mic;
+static uint32_t delay_revision, repair_refreshes;
+static uint8_t refresh_result;
+static uint8_t aacp_refresh_normal_buffer(void) {
+    assert(!pcm_locked);
+    ++repair_refreshes;
+    return refresh_result;
+}
 static uint32_t aacp_receive_buffer_serial(void) {return repair_serial;}
 static uint32_t usb_mic_request_generation(void) {return repair_mic;}
 static uint16_t playback_repair_channel(bool starting) {
     (void)starting;
     return repair_allowed && !mic_usb_receiving && audio_owned && is_usb_streaming ? 1u : 0u;
 }
-static void playback_repair_queue_snapshot(void) {assert(!pcm_locked);}
+static void playback_repair_queue_snapshot(bool returned) {(void)returned;assert(!pcm_locked);}
+static bool playback_repair_headroom(void);
 #include "playback_pipeline.inc"
 static void pipeline_encode(AACENC_BufDesc *,AACENC_InArgs *);
 static void pipeline_received(unsigned frames);
@@ -445,7 +460,10 @@ static void initialize(unsigned codec, unsigned samples, unsigned bytes, unsigne
 #ifdef PLAYBACK_PIPELINE
     stream_repair=(playback_stream_repair_t){0};
     repair_allowed=false;
+    mic_last_publication=0;
     repair_serial=repair_mic=0;
+    refresh_result=DONGLE_ACCEPTED;
+    repair_refreshes=0;
 #endif
     memset(&encoder_job, 0, sizeof(encoder_job));
     memset(&late_packet, 0, sizeof(late_packet));
@@ -562,11 +580,29 @@ static void phone_packet_groups(void) {
     playback_prepare_packet(&media_tracker,now);
     assert(send_requested && media_tracker.codec_num_frames==2);
     uint8_t saved[648];memcpy(saved,media_tracker.codec_storage,sizeof(saved));
+    playback_width=(playback_width_t){0};
     send_requested=false;send_failures=1;a2dp_demo_send_media_packet();
     assert(!emitted && media_tracker.codec_ready_to_send==2 && !media_tracker.rtp_timestamp);
     assert(!memcmp(saved,media_tracker.codec_storage,sizeof(saved)));
+    assert(playback_width.refused==1 && !playback_width.pairs);
     playback_prepare_packet(&media_tracker,now);send_requested=false;a2dp_demo_send_media_packet();
     assert(emitted==960 && eld_packets==1 && eld_units==2 && encode_calls==2);
+    assert(playback_width.pairs==1 && !playback_width.changes);
+    // Narrow the MTU. Only a successful retry ends the gap after the pair.
+    media_tracker.max_media_payload_size=325;
+    now=30;avdtp_audio_timeout_handler(&timer);playback_prepare_packet(&media_tracker,now);
+    assert(send_requested && media_tracker.codec_num_frames==1);
+    send_requested=false;send_failures=1;a2dp_demo_send_media_packet();
+    assert(playback_width.refused==2 && !playback_width.singles && !playback_width.after_pair);
+    now=37;playback_prepare_packet(&media_tracker,now);send_requested=false;a2dp_demo_send_media_packet();
+    assert(playback_width.singles==1 && playback_width.pair_single==1 && !playback_width.usb_pair_single);
+    assert(playback_width.after_pair==1 && playback_width.after_pair_max_us==17000);
+    assert(playback_width.pair_single_rtp==960 && playback_width.pair_single_us==17000 && playback_width.pending);
+    now=47;avdtp_audio_timeout_handler(&timer);playback_prepare_packet(&media_tracker,now);
+    assert(send_requested && media_tracker.codec_num_frames==1);
+    send_requested=false;a2dp_demo_send_media_packet();
+    assert(playback_width.singles==2 && playback_width.changes==1 && !playback_width.pending);
+    assert(playback_width.following==1 && playback_width.following_us==10000);
     initialize(4,480,324,10,986);phone_opened=synchronous_request=true;
     now=100;avdtp_audio_timeout_handler(&timer);
     playback_prepare_packet(&media_tracker,now);assert(encode_calls==1 && !emitted);
@@ -713,9 +749,11 @@ int main(void) {
     avdtp_audio_timeout_handler(&timer);
     now = 20;
     avdtp_audio_timeout_handler(&timer);
+    playback_width=(playback_width_t){0};
     send_failures = 2;
     drain();
     assert(emitted && playback_metrics.send_failures == 2);
+    assert(!playback_width.refused && !playback_width.previous);
     initialize(1, 128, 118, 10, 656);
     now = 10; avdtp_audio_timeout_handler(&timer);playback_prepare_packet(&media_tracker,now);
     now = 20; avdtp_audio_timeout_handler(&timer);playback_prepare_packet(&media_tracker,now);

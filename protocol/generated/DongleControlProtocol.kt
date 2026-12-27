@@ -277,6 +277,12 @@ internal object DongleControlProtocol {
         const val CHARGE_TO_FULL = 33
         /** Accepted only from the USB client. */
         const val PRIMARY_STATUS = 34
+        /** Accepted only from the USB client. */
+        const val STEM_SHORTCUTS = 35
+        /** Accepted only from the USB client. */
+        const val CASE_FINDER = 36
+        /** Accepted only from the USB client. */
+        const val HEART_RATE = 37
     }
 
     object SettingsLeaseAction {
@@ -875,6 +881,147 @@ internal object DongleControlProtocol {
         const val GENERATION_SIZE = 4
         const val CONTROL_SESSION_OFFSET = 8
         const val CONTROL_SESSION_SIZE = 4
+    }
+
+    /**
+     * Feature 36 uses the nearby_finder reply layout. Identity requires a verified case. The lease
+     * flag is additional to the state. Probe never extends the lease.
+     */
+    object CaseFinder {
+        const val REQUEST_SIZE = 2
+        const val FEATURE_OFFSET = 0
+        const val ACTION_OFFSET = 1
+        const val LEASE_FLAG = 64
+        const val LEASE_MILLISECONDS = 5000
+        const val OLD_READING_AFTER_MILLISECONDS = 15000
+
+        object Action {
+            const val PROBE = 0
+            const val RENEW = 1
+            const val STOP = 2
+        }
+    }
+
+    /**
+     * Feature 35. Probe with zero arguments. Renew or stop the USB triple-press lease for a current
+     * session and nonzero owner. Previous consumes the exact pending sequence to send a USB
+     * Previous Track key.
+     */
+    object StemShortcuts {
+        const val REQUEST_SIZE = 14
+        const val FEATURE_OFFSET = 0
+        const val ACTION_OFFSET = 1
+        const val CONTROL_SESSION_OFFSET = 2
+        const val CONTROL_SESSION_SIZE = 4
+        const val OWNER_OFFSET = 6
+        const val OWNER_SIZE = 4
+        const val ACK_OFFSET = 10
+        const val ACK_SIZE = 4
+
+        object Action {
+            const val PROBE = 0
+            const val RENEW = 1
+            const val STOP = 2
+            const val PREVIOUS = 3
+        }
+    }
+
+    /**
+     * Only renew returns private lease fields. Mask sent means local submission. An empty queue has
+     * zero event, bud, sequence and age.
+     */
+    object StemShortcutsStatus {
+        const val SIZE = 18
+        const val VERSION = 1
+        const val VERSION_OFFSET = 0
+        const val FLAGS_OFFSET = 1
+        const val EVENT_OFFSET = 2
+        const val BUD_OFFSET = 3
+        const val CONTROL_SESSION_OFFSET = 4
+        const val CONTROL_SESSION_SIZE = 4
+        const val OWNER_OFFSET = 8
+        const val OWNER_SIZE = 4
+        const val SEQUENCE_OFFSET = 12
+        const val SEQUENCE_SIZE = 4
+        const val AGE_MS_OFFSET = 16
+        const val AGE_MS_SIZE = 2
+        const val LEASE_MS = 3000
+        const val MAX_AGE_MS = 1500
+
+        object Flag {
+            const val SUPPORTED = 1
+            const val ELIGIBLE = 2
+            const val LEASED = 4
+            const val MASK_SENT = 8
+            /** Bits the protocol leaves undefined; they must be clear. */
+            const val UNDEFINED_BITS = 0xf0
+        }
+
+        object Event {
+            const val NONE = 0
+            const val TRIPLE_PRESS = 7
+        }
+
+        object Bud {
+            const val NONE = 0
+            const val LEFT = 1
+            const val RIGHT = 2
+        }
+    }
+
+    /**
+     * Feature 37. Probe with zero arguments. Start an idle lease with the current control session
+     * and a fresh nonzero owner. Renew and stop require a live matching lease.
+     */
+    object HeartRate {
+        const val REQUEST_SIZE = 10
+        const val FEATURE_OFFSET = 0
+        const val ACTION_OFFSET = 1
+        const val CONTROL_SESSION_OFFSET = 2
+        const val CONTROL_SESSION_SIZE = 4
+        const val OWNER_OFFSET = 6
+        const val OWNER_SIZE = 4
+
+        object Action {
+            const val PROBE = 0
+            const val START = 1
+            const val RENEW = 2
+            const val STOP = 3
+        }
+    }
+
+    /**
+     * Probe and stop withhold owner and sample. Start and renew echo the active owner. Only renew
+     * can return a valid sample with a nonzero sequence and age below max_age_ms. Unused fields are
+     * zero.
+     */
+    object HeartRateStatus {
+        const val SIZE = 20
+        const val VERSION = 1
+        const val VERSION_OFFSET = 0
+        const val LENGTH_OFFSET = 1
+        const val FLAGS_OFFSET = 2
+        const val BPM_OFFSET = 3
+        const val CONTROL_SESSION_OFFSET = 4
+        const val CONTROL_SESSION_SIZE = 4
+        const val OWNER_OFFSET = 8
+        const val OWNER_SIZE = 4
+        const val SEQUENCE_OFFSET = 12
+        const val SEQUENCE_SIZE = 4
+        const val AGE_MILLISECONDS_OFFSET = 16
+        const val AGE_MILLISECONDS_SIZE = 4
+        const val LEASE_MS = 2500
+        const val MAX_AGE_MS = 2500
+        const val MIN_BPM = 30
+        const val MAX_BPM = 220
+
+        object Flag {
+            const val SUPPORTED = 1
+            const val ACTIVE = 2
+            const val VALID = 4
+            /** Bits the protocol leaves undefined; they must be clear. */
+            const val UNDEFINED_BITS = 0xf8
+        }
     }
 
     /**

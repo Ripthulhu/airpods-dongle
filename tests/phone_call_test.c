@@ -32,6 +32,8 @@ hci_connection_t *hci_connection_for_bd_addr_and_type(const uint8_t *address,int
 bool get_usb_streaming(void) {return usb_playing;}
 bool usb_mic_requested(void) {return usb_recording;}
 bool aacp_mic_active(void) {return mic_active;}
+static unsigned stem_stops;
+void aacp_media_controls_release(void) {++stem_stops;}
 void phone_sink_resume_after_call(void) {
     if (!phone_call_active() && !get_usb_streaming() && !usb_mic_requested() && !aacp_mic_active())
         ++media_resume_polls;
@@ -143,8 +145,9 @@ int main(void) {
     assert(speaker==6&&microphone==0&&!mic_resets);
     gain[5]=16;hfp_handler(4,0,gain,6);assert(microphone==0);
     gain[3]=0x21;gain[5]=15;hfp_handler(4,0,gain,6);assert(microphone==0);
-    meta(HFP_SUBEVENT_RING,0x21);assert(!phone_call_active());
-    meta(HFP_SUBEVENT_RING,0x20);assert(phone_call_active()&&answers==0);
+    unsigned prior=stem_stops;
+    meta(HFP_SUBEVENT_RING,0x21);assert(!phone_call_active() && stem_stops==prior);
+    meta(HFP_SUBEVENT_RING,0x20);assert(phone_call_active()&&answers==0 && stem_stops==prior+1);
     assert(phone_call_media_control(AVRCP_OPERATION_ID_PLAY)&&answers==1);
     assert(phone_call_media_control(AVRCP_OPERATION_ID_PLAY)&&answers==1);
     now+=2000;phone_call_poll();indicator("call",1);indicator("callsetup",0);

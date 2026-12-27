@@ -14,6 +14,7 @@ from airpods_att import PRO3_MODELS, AttSettings, CaseFirmwareUnavailable, Uncon
 import airpods_catalog
 from airpods_hearing import HearingSettings, PARAMETERS
 import airpods_hearing
+import airpods_stems
 from airpods_battery import read_battery_state
 # Setting IDs, value names and encodings are generated from protocol/dongle-protocol.json;
 # model gating stays in firmware.
@@ -261,7 +262,12 @@ class SettingsClient:
             raise RuntimeError('Stop microphone use before changing AirPods settings')
         extended = control in EXTENDED_SETTINGS
         before = self.read(extended).get(control)
-        if before and before[2] == value:
+        gain_swipe = name == 'gain-swipe'
+        if gain_swipe:
+            # A silent previous write can leave the opposite value in the cache.
+            if before is None or before[2] not in TOGGLE.values():
+                raise RuntimeError('A valid gain-swipe report is required before changing this setting')
+        elif before and before[2] == value:
             return f'{name}: {decode(name, value)} (already reported, {before[0]} ms old; no write sent)'
         try:
             reply = typed_request(self.device, bytes((1, control)) + struct.pack('<I', value), self.generation)
@@ -276,6 +282,17 @@ class SettingsClient:
         except (OSError, RuntimeError) as error:
             raise Unconfirmed(f'{name}: change not confirmed: {error}. It may have applied; read it again before retrying.') from error
         try:
+            if gain_swipe:
+                current = self.read(extended).get(control)
+                status = self.device.get(2)
+                if not status[7] & 2 or status[8:18] != self.status[8:18]:
+                    raise SessionChanged('AirPods settings connection changed')
+                advance = (current[1] - before[1]) & 0xffffffff if current else 0
+                if not 0 < advance < 0x80000000:
+                    return f'{name}: {decode(name, value)} (sent, no fresh AirPods report)'
+                if current[2] != value:
+                    raise RuntimeError(f'AirPods reported {decode(name, current[2])}')
+                return f'{name}: {decode(name, value)} (confirmed by AirPods)'
             until = time.monotonic() + 5
             while time.monotonic() < until:
                 current = self.read(extended).get(control)
@@ -297,11 +314,13 @@ class SettingsClient:
             raise RuntimeError('Pico connection or saved AirPods changed while waiting; no command sent')
         capability = 4 if opcode == 4 else 1
         if not struct.unpack_from('<H', before, 42)[0] & capability:
+            if opcode == 4:
+                raise Unsupported('This firmware has no Bluetooth relay. Pair the phone directly with the AirPods.')
             raise Unsupported('Firmware does not support this connection command')
         if opcode == 2 and any(before[12:18]) and before[12:18] != b'\xff' * 6 and not replace:
             raise RuntimeError('AirPods are already saved. Use connect, or pair airpods --replace to replace their bond.')
         if opcode in (2, 4) and before[7] & (4 | 8 | 16 | 64):
-            raise RuntimeError('Pause playback, stop microphone use and disconnect the phone relay before pairing; no changes sent')
+            raise RuntimeError('Pause playback and stop microphone use before pairing (no changes sent).')
         if opcode == 1 and (not any(before[12:18]) or before[12:18] == b'\xff' * 6):
             raise RuntimeError('No saved AirPods; use pair airpods first')
         sequence = (struct.unpack_from('<I', before, 36)[0] + 1) & 0xffffffff or 1
@@ -537,6 +556,12 @@ def parser():
     help_command = commands.add_parser('help', help='show commands or help for a setting')
     help_command.add_argument('topic', nargs='?', help='command or setting name')
     commands.add_parser('status', help='show connection, codec and batteries without changing settings')
+    stems = commands.add_parser('stems', allow_abbrev=False, help='read or assign each triple press',
+                               description='With NTPods running, show or save triple presses for the selected pair. '
+                                           'On Linux or without NTPods, use --run for a foreground USB listener.')
+    stems.add_argument('--left', choices=airpods_stems.ACTIONS, help='left triple press')
+    stems.add_argument('--right', choices=airpods_stems.ACTIONS, help='right triple press')
+    stems.add_argument('--run', action='store_true', help='use USB until Ctrl+C, with NTPods closed. An omitted side keeps Previous Track.')
     battery = commands.add_parser('battery', help='read detailed AirPods charging states and report ages',
                                   description='Read current-session AACP battery reports, including Optimized Charge Limit and Optimized Battery Charging. Requires firmware with detailed battery-state support; no settings are changed.')
     battery.add_argument('--json', action='store_true', help='include raw percentages, status bytes and receipt revisions as JSON')
@@ -565,8 +590,8 @@ def parser():
     mtic.add_argument('--finish', action='store_true',
                       help='send completion after saving the file. This may consume the pending report, even for an unknown event or firmware version.')
     commands.add_parser('settings', help='list cached scalar setting values and their report ages')
-    pair = commands.add_parser('pair', help='start AirPods pairing or open phone pairing for 120 seconds',
-                               description='Pair new AirPods (default), or open the phone pairing window. Pause playback and microphone use first. Use connect for an existing AirPods bond.')
+    pair = commands.add_parser('pair', help='start AirPods pairing',
+                               description='Pair new AirPods. Pause playback and microphone use first. Use connect for an existing AirPods bond. The phone target requires legacy relay firmware.')
     pair.add_argument('target', nargs='?', default='airpods', choices=('airpods', 'phone'))
     pair.add_argument('--replace', action='store_true', help='AirPods only: erase the saved AirPods bond before pairing its replacement')
     commands.add_parser('connect', help='explicitly reconnect to the saved AirPods and request audio ownership',
@@ -574,7 +599,7 @@ def parser():
     commands.add_parser('disconnect', help='release AirPods and hold automatic reconnect off until Connect, a button press or reboot',
                         description='Release the AirPods without erasing pairing. Automatic reconnect stays held off until Connect, a button press or reboot, including when the saved policy is Auto. Requires firmware with routing support.')
     commands.add_parser('restart-audio', help='restart the owned AAC-ELD audio stream once',
-                        description='Leave USB or Bluetooth relay music playing and close microphone input. Waits for the first new audio packet on the same connection.')
+                        description='Leave USB music playing and close microphone input. Waits for the first new audio packet on the same connection.')
     commands.add_parser('firmware', help='show the running firmware version (new firmware)',
                         description='Read the version of the firmware the dongle is running. Read-only; older firmware rejects it without changes.')
     commands.add_parser('case-firmware', help='read the AirPods Pro 3 charging case firmware version',
@@ -597,7 +622,7 @@ def parser():
     policy.add_argument('mode', nargs='?', choices=('manual', 'auto'), help='omit to read; auto may interrupt another host')
     get = commands.add_parser('get', help='read one reported setting')
     get.add_argument('setting', choices=SETTING_NAMES)
-    set_command = commands.add_parser('set', help='change one setting and wait for device confirmation')
+    set_command = commands.add_parser('set', help='change one setting and check for device confirmation')
     set_command.add_argument('setting', choices=SETTING_NAMES)
     set_command.add_argument('value', help='named value; use help SETTING to see accepted values')
     return result, commands.choices
@@ -619,7 +644,7 @@ def main(argv=None):
             print('\nSettings:')
             for name in SETTING_NAMES:
                 print(f'  {name}: {value_help(name)}')
-            print('\nExamples:\n  airpods.py connect\n  airpods.py pair airpods\n  airpods.py pair phone\n  airpods.py disconnect\n  airpods.py reconnect-policy manual\n  airpods.py get mode\n  airpods.py set mode transparency\n  airpods.py set ear-detection on')
+            print('\nExamples:\n  airpods.py connect\n  airpods.py pair airpods\n  airpods.py disconnect\n  airpods.py reconnect-policy manual\n  airpods.py get mode\n  airpods.py set mode transparency\n  airpods.py set ear-detection on')
         else:
             cli.error('unknown help topic: ' + args.topic)
         return 0
@@ -632,6 +657,20 @@ def main(argv=None):
             cli.error(f'{args.setting}: expected {error}')
     device = None
     try:
+        if args.command == 'stems':
+            if not args.run:
+                print(airpods_stems.describe(airpods_stems.ntpods(args.serial, args.left, args.right)))
+                return 0
+            pair = args.left or airpods_stems.PREVIOUS, args.right or airpods_stems.PREVIOUS
+            if pair == (airpods_stems.PREVIOUS, airpods_stems.PREVIOUS):
+                cli.error('Both stems already use Previous Track without a listener. Choose at least one shortcut for --run.')
+            airpods_stems.require_standalone()
+            device = Hid(args.serial)
+            try:
+                airpods_stems.listen(SettingsClient(device), pair)
+            except KeyboardInterrupt:
+                print('Stopped listening for triple presses.')
+            return 0
         device = Hid(args.serial)
         client = SettingsClient(device)
         if args.command == 'status':
@@ -723,6 +762,8 @@ def main(argv=None):
             print(f'Apple earbud catalog: {asset.build}')
             available = airpods_catalog.release_order(asset.build)
             if available > installed:
+                if not asset.has_archive_metadata:
+                    raise RuntimeError('Catalog entry lacks a verifiable AirPods archive')
                 print('A newer earbud release is available.')
             elif available == installed:
                 print('The reported earbud build matches the latest catalog release.')

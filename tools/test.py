@@ -212,16 +212,19 @@ def playback_lifecycle_sources(directory):
     production_pcm = []
     for signature in ["static uint32_t audio_slot_capacity(void) {", "static void playback_pcm_push_measured(",
                       "static bool playback_usb_burst_scope(void) {", "static bool playback_usb_duplex_headroom(void) {",
+                      "static bool playback_usb_duplex_retained(",
                       "static bool playback_usb_normal_scope(void) {",
                       "static bool playback_usb_grant_has_receiver_margin(void) {",
                       "static bool playback_usb_normal_headroom(void) {",
                       "static bool playback_usb_finish_pending_grant(",
+                      "static bool playback_usb_late_prepare(",
                       "static uint32_t playback_usb_normal_catchup_limit(",
                       "static void audio_slot_push_data(",
                       "void audio_slot_push_samples(", "void audio_slot_push_float(",
                       "static uint16_t audio_pcm_read(", "static void playback_audio_work(",
                       "bool dongle_playback_take_usb_send_wake(", "bool dongle_playback_usb_grant_due(",
                       "bool dongle_playback_usb_duplex_due(",
+                      "bool dongle_playback_prepare_duplex_pair(",
                       "void dongle_playback_encode_due("]:
         start = source.index("\n" + signature) + 1
         end = source.index("\n}", start) + 2
@@ -263,6 +266,7 @@ def playback_lifecycle_sources(directory):
 
     functions = []
     start = source.index("enum { RESTART_IDLE,")
+    (directory / "playback_transport_state.inc").write_text(source[source.index("// Scope the local Start response"):start])
     end = source.index("static bool playback_restart_poll(", start)
     (directory / "playback_restart_state.inc").write_text(source[start:end])
     start = source.index("static uint8_t playback_restart_source(void) {")
@@ -278,6 +282,10 @@ def playback_lifecycle_sources(directory):
                       "static bool a2dp_demo_timer_start(a2dp_media_sending_context_t * context){",
                       "static bool playback_claim_transport_current(", "static bool playback_claim_current(",
                       "static uint8_t playback_request_start(", "static bool playback_claim_begin(", "static bool playback_park_unowned_open(", "static void playback_claim_suspend(",
+                      "static void playback_accessory_signal(", "static uint32_t playback_usb_program(",
+                      "static bool playback_shared_pause_source(", "static bool playback_shared_pause_current(",
+                      "static void playback_note_shared_pause(", "bool dongle_playback_shared_pause_recent(",
+                      "void dongle_playback_shared_pause(", "static bool playback_shared_pause_refused(",
                       "bool dongle_playback_auto_standby(", "uint32_t dongle_playback_return_signal(", "static bool passive_start_ready(",
                       "static void playback_idle_poll(",
                       "void dongle_playback_ownership_changed(bool owned)",
@@ -308,6 +316,9 @@ def usb_game_verification_sources(directory):
     functions=[]
     for signature in ["static void playback_media_sent(void)", "static bool playback_usb_verify_scope(",
                       "void dongle_playback_handoff_returned(",
+                      "uint8_t dongle_playback_game_mode(",
+                      "uint8_t dongle_output_codec(", "static uint8_t playback_input(",
+                      "uint16_t dongle_playback_status(",
                       "static void playback_usb_verify_cancel(", "static void playback_usb_verify_started(",
                       "static bool playback_usb_verify_poll(", "static void playback_usb_verify_sent("]:
         match=re.search(r"(?m)^"+re.escape(signature)+r"[^;]*?\{",source)
@@ -391,6 +402,11 @@ def main():
         "button_gesture": ["tests/button_gesture_test.c"],
         "led": ["-Itests/led_stubs", "tests/led_test.c"],
         "radio_clock": ["tests/radio_clock_test.c"],
+        "radio_study": ["-Itests/radio_study_stubs", "-Itests/hci_stubs", "-DAIRPODS_TEST_USB_A2DP_PRIORITY=1",
+                        "tests/radio_study_test.c"],
+        "study_lhdc_reciprocal": ["-DLHDC_DIRECT_RECIPROCAL=1", "-I3rd-party/lhdcv5/port",
+                                  "-ffunction-sections", "-Wl,--gc-sections",
+                                  "tests/lhdc_recip_test.c", "-lm"],
         "realtime_metrics": ["tests/realtime_metrics_test.c"],
         "runtime_watch": ["tests/runtime_watch_test.c"],
         "main_button_lock": ["tests/main_button_lock_test.c"],
@@ -401,6 +417,9 @@ def main():
         "playback_accessory_radio0076": ["-DAIRPODS_EXPERIMENTAL_RADIO0076=1", "tests/playback_accessory_test.c", "-lm"],
         "slot": ["-Itests/slot_stubs", "tests/slot_test.c"],
         "hci": ["-Itests/hci_stubs", "tests/hci_test.c"],
+        "hci_radio_study": ["-Itests/hci_stubs", "-Itests/radio_study_stubs", "-DAIRPODS_RADIO_STUDY=1",
+                            "-DAIRPODS_TEST_USB_A2DP_PRIORITY=0", "-ffunction-sections", "-Wl,--gc-sections",
+                            "tests/hci_test.c", "src/btstack/radio_study.c"],
         "phone_sink": ["-Itests/phone_sink_stubs", "tests/phone_sink_test.c"],
         "phone_call": ["-DAIRPODS_ENABLE_BLUETOOTH_CALLS=1", "-Itests/phone_call_stubs", "tests/phone_call_test.c"],
         "phone_call_disabled": ["-Itests/phone_call_stubs", "tests/phone_call_test.c"],
@@ -451,6 +470,7 @@ def main():
         "usb_feedback_clock": ["-DAIRPODS_USB_EXPLICIT_FEEDBACK=1", "-DAIRPODS_PIXEL_PACKET_PACING=1",
                                "-Wno-unused-function", "tests/usb_feedback_clock_test.c", "-lm"],
         "uac_s16": ["-DAIRPODS_USB_FLOAT=0", "tests/uac_test.c"],
+        "uac_s16_feedback": ["-DAIRPODS_USB_FLOAT=0", "-DAIRPODS_USB_EXPLICIT_FEEDBACK=1", "tests/uac_test.c"],
         "usb_descriptor_selector": ["tests/usb_descriptor_selector_test.c"],
         "volume_sync": ["tests/volume_sync_test.c"],
         "volume_authority": ["tests/volume_authority_test.c"],
@@ -474,6 +494,8 @@ def main():
         "dongle_lease": ["-Itests/aacp_stubs", "-Itests/cdc_stubs", "-Wno-unused-function", "tests/dongle_lease_test.c"],
         "dongle_setting_lifecycle": ["-Itests/aacp_stubs", "-Itests/cdc_stubs", "-Wno-unused-function", "tests/dongle_setting_lifecycle_test.c"],
         "dongle_features": ["-Itests/aacp_stubs", "-Wno-unused-function", "tests/dongle_features_test.c"],
+        "dongle_features_study": ["-Itests/aacp_stubs", "-Wno-unused-function",
+                                  "-DAIRPODS_RADIO_STUDY=1", "tests/dongle_features_test.c"],
         "dongle_features_standard_version": ["-Itests/aacp_stubs", "-Wno-unused-function",
                         "-DAIRPODS_DONGLE_VERSION_MAJOR=1", "-DAIRPODS_DONGLE_VERSION_MINOR=2",
                         "-DAIRPODS_DONGLE_VERSION_PATCH=259", "tests/dongle_features_test.c"],
@@ -500,7 +522,12 @@ def main():
         "debug_cdc_head_tracking": ["-DAIRPODS_HEAD_TRACKING=1", "-Itests/cdc_stubs", "tests/debug_cdc_test.c"],
     }
     tests["head_motion_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["head_motion"]]
+    usb_priority = ["-DAIRPODS_EXPERIMENTAL_RADIO0076=1", "-DAIRPODS_TEST_USB_A2DP_PRIORITY=1"]
+    tests["playback_accessory_usb_priority"] = [*usb_priority, *tests["playback_accessory"]]
+    tests["hci_usb_priority"] = [*usb_priority, *tests["hci"]]
     tests["dongle_features_motion"] = ["-DAIRPODS_HEAD_TRACKING=1", *tests["dongle_features"]]
+    tests["dongle_control_no_relay"] = ["-DAIRPODS_LEGACY_PHONE_RELAY=0", *tests["dongle_control"]]
+    tests["dongle_features_no_relay"] = ["-DAIRPODS_LEGACY_PHONE_RELAY=0", *tests["dongle_features"]]
     tests["usb_game_verification_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["usb_game_verification"]]
     tests["usb_game_verification_fresh_rtp"] = [*RELEASE_RESTART_FLAGS, *tests["usb_game_verification"]]
     tests["playback_idle_game_low_latency"] = ["-DAIRPODS_GAME_MODE_LOW_LATENCY_TRIAL=1", *tests["playback_idle"]]
@@ -522,7 +549,9 @@ def main():
                         str(pathlib.Path(tmp) / "protocol_vectors.inc")], cwd=ROOT, check=True)
         for name, sources in tests.items():
             binary = pathlib.Path(tmp) / name
-            command = [args.cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g", "-O1"]
+            # Extracted playback and button functions omit the original include block.
+            command = [args.cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g", "-O1",
+                       "-include", "src/btstack/phone_relay.h"]
             if args.sanitize:
                 command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-no-pie"]
             subprocess.run([*command, "-I", tmp, "-Itests", *sources, "-o", str(binary)], cwd=ROOT, check=True)

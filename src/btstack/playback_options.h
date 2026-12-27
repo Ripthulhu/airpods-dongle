@@ -113,9 +113,11 @@ static inline bool playback_game_after_usb_start(const playback_game_t *s) {
     return s->requested || s->repairing_receiver || s->handoff==GAME_HANDOFF_RETURNED;
 }
 static inline uint16_t playback_game_transport_budget_ms(const playback_game_t *s) {
-    if (s->low_sent) return PLAYBACK_GAME_TRANSPORT_BUDGET_MS;
-    if (!s->changed) return 150u;
-    return playback_game_low_target(s->target) ? PLAYBACK_GAME_TRANSPORT_BUDGET_MS : s->target;
+    // Suspend can retire a mic restore before the next stream is warm.
+    // A zero target means no live measurement, never a zero send deadline.
+    if (s->low_sent || (s->changed && playback_game_low_target(s->target)))
+        return PLAYBACK_GAME_TRANSPORT_BUDGET_MS;
+    return 150u;
 }
 // One post-priming USB check; TX/report/adjustment remain in playback_game_t.
 typedef struct {
@@ -147,6 +149,10 @@ static inline void playback_game_request(playback_game_t *s, bool enabled) {
     }
     else if (s->restore_failed) { s->restore_failed=false; s->waiting_tx=s->waiting_report=false; }
     if (!s->changed) s->phase=enabled ? GAME_PENDING : GAME_OFF;
+    // Off can cancel USB verification after the low write reached the buds.
+    // Keep the restore due even if On arrives before the next playback poll.
+    else if (!enabled && s->low_sent && !s->low_latency_confirmed && !s->waiting_tx && !s->waiting_report)
+        s->phase=GAME_RESTORING;
 }
 static inline void playback_game_queued(playback_game_t *s, uint16_t target,
                                          uint32_t now, uint32_t tx_revision) {
@@ -180,7 +186,7 @@ static inline void playback_game_observe_send(playback_game_t *s, uint32_t now,
 }
 static inline void playback_game_retire_target(playback_game_t *s) {
     // Keep an unfinished restore. A queued low target only matters if it reached the link.
-    bool restore=s->low_sent || (s->changed && s->target==150);
+    bool restore=s->low_sent || (s->changed && (s->target==150 || s->repairing_receiver));
     *s=(playback_game_t){.requested=s->requested,.changed=restore,.low_sent=s->low_sent,
         .repairing_receiver=restore,.zero_restart_used=s->zero_restart_used,
         .phase=restore ? GAME_RESTORING : s->requested ? GAME_PENDING : GAME_OFF};

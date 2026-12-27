@@ -344,6 +344,11 @@ static void close_usb_during_submit(void) {
     set_usb_streaming(false);
 }
 
+static void reopen_usb_during_submit(void) {
+    close_usb_during_submit();
+    set_usb_streaming(true);
+}
+
 static void submit_result_belongs_to_the_original_packet(void) {
     for (unsigned refused = 0; refused <= 1; ++refused) {
         pause_fixture();
@@ -380,6 +385,27 @@ static void usb_generation_change_starts_a_fresh_continuity_measurement(void) {
     assert(encoder_job.epoch_at_prepare != previous_epoch);
     assert(output_continuity.armed && !output_continuity.deficit_us && !output_continuity.over_budget);
     assert(!playback_transport_stale && !suspend_recovery_pending && !encoder_resets);
+}
+
+static void usb_reopen_during_submit_retires_the_old_deficit(void) {
+    if (!PLAYBACK_GAME_STEADY_PACING) return;
+    pause_fixture();
+    pause_run_until(100);
+    for (unsigned i = 0; i < 18; ++i) delayed_send(12);
+    assert(output_continuity.over_budget && !playback_transport_stale);
+    uint32_t timestamp = media_tracker.rtp_timestamp;
+    uint16_t sequence = aaceld_frame_sequence;
+    // The USB IRQ replaces the source on the exact grant that would
+    // otherwise trigger recovery. Bluetooth still accepted its last AU.
+    submit_hook = reopen_usb_during_submit;
+    delayed_send(12);
+    assert(!submit_hook && media_tracker.rtp_timestamp == timestamp + 480);
+    assert(aaceld_frame_sequence == ((sequence + 1u) & 0xfffu));
+    assert(!output_continuity.armed && !playback_transport_stale);
+    allow_recovery = true;
+    pause_run_until(now + 100);
+    assert(!playback_metrics.recoveries && !suspend_recovery_pending && media_tracker.streaming);
+    assert(output_continuity.armed && !output_continuity.over_budget);
 }
 
 static void game_mode_off_preserves_a_latched_recovery(void) {
@@ -524,6 +550,63 @@ static void mic_edge_keeps_current_usb_audio(void) {
     }
 }
 
+static void mic_close_keeps_fresh_held_unit(void) {
+    enum { FRESH, EXPIRED, REPLACED, NEW_OWNER, WRONG_TARGET, REOPEN_PAIR };
+    for (unsigned scenario = FRESH; scenario <= REOPEN_PAIR; ++scenario) {
+        pause_fixture();
+        playback_game = (playback_game_t){.target = 150, .phase = GAME_OFF};
+        receiver_buffer_ms = 150;
+        mic_usb_receiving = true;
+        pause_run_until(100);
+        assert(packet_count == 10);
+
+        // Delay the worker for three units. Completion holds the first
+        // encoded unit for a pair, then USB closes before main checks ownership.
+        int16_t pcm[1440 * 2] = {0};
+        audio_slot_push_samples(pcm, 1440);
+        now += 30;
+        pause_worker();
+        assert(!send_requested && !media_tracker.codec_ready_to_send &&
+               media_tracker.codec_num_frames == 1 && media_tracker.samples_ready == 960);
+        if (scenario == REOPEN_PAIR) {
+            // A coalesced mic reopen can preserve an encoded pair awaiting a grant.
+            // That old pair cannot justify holding the new mic's first single.
+            defer_submission = true;
+            pause_worker();
+            assert(send_requested && media_tracker.codec_num_frames == 2);
+            ++repair_mic;
+            dongle_playback_mic_request_changed();
+            send_requested = false;
+            a2dp_demo_send_media_packet();
+            assert(packet_count == 11 && packets[10].frames == 960);
+            audio_slot_push_samples(pcm, 480);
+            now += 10;
+            pause_worker();
+            assert(media_tracker.samples_ready == 480 && send_requested && media_tracker.codec_num_frames == 1);
+            continue;
+        }
+        packet_oldest_us = time_us_32() - (scenario == EXPIRED ? 12000u : 11999u);
+        if (scenario == REPLACED) ++usb_playback_revision;
+        if (scenario == NEW_OWNER) ++owner_visit;
+        if (scenario == WRONG_TARGET) receiver_buffer_ms = 60;
+        mic_usb_receiving = false;
+        mic_stopping = true;
+        dongle_playback_mic_request_changed();
+        assert(!dongle_playback_prepare_duplex_pair());
+        if (scenario != FRESH) {
+            assert(!playback_encoder_packet_current(NULL));
+            assert(encoder_job.cancelled == 1 && packet_count == 10);
+            continue;
+        }
+        pause_worker();
+        assert(packet_count == 11 && packets[10].frames == 480 && encode_calls == 11);
+        pause_worker();
+        pause_worker();
+        assert(!encoder_job.cancelled && packet_count == 13 && encode_calls == 13);
+        assert(emitted == 13 * 480 && !media_tracker.samples_ready);
+    }
+}
+
 static void quiet_mic_restore_retires_trimmed_primer_debt(void) {
     for (unsigned state = 0; state < 3; ++state) {
         pause_fixture();
@@ -575,6 +658,7 @@ int main(void) {
 #endif
     submit_result_belongs_to_the_original_packet();
     mic_edge_keeps_current_usb_audio();
+    mic_close_keeps_fresh_held_unit();
     quiet_mic_restore_retires_trimmed_primer_debt();
     guarded_continuity_handles_microsecond_wrap();
     resume_discards_unsent_idle_audio_without_rewinding_wire_counters();
@@ -582,6 +666,7 @@ int main(void) {
     short_usb_pause_respects_the_live_receiver_target();
     game_mode_off_preserves_a_latched_recovery();
     usb_generation_change_starts_a_fresh_continuity_measurement();
+    usb_reopen_during_submit_retires_the_old_deficit();
     sbc_discards_unsent_audio_on_usb_reopen();
     puts("USB pause: live receiver cadence and accepted-wire continuity passed");
     return 0;

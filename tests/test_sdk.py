@@ -62,6 +62,23 @@ class SdkTests(unittest.TestCase):
         prepare_sdk.check(self.sdk, apply=True)
         self.assertEqual((self.sdk / "lib/btstack/input.c").read_bytes(), b"new\n")
 
+    def test_follow_up_patch_is_checked_before_any_writes(self):
+        path = self.root / "patches/sdk.json"
+        manifest = json.loads(path.read_text())
+        manifest["btstack"]["additional"] = ["follow-up.patch"]
+        manifest["btstack"]["patched"]["input.c"] = hashlib.sha256(b"final\n").hexdigest()
+        path.write_text(json.dumps(manifest))
+        follow_up = self.root / "patches/follow-up.patch"
+        change = "--- a/input.c\n+++ b/input.c\n@@ -1 +1 @@\n-new\n+final\n"
+        follow_up.write_text(change.replace("-new", "-wrong"), newline="\n")
+        with self.assertRaisesRegex(ValueError, "Cannot apply btstack patches"):
+            prepare_sdk.check(self.sdk, apply=True)
+        for library in ("btstack", "tinyusb"):
+            self.assertEqual((self.sdk / "lib" / library / "input.c").read_bytes(), b"old\n")
+        follow_up.write_text(change, newline="\n")
+        prepare_sdk.check(self.sdk, apply=True)
+        prepare_sdk.check(self.sdk)
+
     def test_independent_patch_can_extend_an_already_patched_library(self):
         prepare_sdk.check(self.sdk, apply=True)
         base = self.sdk / "lib/btstack"

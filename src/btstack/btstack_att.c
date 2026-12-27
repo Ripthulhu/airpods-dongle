@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "btstack_att.h"
 #include "btstack_aacp.h"
+#include "dongle_finder.h"
 #include "btstack_avdtp_source.h"
 #include "phone_sink.h"
 #include "../tinyusb/uac.h"
@@ -17,8 +18,14 @@ static union {
 } storage;
 static bool updating;
 static bd_addr_t peer;
-static uint32_t session, started;
+static uint32_t session, primary_generation, write_owner, started;
 static bool opened, pending, sent;
+static bool confirm_indication, group_requested;
+static uint16_t group_handle;
+static uint32_t group_epoch, group_started, group_lease, confirm_started;
+static bool group_query(const uint8_t *p, uint16_t n) {
+    return n == 6 && p[0] == 0x12 && p[3] == 1 && p[4] == 0x0b && p[5] == 1;
+}
 static dongle_att_result_t result;
 static void packet_handler(uint8_t, uint16_t, uint8_t *, uint16_t);
 
@@ -26,6 +33,8 @@ static void close_channel(void) {
     uint16_t cid = att_cid;
     att_cid = 0;
     opened = pending = sent = false;
+    confirm_indication = group_requested = false;
+    group_handle = 0;
     tx_length = rx_length = 0;
     if (cid) l2cap_disconnect(cid);
 }
@@ -44,15 +53,23 @@ uint8_t *dongle_att_acquire_update_storage(void) {
 }
 void dongle_att_release_update_storage(void) { updating = false; }
 
+static uint32_t current_primary_generation(void) {
+    uint8_t primary;
+    uint32_t revision;
+    aacp_primary_snapshot(&primary,&revision);
+    return revision;
+}
 static bool same_peer(void) {
     bd_addr_t address;
-    return aacp_control_session() == session && aacp_control_address(address) &&
+    return aacp_control_session() == session && current_primary_generation() == primary_generation &&
+           aacp_control_address(address) &&
            memcmp(peer, address, sizeof(peer)) == 0;
 }
 static bool valid_request(const uint8_t *p, uint16_t n) {
     if (!p || !n || n > DONGLE_ATT_MAX) return false;
     switch (p[0]) {
-        case 0x06: return n == 23 && little_endian_read_16(p, 1) != 0 &&
+        case 0x06: return (n == 23 || (n == 9 && !memcmp(p+5,(uint8_t[]){0,0x28,0x44,0xfd},4))) &&
+                          little_endian_read_16(p, 1) != 0 &&
                           little_endian_read_16(p, 1) <= little_endian_read_16(p, 3);
         case 0x08: return (n == 7 || n == 21) && little_endian_read_16(p, 1) != 0 &&
                           little_endian_read_16(p, 1) <= little_endian_read_16(p, 3);
@@ -67,8 +84,16 @@ bool dongle_att_request(const uint8_t *p, uint16_t n) {
     bd_addr_t address;
     if (!aacp_control_address(address)) return false;
     if (att_cid && (!same_peer() || memcmp(peer, address, sizeof(peer)))) close_channel();
+    if (group_query(p,n)) {
+        if (group_requested || !opened) return false;
+        group_lease = dongle_case_finder_lease();
+        group_epoch = aacp_case_lookup_epoch();
+        if (!group_lease || !group_epoch) return false;
+    }
     memcpy(peer, address, sizeof(peer));
     session = aacp_control_session();
+    primary_generation = current_primary_generation();
+    write_owner = aacp_media_controls_epoch();
     memcpy(storage.att.tx, p, n);
     tx_length = n;
     rx_length = 0;
@@ -86,6 +111,8 @@ bool dongle_att_request(const uint8_t *p, uint16_t n) {
 void dongle_att_poll(void) {
     if ((att_cid || result == DONGLE_ATT_DONE) && !same_peer()) { fail(); return; }
     if (pending && (uint32_t)(btstack_run_loop_get_time_ms() - started) >= ATT_TIMEOUT_MS) fail();
+    if (group_handle && btstack_run_loop_get_time_ms() - group_started >= 1500u) group_handle = 0;
+    if (confirm_indication && btstack_run_loop_get_time_ms() - confirm_started >= 1000u) fail();
 }
 dongle_att_result_t dongle_att_take(uint8_t *out, uint16_t capacity, uint16_t *length) {
     dongle_att_poll();
@@ -116,6 +143,10 @@ static bool matches_response(const uint8_t *p, uint16_t n) {
 }
 static bool guarded_write_ready(void) {
     const uint8_t *tx = storage.att.tx;
+    if (group_query(tx,tx_length))
+        return group_epoch == aacp_case_lookup_epoch() && group_lease == dongle_case_finder_lease() &&
+            l2cap_get_remote_mtu_for_local_cid(att_cid) >= 128 && !dongle_playback_transitioning();
+    if ((tx[0] == 0x12 || tx[0] == 0x52) && write_owner != aacp_media_controls_epoch()) return false;
     // The host's confirmed self-check request is a one-byte ASCII '1' Write
     // Request. Recheck at the radio boundary, including after send retries.
     if (tx_length != 4 || tx[0] != 0x12 || tx[3] != '1') return true;
@@ -130,9 +161,29 @@ static bool guarded_write_ready(void) {
 static void packet_handler(uint8_t type, uint16_t channel, uint8_t *p, uint16_t n) {
     if (type == L2CAP_DATA_PACKET) {
         if (!att_cid || !opened || channel != att_cid) return;
-        if (!same_peer() || n == 0 || n > DONGLE_ATT_MAX) { fail(); return; }
+        dongle_att_poll();
+        if (!att_cid) return;
+        if (n == 0 || n > DONGLE_ATT_MAX) { fail(); return; }
         if (n >= 3 && p[0] == 0x1b && little_endian_read_16(p, 1)) return;
+        if (p[0] == 0x1d && n >= 3) {
+            // Confirm all indications on this bearer, but never treat one
+            // as a response to an unrelated settings transaction.
+            if (group_handle && little_endian_read_16(p,1) == group_handle) {
+                group_handle = 0;
+                if (n == 119 && p[3] == 1 && btstack_run_loop_get_time_ms() - group_started < 1500u &&
+                    group_lease == dongle_case_finder_lease())
+                    aacp_case_accept(group_epoch,p+4,n-4);
+            }
+            if (!confirm_indication) confirm_started = btstack_run_loop_get_time_ms();
+            confirm_indication = true;
+            l2cap_request_can_send_now_event(att_cid);
+            return;
+        }
         if (!pending || !sent || !matches_response(p, n)) { fail(); return; }
+        if (group_query(storage.att.tx,tx_length) && p[0] == 0x13) {
+            group_handle = little_endian_read_16(storage.att.tx,1);
+            group_started = btstack_run_loop_get_time_ms();
+        }
         memcpy(storage.att.rx, p, n);
         rx_length = n;
         pending = false;
@@ -157,8 +208,16 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *p, uint16_t 
             break;
         }
         case L2CAP_EVENT_CAN_SEND_NOW:
-            if (n < 4 || !pending || !opened || sent ||
-                l2cap_event_can_send_now_get_local_cid(p) != att_cid) return;
+            if (n < 4 || !opened || l2cap_event_can_send_now_get_local_cid(p) != att_cid) return;
+            if (confirm_indication) {
+                if (btstack_run_loop_get_time_ms() - confirm_started >= 1000u) { fail(); return; }
+                uint8_t confirmation = 0x1e;
+                if (!same_peer()) { fail(); return; }
+                if (l2cap_send(att_cid,&confirmation,1) == ERROR_CODE_SUCCESS) confirm_indication = false;
+                if (confirm_indication || (pending && !sent)) l2cap_request_can_send_now_event(att_cid);
+                return;
+            }
+            if (!pending || sent) return;
             if (!same_peer() || !dongle_rpc_transport_current() || usb_mic_requested() || aacp_mic_active() ||
                 (uint32_t)(btstack_run_loop_get_time_ms()-started)>=ATT_TIMEOUT_MS ||
                 tx_length > l2cap_get_remote_mtu_for_local_cid(att_cid) ||
@@ -168,12 +227,15 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *p, uint16_t 
                 return;
             }
             sent = true;
+            if (group_query(storage.att.tx,tx_length)) group_requested = true;
             if (storage.att.tx[0] == 0x52) { pending = false; result = DONGLE_ATT_DONE; }
             break;
         case L2CAP_EVENT_CHANNEL_CLOSED:
             if (n >= 4 && att_cid && l2cap_event_channel_closed_get_local_cid(p) == att_cid) {
                 att_cid = 0;
                 opened = sent = false;
+                confirm_indication = group_requested = false;
+                group_handle = 0;
                 // A valid reply may precede the peer's idle close before the main loop takes it.
                 if (result != DONGLE_ATT_DONE) fail();
             }

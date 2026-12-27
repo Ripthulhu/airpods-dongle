@@ -292,7 +292,7 @@ TRACE_EVENTS = {1: 'drop', 2: 'zero_fill', 3: 'timer_late', 4: 'send_wait',
                 18: 'buffer_write', 19: 'delay_report', 20: 'usb_cancelled_grant',
                 21: 'usb_grant_poll', 22: 'usb_drain_finish', 23: 'usb_drain_stop',
                 24: 'usb_recovery_stage', 25: 'usb_radio_queue', 26: 'usb_stream_repair',
-                27: 'encoder_discard'}
+                27: 'encoder_discard', 28: 'usb_radio_bus'}
 USB_RESTART_STAGES = ('begin', 'suspend_accepted', 'encoder_reset', 'request_start',
                       'start_accepted', 'program_submitted', 'start_dispatch_observed',
                       'packet_buffer_free_observed')
@@ -337,9 +337,61 @@ def decode_trace(data):
         result['usb_automatic_restart'] = dict(time_us_wrapped=struct.unpack_from('<I', data, 464)[0],
                                                stages=stages)
     result['stats'] = dict(zip(TRACE_STATS, struct.unpack_from('<24I', data, 32)))
-    result['events'] = []
+    result['events'] = _decode_events(data, 128)
+    return result
+
+
+def decode_incident(data):
+    if (len(data) < 8 or data[:2] != b'\x01\x10' or data[2] > 10 or data[3] != 0
+            or len(data) != 8 + data[2]*16):
+        raise RuntimeError('Unsupported USB incident history')
+    return dict(incident_serial=struct.unpack_from('<I', data, 4)[0], events=_decode_events(data, 8))
+
+
+def decode_radio_study(data):
+    """Counters cover the interval from the preceding credit, including time before the trigger."""
+    if (len(data) < 8 or data[:2] != bytes((1, 64)) or data[2] > 7 or data[3] > 1
+            or len(data) != 8 + data[2]*64):
+        raise RuntimeError('Unsupported radio study history')
+    fields = ('wait_ms_at_trigger', 'tx_backlog_bytes_at_trigger', 'rx_backlog_bytes_at_trigger',
+              'tx_peak_bytes', 'rx_peak_bytes', 'tx_consumed_bytes', 'polls', 'empty_reads',
+              'airpods_rx_acl', 'other_rx', 'tx_airpods_acl', 'first_returned_slots', 'flushes',
+              'mode_interval_slots', 'tx_backlog_bytes_at_return', 'rx_errors')
+    records = []
+    for offset in range(8, len(data), 64):
+        trigger, epoch, credit, returned, poll_gap, poll_age = struct.unpack_from('<6I', data, offset)
+        counters = dict(zip(fields, struct.unpack_from('<16H', data, offset + 24)))
+        for key in ('tx_backlog_bytes_at_trigger', 'rx_backlog_bytes_at_trigger', 'tx_backlog_bytes_at_return'):
+            if counters[key] == 0xffff:
+                counters[key] = None
+        flags, free, limit, outstanding, scan, priority, mode, role = data[offset+56:offset+64]
+        if flags & 0x80 or any(value not in (0, 1, 255) for value in (scan, priority, role)):
+            raise RuntimeError('Unsupported radio study record')
+        # A wrapped timestamp of zero is valid. Only the flags distinguish missing samples.
+        has_credit, has_return = bool(flags & 1), bool(flags & 2)
+        records.append(dict(
+            trigger_us_wrapped=trigger, link_epoch=epoch,
+            last_credit_us_wrapped=credit if has_credit else None,
+            first_return_us_wrapped=returned if has_return else None,
+            credit_age_us_at_trigger=(trigger-credit) & 0xffffffff if has_credit else None,
+            trigger_to_return_us=(returned-trigger) & 0xffffffff if has_return else None,
+            credit_gap_us=(returned-credit) & 0xffffffff if has_credit and has_return else None,
+            max_poll_gap_us=poll_gap, last_poll_age_us_at_trigger=None if poll_age == 0xffffffff else poll_age,
+            last_credit_valid=has_credit, returned=has_return, closed_before_return=bool(flags & 4),
+            mic=bool(flags & 8), game=bool(flags & 16), packet_buffer_reserved=bool(flags & 32),
+            invalid_index_observed=bool(flags & 64), free_acl_slots=free, effective_acl_limit=limit,
+            airpods_outstanding_acl_packets=outstanding, scan_confirmed=None if scan == 255 else bool(scan),
+            priority=None if priority == 255 else ('ordinary', 'high')[priority],
+            mode=None if mode == 255 else mode, role=None if role == 255 else ('central', 'peripheral')[role],
+            **counters))
+    return dict(radio_study_serial=struct.unpack_from('<I', data, 4)[0],
+                variant=('ordinary', 'test_priority')[data[3]], records=records)
+
+
+def _decode_events(data, offset):
+    events = []
     for i in range(data[2]):
-        us, kind, a, b = struct.unpack_from('<4I', data, 128 + 16*i)
+        us, kind, a, b = struct.unpack_from('<4I', data, offset + 16*i)
         event = dict(time_us_wrapped=us, kind=TRACE_EVENTS.get(kind, kind), a=a, b=b)
         if kind == 10:
             event.update(gap_ms=a, completed_acl_packets=b)
@@ -383,8 +435,14 @@ def decode_trace(data):
                 event['repair_elapsed_ms'] = b
         elif kind == 27:
             event.update(discarded_frames=a, unsent_bytes=b)
-        result['events'].append(event)
-    return result
+        elif kind == 28:
+            pending = bool(a & (1 << 30))
+            event.update(transport_blocked_mod_65536=a & 0xffff, bus_pending=pending,
+                         bus_pending_age_ms=(a >> 16) & 0x3fff if pending else None,
+                         first_returning_grant=bool(a & (1 << 31)),
+                         bus_committed_mod_65536=b & 0xffff, airpods_flushes_mod_65536=b >> 16)
+        events.append(event)
+    return events
 
 
 def decode_late_packet(data):
@@ -416,7 +474,8 @@ def connection_generation(device):
 
 
 def _transaction(device, payload, generation=None):
-    read = (len(payload) == 1 and payload[0] in (5, 9, 11, 13, 15, 19)) or payload in (b'\x0b\x01', b'\x0b\x02')
+    read = (len(payload) == 1 and payload[0] in (5, 9, 11, 13, 15, 19)) or payload in (
+        b'\x0b\x01', b'\x0b\x02', b'\x0b\x04', b'\x0b\x05')
     profile = len(payload) == 2 and payload[0] in (4, 12, 14, 18) and payload[1] in (0, 1)
     if not (read or profile):
         raise ValueError('Only diagnostic reads and explicit audio profiling controls are allowed')
@@ -634,7 +693,7 @@ def sample(device, trace=True, inspect=False, phone=False, radio=False, generati
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--seconds', type=int, default=60)
+    parser.add_argument('--seconds', type=int, help='Duration in seconds (default 60, one read for --incident or --radio-study)')
     parser.add_argument('--serial', help='Require this Pico serial on Windows')
     parser.add_argument('--output', help='JSONL destination (default stdout)')
     parser.add_argument('--legacy', action='store_true', help='Only existing feature 5/9 snapshots')
@@ -643,7 +702,14 @@ def main():
     parser.add_argument('--radio', action='store_true', help='Only cached radio and adaptive-bitrate readings, every two seconds')
     parser.add_argument('--late-packet', choices=('arm', 'read'),
                         help='Arm or read the first late single-unit USB AAC-ELD packet, then exit')
+    parser.add_argument('--incident', action='store_true',
+                        help='Read retained USB recovery and radio history only. Add --seconds to poll.')
+    parser.add_argument('--radio-study', action='store_true',
+                        help='Read retained controller credit and transport counters only. Add --seconds to poll.')
     args = parser.parse_args()
+    history = args.incident or args.radio_study
+    if args.seconds is None:
+        args.seconds = 1 if history else 60
     if not 1 <= args.seconds <= 1800:
         parser.error('--seconds must be 1..1800')
     if args.legacy and (args.inspect or args.phone):
@@ -652,6 +718,9 @@ def main():
         parser.error('--radio is a separate lightweight capture')
     if args.late_packet and (args.legacy or args.inspect or args.phone or args.radio):
         parser.error('--late-packet is a separate one-shot request')
+    if history and (args.legacy or args.inspect or args.phone or args.radio or args.late_packet
+                    or (args.incident and args.radio_study)):
+        parser.error('--incident and --radio-study are separate read-only captures')
     output = open(args.output, 'x', encoding='utf-8') if args.output else sys.stdout
     device = Hid(args.serial)
     inspecting=False
@@ -669,7 +738,15 @@ def main():
             started = time.monotonic()
             if inspecting and started-renewed>=10:
                 _transaction(device, bytes((14, 1)), generation);renewed=started
-            print(json.dumps(sample(device, not args.legacy, args.inspect, args.phone, args.radio, generation)), file=output, flush=True)
+            if history:
+                selector, decode = (5, decode_radio_study) if args.radio_study else (4, decode_incident)
+                reading = decode(_transaction(device, bytes((11, selector)), generation))
+                reading['time'] = time.time()
+            else:
+                reading = sample(device, not args.legacy, args.inspect, args.phone, args.radio, generation)
+            print(json.dumps(reading), file=output, flush=True)
+            if history and args.seconds == 1:
+                break
             time.sleep(max(0, (2 if args.radio else 1) - (time.monotonic() - started)))
     finally:
         if inspecting:

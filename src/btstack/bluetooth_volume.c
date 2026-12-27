@@ -80,7 +80,7 @@ uint8_t bt_volume_resume_gain(void) { return atomic_load(&resume_gain); }
 // Explicit Disconnect stops volume immediately. AACP may remain owned
 // briefly to restore the normal receiver buffer before closing.
 static bool bt_volume_owned(void) {
-    return aacp_audio_owned() && media_session_accepts_incoming();
+    return aacp_media_controls_owned();
 }
 PRIVATE_UNLESS_HOST_TEST volume_authority_scope_t bt_volume_authority_scope(void) {
     volume_authority_scope_t scope={
@@ -103,6 +103,7 @@ static void bt_volume_cache_gain(void) {
         bt_volume_owned() && !phone_sink_owns_controls() ? sink_volume.confirmed : UINT8_MAX;
 }
 static void bt_volume_observed(void) {
+    usb_volume_relay.registration.refresh=false;
     if (!++volume_observation_revision) ++volume_observation_revision;
 }
 // In the pinned BTstack a successful SET can still be waiting for its
@@ -122,6 +123,8 @@ static void bt_volume_cancel_unsent(void) {
 }
 static bool bt_volume_request(uint8_t level,bool phone,uint32_t requested_at) {
     if (sink_volume.sent!=level || sink_volume.phone_request!=phone) bt_volume_cancel_unsent();
+    // A SET after CHANGED cannot be satisfied by the pre-change level.
+    if (usb_volume_relay.readback_pending) sink_volume.known=false;
     return volume_sync_request(&sink_volume,level,phone,requested_at);
 }
 // A USB session or lease can end while the same AVRCP registration, SET
@@ -303,7 +306,12 @@ static void bt_volume_publish(void) {
     if (!bt_volume_owned() || bt_volume_host_managed()) return;
     uint8_t level;
     if (volume_sync_get(&sink_volume, &level)) {
-        phone_sink_volume_changed(level);
+#if AIRPODS_LEGACY_PHONE_RELAY
+        if (phone_sink_owns_controls()) {
+            if (!get_usb_streaming() && !usb_mic_requested()) phone_sink_volume_changed(level);
+            return;
+        }
+#endif
         // Keep the host's finer dB value when AVRCP confirms its coarser mapping.
         if (usb_volume_relay.host_exact && usb_volume_relay.generation==usb_media_generation() &&
             usb_volume_relay.set_revision==usb_volume_set_revision() && level==usb_volume_relay.host_level) return;
@@ -319,7 +327,7 @@ void bt_volume_cancel_phone(void) {
 }
 bool get_bt_volume(uint8_t *level) {
     bt_volume_select_peer();
-    return volume_sync_get(&sink_volume, level);
+    return !usb_volume_relay.readback_pending && volume_sync_get(&sink_volume, level);
 }
 void set_bt_volume(int16_t db256) {
     bt_volume_select_peer();
@@ -342,7 +350,7 @@ void set_bt_volume_from_usb(int16_t db256,uint32_t revision,uint32_t generation,
         return;
     }
     usb_volume_relay.native_fence=false;
-    if (bt_volume_host_managed() || !media_session_accepts_incoming()) {
+    if (bt_volume_host_managed() || !media_session_accepts_incoming() || phone_sink_owns_controls()) {
         usb_volume_relay.set_revision=revision;
         return; // UAC cannot compete with the host bridge or a released route.
     }
@@ -367,7 +375,7 @@ static void bt_volume_command_done(void) {
     if (sink_volume.pending || sink_volume.inflight || usb_volume_relay.host_deferred) return;
     // A SET response contains the actually applied gain. It does not consume
     // the native volume notification subscription; replacing that subscription
-    // after every SET stranded AirPods readback. Only CHANGED re-registers it.
+    // after every SET stranded AirPods readback.
     usb_volume_relay.host_pending=false;
 }
 static void bt_volume_retire_older_request(void) {
@@ -400,6 +408,9 @@ static void bt_volume_standby(void) {
     bt_volume_cancel_unsent();
     if (!usb_volume_relay.host_deferred) usb_volume_relay.host_pending=false;
     sink_volume.pending=false;
+    // A second takeover can precede the previous return's reply or follow a timeout.
+    if (sink_volume.known || usb_volume_relay.physical_generation || usb_volume_relay.acknowledged_generation)
+        usb_volume_relay.registration.refresh=true;
     sink_volume.known=false;
     // CHANGED is still awaiting its fresh INTERIM on this same channel.
     // Releasing this hold here would drain an older USB SET on the next poll.
@@ -515,6 +526,8 @@ static void bt_volume_notification(uint16_t cid,uint8_t ctype,uint8_t level,uint
         if (usb_volume_relay.physical_generation && (int32_t)(epoch-usb_volume_relay.physical_generation)<0) return;
         if (usb_volume_relay.changed_generation && (int32_t)(epoch-usb_volume_relay.changed_generation)<=0) return;
         usb_volume_relay.changed_generation=epoch;
+        // The old subscription has been consumed. Let BTstack replace it.
+        usb_volume_relay.registration.refreshing=false;
         // Make an IRQ read of the old USB level unverified before sampling
         // the revision that separates older edits from new host requests.
         bt_volume_readback(epoch,now);
@@ -547,6 +560,8 @@ static void bt_volume_notification(uint16_t cid,uint8_t ctype,uint8_t level,uint
         return; // AOSP model: CHANGED triggers a fresh INTERIM; its payload is not a gesture.
     }
     ++volume_interim_reports;
+    // A new return is due while the previous return's registration is still outstanding.
+    if (usb_volume_relay.registration.refresh && usb_volume_relay.registration.refreshing) return;
     // A registration sent before a newer SET ACK may still contain the old gain.
     if (usb_volume_relay.acknowledged_generation &&
         (int32_t)(epoch-usb_volume_relay.acknowledged_generation)<=0) return;
@@ -605,14 +620,17 @@ void bt_volume_poll(void) {
         (void)volume_sync_due(&sink_volume,btstack_run_loop_get_time_ms(),&unused);
         return; // Expire an old in-flight receipt without sending anything from standby.
     }
+#if AIRPODS_LEGACY_PHONE_RELAY
     if (get_usb_streaming() || aacp_mic_requested() || !phone_sink_owns_controls()) bt_volume_cancel_phone();
+#endif
     bool active=sink_volume.pending || sink_volume.inflight;
     uint32_t now=btstack_run_loop_get_time_ms();
     if (sink_volume.cid && now-usb_volume_relay.registration_checked>=50u &&
         !sink_volume.inflight && get_a2dp_connected_flag()) {
         usb_volume_relay.registration_checked=now;
         avrcp_connection_t *c=avrcp_get_connection_for_avrcp_cid_for_role(AVRCP_CONTROLLER,sink_volume.cid);
-        if (c) volume_registration_poll(&usb_volume_relay.registration,c,now);
+        if (c && (!usb_volume_relay.registration.refresh || (!sink_volume.pending && bt_volume_usb_owned())))
+            volume_registration_poll(&usb_volume_relay.registration,c,now);
     }
     uint8_t level;
     // An expired grant did not change gain. A missing ACK might have.
@@ -695,6 +713,7 @@ bool bt_volume_target_event(const uint8_t *packet,uint16_t size) {
     return true; // Source gain intent is observed separately, never physical readback or a duplicate key.
 }
 
+#if AIRPODS_LEGACY_PHONE_RELAY
 bool bridge_phone_volume(uint8_t volume,uint32_t requested_at) {
     if (volume > 127 || get_usb_streaming() || aacp_mic_requested() || !media_session_accepts_incoming()) return false;
     bt_volume_select_peer();
@@ -704,19 +723,16 @@ bool bridge_phone_volume(uint8_t volume,uint32_t requested_at) {
 }
 
 bool bridge_phone_get_volume(uint8_t *volume) { return get_bt_volume(volume); }
+#endif
 
-void increase_vol_by_key(){
+static void bt_volume_step(bool increase) {
     bt_volume_select_peer();
-    volume_sync_step(&sink_volume, true, btstack_run_loop_get_time_ms());
+    if (!bt_volume_native_readback_pending())
+        volume_sync_step(&sink_volume, increase, btstack_run_loop_get_time_ms());
 }
 
-
-void decrease_vol_by_key(){
-
-    bt_volume_select_peer();
-    volume_sync_step(&sink_volume, false, btstack_run_loop_get_time_ms());
-    
-}
+void increase_vol_by_key(void) { bt_volume_step(true); }
+void decrease_vol_by_key(void) { bt_volume_step(false); }
 
 // getter returns a pointer to that storage
 bool * get_is_bt_sink_volume_changed_ptr(void){

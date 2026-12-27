@@ -1,3 +1,5 @@
+/* Third-Party Modified Version of the Fraunhofer FDK AAC Codec Library for Android.
+ * AirPods Dongle, 2026-12-27. Clear prior concealment on microphone history reset. */
 /* -----------------------------------------------------------------------------
 Software License for The Fraunhofer FDK AAC Codec Library for Android
 
@@ -337,6 +339,9 @@ void CConcealment_InitChannelData(CConcealmentInfo *pConcealChannelInfo,
   pConcealChannelInfo->lastWinGrpLen = 1;
 
   pConcealChannelInfo->concealState = ConcealState_Ok;
+#ifdef FDK_AIRPODS_PROFILE
+  pConcealChannelInfo->concealState_old = ConcealState_Ok;
+#endif
 
   FDKmemclear(pConcealChannelInfo->spectralCoefficient,
               1024 * sizeof(FIXP_CNCL));

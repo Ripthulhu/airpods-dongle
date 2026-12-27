@@ -70,6 +70,7 @@ typedef struct {
     uint32_t fraction;
     float history[PLAYBACK_FILTER_TAPS*2];
     bool primed_on_wire;
+    uint16_t usb_trim_frames; // Policy cuts since the previous USB ELD read.
 } playback_pcm_t;
 
 static inline bool playback_pcm_reset(playback_pcm_t *pcm, uint32_t capacity,
@@ -77,6 +78,7 @@ static inline bool playback_pcm_reset(playback_pcm_t *pcm, uint32_t capacity,
     if (capacity == 0 || capacity > PLAYBACK_PCM_FRAMES ||
         (prime && capacity < PLAYBACK_PRIMING_FRAMES)) return false;
     pcm->read = pcm->used = pcm->dropped_pending = 0;
+    pcm->usb_trim_frames = 0;
 #if AIRPODS_PIXEL_PACKET_PACING
     pcm->usb_pacing_reserve = 0;
     pcm->usb_valid_past = 0;
@@ -93,6 +95,7 @@ static inline bool playback_pcm_reset(playback_pcm_t *pcm, uint32_t capacity,
 static inline void playback_pcm_clear(playback_pcm_t *pcm, uint32_t capacity) {
     if (capacity == 0 || capacity > PLAYBACK_PCM_FRAMES) return;
     pcm->read = pcm->used = pcm->dropped_pending = 0;
+    pcm->usb_trim_frames = 0;
 #if AIRPODS_PIXEL_PACKET_PACING
     pcm->usb_pacing_reserve = 0;
     pcm->usb_valid_past = 0;
@@ -182,25 +185,25 @@ static inline uint32_t playback_pcm_limit(playback_pcm_t *pcm, uint32_t frames) 
     return drop;
 }
 
-// While a prepared USB packet waits for a grant, only ingress trims can
-// advance the reader. Include that prefix in the fade if it is still resident.
-// The caller has already charged those frames to the loss counters.
+// Include already charged ingress trims only while their PCM is still
+// resident. Passing the current fill as keep joins a trim without a new cut.
 static inline uint32_t playback_pcm_rebase(playback_pcm_t *pcm, uint32_t keep, uint32_t prior_loss) {
     enum { fade = 96 }; // 2 ms at 48 kHz
     uint32_t from = pcm->read;
     if (!pcm->dropped_pending && prior_loss <= pcm->capacity - pcm->used)
         from = from >= prior_loss ? from - prior_loss : pcm->capacity - (prior_loss - from);
+    pcm->usb_trim_frames = 0;
     uint32_t drop = playback_pcm_limit(pcm, keep);
-    if (drop < fade || keep < fade) return drop;
-    // Both spans are disjoint. Blend in place before the next FIR read,
-    // preserving the fractional phase and the previous packet's filter tail.
-    uint32_t to = pcm->read;
-    for (unsigned i = 0; i < fade; ++i) {
+    if (from == pcm->read || pcm->used < fade) return drop;
+    // For cuts shorter than the fade the spans overlap. Work backwards
+    // so each original stereo frame is read before it can be overwritten.
+    for (unsigned i = fade; i--;) {
+        uint32_t src = from + i, dst = pcm->read + i;
+        if (src >= pcm->capacity) src -= pcm->capacity;
+        if (dst >= pcm->capacity) dst -= pcm->capacity;
         float t = i * (1.0f / fade);
         for (unsigned ch = 0; ch < 2; ++ch)
-            pcm->samples[2*to+ch] = pcm->samples[2*from+ch]*(1.0f-t) + pcm->samples[2*to+ch]*t;
-        if (++from == pcm->capacity) from = 0;
-        if (++to == pcm->capacity) to = 0;
+            pcm->samples[2*dst+ch] = pcm->samples[2*src+ch]*(1.0f-t) + pcm->samples[2*dst+ch]*t;
     }
     return drop;
 }

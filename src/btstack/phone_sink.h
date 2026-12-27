@@ -5,7 +5,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "../diagnostic_report.h"
+#include "phone_relay.h"
 
+#if AIRPODS_LEGACY_PHONE_RELAY
 // Initialize after shared AVRCP setup, before Bluetooth is powered on.
 bool phone_sink_init(void);
 // Thread context, with the Bluetooth async lock held; codec allocation stays here.
@@ -54,5 +56,13 @@ void bridge_phone_drop_pcm(void);
 bool bridge_phone_volume(uint8_t absolute_volume, uint32_t requested_at);
 bool bridge_phone_get_volume(uint8_t *absolute_volume);
 void bt_volume_cancel_phone(void);
+#else
+// Shared route checks reduce to the USB path without linking a receiver.
+static inline bool phone_sink_connected(void) { return false; }
+static inline bool phone_sink_active(void) { return false; }
+static inline bool phone_sink_start_pending(void) { return false; }
+static inline bool phone_sink_owns_controls(void) { return false; }
+static inline void phone_sink_volume_invalidated(void) {}
+#endif
 
 #endif

@@ -7,7 +7,15 @@
 
 #define UNUSED(x) ((void)(x))
 #define ERROR_CODE_SUCCESS 0
+#define ERROR_CODE_REMOTE_USER_TERMINATED_CONNECTION 0x13
 #define HCI_EVENT_PACKET 4
+#define HCI_EVENT_META_GAP 0xe7
+#define GAP_SUBEVENT_LE_CONNECTION_COMPLETE 8
+#define BD_ADDR_TYPE_LE_PUBLIC 0
+#define BD_ADDR_TYPE_LE_PUBLIC_IDENTITY 2
+#define SEND_CREATE_CONNECTION 0
+#define SENT_CREATE_CONNECTION 1
+#define SENT_DISCONNECT 6
 #define BTSTACK_EVENT_STATE 0x60
 #define HCI_STATE_WORKING 2
 #define HCI_EVENT_PIN_CODE_REQUEST 0x16
@@ -42,10 +50,11 @@
 typedef uint8_t hci_link_type_t;
 typedef struct { uint16_t opcode; const char *format; } hci_cmd_t;
 extern const hci_cmd_t hci_write_automatic_flush_timeout;
+extern const hci_cmd_t hci_disconnect;
 extern const hci_cmd_t hci_read_rssi, hci_read_link_quality, hci_read_transmit_power_level;
 bool hci_can_send_command_packet_now(void);
 uint8_t hci_send_cmd(const hci_cmd_t *cmd, ...);
-typedef struct { uint16_t con_handle; uint8_t address[6], address_type, role, state, num_packets_sent; } hci_connection_t;
+typedef struct { uint16_t con_handle; uint8_t address[6], address_type, role, state, num_packets_sent, connection_mode; } hci_connection_t;
 typedef uint8_t bd_addr_t[6];
 typedef uint8_t link_key_t[16];
 typedef uint8_t link_key_type_t;
@@ -82,6 +91,11 @@ uint16_t hci_number_free_acl_slots_for_connection_type(uint8_t address_type);
 bool hci_is_packet_buffer_reserved(void);
 uint8_t gap_security_level(uint16_t handle);
 uint8_t gap_disconnect(uint16_t handle);
+uint8_t gap_connect(const bd_addr_t address, uint8_t type);
+uint8_t gap_connect_cancel(void);
+static inline void gap_subevent_le_connection_complete_get_peer_address(const uint8_t *p, bd_addr_t address) {
+    for (unsigned i=0;i<6;++i) address[i]=p[13-i];
+}
 const char *bd_addr_to_str(const uint8_t *address);
 
 static inline uint8_t hci_event_packet_get_type(const uint8_t *p) { return p[0]; }

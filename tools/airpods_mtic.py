@@ -79,8 +79,24 @@ SCHEMAS = {
     0x110001: (451, 'audio', (
         ('stream', 'B', 0x51), ('codec', 'B', 0x52), ('duration_raw', 'H', 0x53),
         ('raw_55', '5H', 0x55), ('raw_5f', '5H', 0x5f), ('raw_69', '5H', 0x69), ('raw_73', '5H', 0x73),
+        # Keep the legacy keys. On 9B47 dwn0 these counters tally audio blocks
+        # at the low and high thresholds. Firmware can round down or reset either count.
         ('silent_packets', 'I', 0x7d), ('loud_packets', 'I', 0x81),
-        ('swap_requests', 'B', 0x1b1), ('swaps_completed', 'B', 0x1bd))),
+        # 9B47 AccessoryAudioQualityV2Metric. Keep reported and hardware levels
+        # separate and leave the G/B counters raw (no inferred loss rate).
+        ('volume_mode_start', 'B', 0x85), ('volume_level_start', 'B', 0x86),
+        ('volume_hw_level_start', 'B', 0x87), ('volume_mode_end', 'B', 0x88),
+        ('volume_level_end', 'B', 0x89), ('volume_hw_level_end', 'B', 0x8a),
+        ('volume_mode_changes', 'H', 0x8b), ('volume_level_changes', 'H', 0x8d),
+        ('volume_hw_level_changes', 'H', 0x8f),
+        ('esco_gcount', 'I', 0xa1), ('esco_bcount', 'I', 0xa5),
+        ('a2dp_gcount', 'I', 0xa9), ('a2dp_bcount', 'I', 0xad),
+        ('swap_requests', 'B', 0x1b1), ('swap_requests_bad_pri_snr', 'B', 0x1b2),
+        ('swap_requests_bad_pri_afh', 'B', 0x1b3), ('swap_requests_bad_pri_retx', 'B', 0x1b4),
+        ('swap_requests_cooldown_expiry', 'B', 0x1b5), ('swap_blocked_cooldown_bins', '7B', 0x1b6),
+        ('swaps_completed', 'B', 0x1bd), ('swaps_with_regression', 'B', 0x1be),
+        ('swap_peak_snr_improvement', 'b', 0x1bf), ('swap_avg_snr_improvement', 'b', 0x1c0),
+        ('swap_peak_rssi_improvement', 'b', 0x1c1), ('swap_avg_rssi_improvement', 'b', 0x1c2))),
     0x140000: (141, 'dynamic_charge', (
         ('requests', 'I', 0x51), ('sessions', 'I', 0x82), ('sessions_without_utc', 'I', 0x86))),
     0x170000: (111, 'connection', (

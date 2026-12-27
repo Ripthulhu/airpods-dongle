@@ -81,7 +81,7 @@ static struct {
     uint32_t next_timestamp, timestamp_discontinuities;
     uint8_t volume, requested_volume;
     uint8_t controls[PHONE_CONTROL_QUEUE], control_head, control_count;
-    uint32_t control_since_ms, volume_since_ms;
+    uint32_t control_since_ms, control_epoch, volume_since_ms;
     bool takeover_pause_pending, takeover_pause_sent, takeover_pause_done;
     uint16_t takeover_media_cid, takeover_control_cid;
     uint32_t takeover_session, takeover_since_ms;
@@ -91,10 +91,13 @@ static void select_bluetooth_route(void) {
     if (usb_mic_requested()) return;
     uint32_t session = bt_hci_phone_session(phone.address);
     if (session == 0) return;
+    // Retire queued USB shortcuts before the audio interface is re-enumerated.
+    aacp_media_controls_release();
     memcpy(bluetooth_route.peer, phone.address, 6);
     bluetooth_route.session = session;
 }
 
+static bool media_controls_current(void);
 static void notify_phone_volume(void) {
     if (phone.avrcp_cid == 0) return;
     if (!phone.volume_event_supported) {
@@ -103,6 +106,10 @@ static void notify_phone_volume(void) {
         phone.volume_event_supported = true;
     }
     if (!phone.volume_valid || !phone.volume_notification_pending) return;
+    if (phone.controls_owned && !media_controls_current()) {
+        phone.volume_notification_pending = false;
+        return;
+    }
     if (avrcp_target_volume_changed(phone.avrcp_cid, phone.volume) != ERROR_CODE_SUCCESS) return;
     phone.volume_notification_pending = false;
 }
@@ -110,6 +117,25 @@ static void notify_phone_volume(void) {
 static bool phone_media_session_current(void) {
     return bluetooth_route.session && !memcmp(bluetooth_route.peer, phone.address, 6) &&
         bt_hci_phone_session(phone.address) == bluetooth_route.session;
+}
+
+static bool media_controls_current(void) {
+    return phone.controls_owned && !phone.disconnecting && phone.avrcp_cid &&
+        !get_usb_streaming() && !usb_mic_requested() && !aacp_mic_active() &&
+        !phone_call_active() && aacp_media_controls_owned() && phone_media_session_current();
+}
+
+static void discard_stale_controls(uint32_t now) {
+    if (phone.control_count && (phone.control_epoch != aacp_media_controls_epoch() ||
+        now - phone.control_since_ms >= PHONE_CONTROL_TIMEOUT_MS || !media_controls_current()))
+        phone.control_head = phone.control_count = 0;
+}
+
+static void release_media_controls(void) {
+    phone.controls_owned = false;
+    phone.control_head = phone.control_count = 0;
+    phone.volume_notification_pending = false;
+    bt_volume_cancel_phone();
 }
 
 static bool takeover_pause_inflight(void) {
@@ -132,7 +158,7 @@ static void apply_phone_volume_intent(void) {
         phone.requested_volume_valid=false;
         return;
     }
-    if (!phone.controls_owned || phone.disconnecting ||
+    if (!media_controls_current() ||
         !bridge_phone_volume(phone.requested_volume,phone.volume_since_ms)) return;
     phone.requested_volume_valid = false;
     phone.volume_valid = phone.volume_notification_pending = false;
@@ -236,19 +262,16 @@ static void reject_start(void) {
     if (phone.start_pending)
         a2dp_sink_start_stream_reject(phone.cid, phone.seid);
     audio_stop();
-    phone.controls_owned = false;
+    release_media_controls();
     phone.requested_volume_valid = false;
-    bt_volume_cancel_phone();
 }
 
 static void disconnect_phone(void) {
     cancel_takeover_pause();
     audio_stop();
-    phone.controls_owned = false;
+    release_media_controls();
     phone.requested_volume_valid = false;
-    bt_volume_cancel_phone();
     phone.opened = phone.configured = phone.select_codec = false;
-    phone.control_head = phone.control_count = 0;
     phone.requested_codec = PHONE_CODEC_NONE;
     if (phone.cid != 0 && !phone.disconnecting) {
         phone.disconnecting = true;
@@ -441,8 +464,7 @@ static void phone_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet
             bool local_configuration = packet[7] == 0 && phone.requested_codec == codec;
             audio_stop();
             if (phone.controls_owned) phone.requested_volume_valid = false;
-            phone.controls_owned = false;
-            bt_volume_cancel_phone();
+            release_media_controls();
             if (!phone_worker_configure(codec, codec == PHONE_CODEC_SBC ? &sbc : NULL)) {
                 disconnect_phone();
                 return;
@@ -505,9 +527,8 @@ static void phone_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet
             if (size != 6 || packet[5] != phone.seid) return;
             audio_stop();
             if (packet[2] != A2DP_SUBEVENT_STREAM_SUSPENDED) {
-                phone.controls_owned = false;
+                release_media_controls();
                 phone.requested_volume_valid = false;
-                bt_volume_cancel_phone();
             }
             if (packet[2] == A2DP_SUBEVENT_STREAM_RELEASED) {
                 phone.opened = phone.configured = false;
@@ -518,10 +539,8 @@ static void phone_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet
             if (size != 5) return;
             cancel_takeover_pause();
             audio_stop();
-            phone.controls_owned = false;
+            release_media_controls();
             phone.requested_volume_valid = false;
-            bt_volume_cancel_phone();
-            phone.control_head = phone.control_count = 0;
             phone.cid = 0;
             phone.disconnecting = false;
             phone.opened = phone.configured = false;
@@ -753,9 +772,8 @@ void phone_sink_pause_for_takeover(void) {
     phone.takeover_session = bluetooth_route.session;
     phone.takeover_since_ms = btstack_run_loop_get_time_ms();
     audio_stop();
-    phone.controls_owned = phone.requested_volume_valid = false;
-    phone.control_head = phone.control_count = 0; // Old Play/Next intent must not overtake the automatic Pause.
-    bt_volume_cancel_phone();
+    release_media_controls(); // Old Play/Next intent must not overtake the automatic Pause.
+    phone.requested_volume_valid = false;
 }
 
 static bool takeover_pause_current(void) {
@@ -799,7 +817,10 @@ void phone_sink_poll(void) {
     if (takeover_pause_poll()) return;
     // A closed USB microphone may still be draining; keep the new route, but
     // do not allocate its decoder until main has released the microphone's.
-    if (aacp_mic_active() && phone.configured && !phone.disconnecting) return;
+    if (aacp_mic_active() && phone.configured && !phone.disconnecting) {
+        phone.control_head = phone.control_count = 0;
+        return;
+    }
     if (!phone_worker_poll(decoded_pcm, NULL)) {
         ++phone.total_decode_failures;
         bad_packet();
@@ -879,24 +900,29 @@ void phone_sink_poll(void) {
                     reset_phone_buffer();
                     if (a2dp_sink_start_stream_accept(phone.cid, phone.seid) != ERROR_CODE_SUCCESS) {
                         audio_stop();
-                        phone.controls_owned = false;
+                        release_media_controls();
                         phone.requested_volume_valid = false;
-                        bt_volume_cancel_phone();
                     } else {
+                        bool acquired = !phone.controls_owned;
                         phone.controls_owned = true;
+                        // Catch up to the physical gain once, without mirroring PC swipes
+                        // to an idle phone or overwriting its own explicit gain request.
+                        uint8_t level;
+                        if (acquired && !phone.requested_volume_valid && media_controls_current() &&
+                            bridge_phone_get_volume(&level)) phone_sink_volume_changed(level);
                     }
                 }
             }
         }
     }
-    if (phone.control_count != 0 && phone.avrcp_cid != 0) {
+    if (phone.control_count) {
         uint32_t now = btstack_run_loop_get_time_ms();
-        uint8_t operation = phone.controls[phone.control_head];
-        if (send_control(operation) == ERROR_CODE_SUCCESS ||
-            (uint32_t)(now - phone.control_since_ms) >= PHONE_CONTROL_TIMEOUT_MS) {
+        // All queued operations share the oldest press's bounded retry window.
+        // A suspended relay keeps Play, a stopped or displaced relay keeps nothing.
+        discard_stale_controls(now);
+        if (phone.control_count && send_control(phone.controls[phone.control_head]) == ERROR_CODE_SUCCESS) {
             phone.control_head = (phone.control_head + 1u) % PHONE_CONTROL_QUEUE;
             phone.control_count--;
-            phone.control_since_ms = now;
         }
     }
     apply_phone_volume_intent();
@@ -1124,9 +1150,15 @@ bool phone_sink_media_control(uint8_t operation) {
         case AVRCP_OPERATION_ID_VOLUME_DOWN: break;
         default: return false;
     }
+    uint32_t now = btstack_run_loop_get_time_ms();
+    discard_stale_controls(now);
+    if (!media_controls_current()) return true; // Never fall back to a different player.
     if (phone.control_count == PHONE_CONTROL_QUEUE) return true;
     phone.controls[(phone.control_head + phone.control_count) % PHONE_CONTROL_QUEUE] = operation;
-    if (phone.control_count++ == 0) phone.control_since_ms = btstack_run_loop_get_time_ms();
+    if (phone.control_count++ == 0) {
+        phone.control_since_ms = now;
+        phone.control_epoch = aacp_media_controls_epoch();
+    }
     return true;
 }
 

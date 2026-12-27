@@ -13,16 +13,19 @@ static uint16_t scan_window;
 static uint32_t now;
 static bool supports_le;
 void dongle_bud_proximity_report(const ble_scan_report_t *r) {(void)r;}
+static unsigned setups;
+void dongle_case_setup_report(const ble_scan_report_t *r) {assert(r->rssi==-42); ++setups;}
 static btstack_packet_callback_registration_t *callback;
 
 void hci_add_event_handler(btstack_packet_callback_registration_t *registration) {
     registrations++;
     callback = registration;
 }
-void gap_set_scan_params(uint8_t type, uint16_t interval, uint16_t window, uint8_t policy) {
-    assert(type == 0 && ((interval==480 && window==48) || (interval==96 && window==80)) && policy == 0);
+uint8_t gap_set_scan_params(uint8_t type, uint16_t interval, uint16_t window, uint8_t policy) {
+    assert(type == 0 && ((interval==480 && (window==48 || window==12)) || (interval==96 && window==80)) && policy == 0);
     scan_window=window;
     params++;
+    return 0;
 }
 void gap_set_scan_duplicate_filter(bool enabled) { assert(!enabled); duplicate_calls++; }
 void gap_start_scan(void) { starts++; }
@@ -33,7 +36,7 @@ uint32_t btstack_run_loop_get_time_ms(void) { return now; }
 static void reset(void) {
     memset(&scan_state, 0, sizeof(scan_state));
     scan_initialized = false;
-    cold_window=cold_window_used=false;
+    cold_window=cold_window_used=playback_window=false;
     uptime_ms = 0;
     registrations = starts = stops = params = duplicate_calls = now = 0;
     supports_le = true;
@@ -67,6 +70,14 @@ static void receive(uint8_t address, uint8_t address_type, const uint8_t *data, 
 }
 
 static void lifecycle(void) {
+    reset();
+    uint8_t setup[29]={2,1,6,24,0x16,0x44,0xfd,0x4c,0,0,0,0x29,0x20};
+    receive(1,0,setup,28);
+    assert(setups==1 && scan_state.stats.cache_count==0 && !scan_state.stats.accepted);
+    receive(1,0,setup,27);
+    setup[28]=8;receive(1,0,setup,29);
+    setup[11]=0x27;receive(1,0,setup,28);
+    assert(setups==1 && !scan_state.stats.cache_count);
     reset();
     ble_scan_init();
     ble_scan_controller_ready(true);
@@ -111,38 +122,101 @@ static void cold_start_scan(void) {
     now+=9999;ble_scan_cold_window(false);ble_scan_cold_window(true);
     assert(params==initial+2 && scan_window==48);
     now++;ble_scan_cold_window(true);assert(params==initial+3 && scan_window==80);
-    ble_scan_set_runtime_pauses(false,false,true);assert(!ble_scan_observing());
+    ble_scan_set_runtime_pauses(false,false,true, false);assert(!ble_scan_observing());
     ble_scan_cold_window(true);assert(!cold_window && stops==1 && starts==1);
-    ble_scan_set_runtime_pauses(false,false,false);ble_scan_cold_window(true);
+    ble_scan_set_runtime_pauses(false,false,false, false);ble_scan_cold_window(true);
     assert(scan_window==48 && starts==2 && !cold_window);
     now+=10000;ble_scan_cold_window(false);ble_scan_cold_window(true);assert(scan_window==80);
-    ble_scan_cold_window(false);
+    // A veto arriving on the final tick still consumed a full burst.
+    now+=10000;ble_scan_cold_window(false);ble_scan_cold_window(true);
     assert(scan_window==48 && !cold_window);
+    now+=10000;ble_scan_cold_window(true);assert(scan_window==80);
+    ble_scan_cold_window(false);assert(scan_window==48);
+}
+
+static void playback_scan_transitions(void) {
+    reset();
+    assert(scan_window == 48 && params == 1);
+    ble_scan_set_runtime_pauses(false, false, false, true);
+    assert(scan_window == 12 && params == 2 && scan_state.stats.window_units == 12);
+    for (unsigned i=0; i<100; ++i) {
+        ble_scan_set_runtime_pauses(false, false, false, true);
+        ble_scan_cold_window(i & 1);
+    }
+    assert(params == 2 && starts == 1 && stops == 0 && ble_scan_observing());
+    // Both case and bud reports still reach their normal consumers.
+    const uint8_t apple[] = {5, 0xff, 0x4c, 0, 0x12, 0};
+    receive(1, 1, apple, sizeof(apple));
+    assert(scan_state.stats.accepted == 1);
+    const uint8_t setup[28]={2,1,6,24,0x16,0x44,0xfd,0x4c,0,0,0,0x29,0x20};
+    unsigned seen=setups;
+    receive(1,0,setup,sizeof(setup));
+    assert(setups==seen+1 && scan_state.stats.cache_count==1);
+    ble_scan_set_runtime_pauses(false, false, false, false);
+    assert(params == 3 && scan_window == 48 && starts == 1 && stops == 0);
+    ble_scan_cold_window(true);
+    assert(params == 4 && scan_window == 80);
+    ble_scan_set_runtime_pauses(false, false, false, true);
+    ble_scan_cold_window(false);
+    assert(params == 5 && scan_window == 12 && !cold_window);
+
+    ble_scan_set_runtime_pauses(false, false, true, true);
+    ble_scan_set_runtime_pauses(false, true, false, true);
+    ble_scan_diagnostic_pause(true);
+    ble_scan_set_runtime_pauses(false, false, false, true);
+    assert(params == 5 && starts == 1 && stops == 1 && !scan_state.stats.window_units);
+    ble_scan_diagnostic_pause(false);
+    assert(params == 6 && scan_window == 12 && starts == 2);
+    ble_scan_controller_ready(false);
+    ble_scan_set_runtime_pauses(false, false, false, false);
+    ble_scan_controller_ready(true);
+    assert(params == 7 && scan_window == 48 && starts == 3 && stops == 2);
+}
+
+static void intermittent_idle_reports_cannot_renew_burst(void) {
+    reset();
+    now=UINT32_MAX-4000u;
+    ble_scan_cold_window(true);
+    now+=9998u;
+    ble_scan_cold_window(false);
+    assert(scan_window==48);
+    ++now;
+    ble_scan_cold_window(true);
+    assert(scan_window==80);
+    ++now;
+    ble_scan_cold_window(true);
+    assert(scan_window==48);
+    now+=9999u;
+    ble_scan_cold_window(true);
+    assert(scan_window==48);
+    ++now;
+    ble_scan_cold_window(true);
+    assert(scan_window==80);
 }
 
 static void game_pause_respects_other_scan_users(void) {
     reset();
-    ble_scan_set_runtime_pauses(false, false, true);
-    ble_scan_set_runtime_pauses(false, false, true);
+    ble_scan_set_runtime_pauses(false, false, true, false);
+    ble_scan_set_runtime_pauses(false, false, true, false);
     assert(stops == 1 && starts == 1 && !scan_state.stats.scan_requested);
     // Transfer the last reason directly between game, mic and suspended USB.
-    ble_scan_set_runtime_pauses(false, true, false);
+    ble_scan_set_runtime_pauses(false, true, false, false);
     assert(scan_state.stats.pause_reasons == BLE_SCAN_PAUSE_MIC);
-    ble_scan_set_runtime_pauses(true, false, false);
+    ble_scan_set_runtime_pauses(true, false, false, false);
     assert(scan_state.stats.pause_reasons == BLE_SCAN_PAUSE_USB_SUSPEND);
-    ble_scan_set_runtime_pauses(false, false, true);
+    ble_scan_set_runtime_pauses(false, false, true, false);
     assert(scan_state.stats.pause_reasons == BLE_SCAN_PAUSE_GAME_PLAYBACK && starts == 1);
     ble_scan_set_paused(BLE_SCAN_PAUSE_INQUIRY, true);
     ble_scan_diagnostic_pause(true);
-    ble_scan_set_runtime_pauses(false, false, false);
+    ble_scan_set_runtime_pauses(false, false, false, false);
     assert(scan_state.stats.pause_reasons == (BLE_SCAN_PAUSE_INQUIRY | BLE_SCAN_PAUSE_DIAGNOSTIC));
     ble_scan_set_paused(BLE_SCAN_PAUSE_INQUIRY, false);
     assert(starts == 1 && !scan_state.stats.scan_requested);
-    ble_scan_set_runtime_pauses(false, false, true);
+    ble_scan_set_runtime_pauses(false, false, true, false);
     now += 120000;
-    ble_scan_set_runtime_pauses(false, false, true);
+    ble_scan_set_runtime_pauses(false, false, true, false);
     assert(scan_state.stats.pause_reasons == BLE_SCAN_PAUSE_GAME_PLAYBACK && starts == 1);
-    ble_scan_set_runtime_pauses(false, false, false);
+    ble_scan_set_runtime_pauses(false, false, false, false);
     assert(scan_state.stats.scan_requested && starts == 2 && stops == 1);
 }
 
@@ -265,6 +339,8 @@ static void bounded_cache_and_wrap(void) {
 int main(void) {
     lifecycle();
     cold_start_scan();
+    playback_scan_transitions();
+    intermittent_idle_reports_cannot_renew_burst();
     game_pause_respects_other_scan_users();
     retain_exact_reports();
     reject_malformed();

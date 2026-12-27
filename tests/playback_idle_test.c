@@ -53,6 +53,7 @@ static struct {
     uint8_t seid, peer[6];
     bool active;
 } playback_claim;
+#include "playback_transport_state.inc"
 static bool playback_idle_counting, phone_opened, phone_active, phone_buffer_started;
 static bool playback_peer_suspended;
 static uint32_t usb_playback_revision, playback_peer_suspend_revision;
@@ -101,7 +102,7 @@ enum {AVDTP_STREAM_ENDPOINT_OPENED=7,AVDTP_STREAM_ENDPOINT_STREAMING};
 enum {AVDTP_INITIATOR_STREAM_CONFIG_IDLE=0,AVDTP_INITIATOR_W4_ANSWER=7};
 static bool packet_reserved;
 static bool hci_is_packet_buffer_reserved(void) {return packet_reserved;}
-typedef struct { unsigned l2cap_media_cid,state,start_stream,suspend_stream,initiator_config_state; } test_endpoint_t;
+typedef struct { unsigned l2cap_media_cid,state,start_stream,suspend_stream,initiator_config_state,abort_stream,close_stream; } test_endpoint_t;
 bool dongle_playback_auto_standby(const uint8_t peer[6]);
 uint32_t dongle_playback_return_signal(const uint8_t peer[6],uint32_t now);
 static void aacp_route_avdtp_event(uint8_t stage,uint8_t status) {(void)stage;(void)status;}
@@ -235,6 +236,26 @@ static unsigned volume_ownership_losses;
 static void bluetooth_volume_ownership_lost(void) { ++volume_ownership_losses; }
 static bool aacp_mic_requested(void) { return mic_requested || call_capture; }
 static bool aacp_mic_active(void) { return mic_active; }
+void dongle_playback_ownership_changed(bool owned);
+static bool two_hosts, mic_draining, standby_drain, controls_uncertain;
+static bool gain_swipe_enabled;
+static bool aacp_gain_swipe_idle_enabled(void) {return gain_swipe_enabled;}
+static uint32_t controls_epoch;
+static uint32_t aacp_media_controls_epoch(void) {return controls_epoch;}
+static bool aacp_mic_standby_drain(void) {return standby_drain && !aacp_mic_requested();}
+static bool aacp_shared_media_route(void) { return two_hosts; }
+static bool aacp_media_controls_owned(void) { return audio_owned && !claim_pending && !controls_uncertain; }
+static unsigned rejected_yields;
+static bool aacp_yield_rejected_start(const uint8_t peer[6], bool repair) {
+    if (!audio_owned || !two_hosts || !aacp_secure_control_peer(peer) || claim_pending ||
+        mic_draining || mic_active != repair) return false;
+    ++rejected_yields;
+    mic_active=false;
+    audio_owned=false;
+    ++ownership_epoch;
+    dongle_playback_ownership_changed(false);
+    return true;
+}
 static uint8_t avdtp_subevent_signaling_accept_get_local_seid(const uint8_t *p) { return *p; }
 static bool local_accept = true;
 static uint8_t avdtp_subevent_signaling_accept_get_is_initiator(const uint8_t *p) {(void)p;return local_accept;}
@@ -245,6 +266,14 @@ bool bridge_phone_recovering(void);
 static playback_trace_t recovery_trace;
 static bool queue_known;
 static unsigned queue_samples;
+typedef struct { uint32_t flush_events; } bt_hci_radio_diagnostics_t;
+typedef struct { uint32_t blocked, committed, pending_ms; bool pending; } hci_transport_cyw43_stats_t;
+static bool bt_hci_radio_diagnostics(bt_hci_radio_diagnostics_t *link) {
+    link->flush_events=65539; return true;
+}
+static void hci_transport_cyw43_get_stats(hci_transport_cyw43_stats_t *bus) {
+    *bus=(hci_transport_cyw43_stats_t){.blocked=65538,.committed=65541,.pending_ms=20000,.pending=true};
+}
 static bool bt_hci_playback_queue(uint32_t *slots, uint32_t *age_ms) {
     if (!queue_known) return false;
     assert(!suspends);
@@ -290,6 +319,13 @@ static void fixture(void) {
     local_accept=true;
     playback_idle_reset();
     memset(&playback_claim,0,sizeof playback_claim);
+    memset(&owned_start,0,sizeof owned_start);
+    memset(&shared_pause,0,sizeof shared_pause);
+    gain_swipe_enabled=false;
+    atomic_store(&usb_signal_stamp,0);
+    mic_prepare_open=mic_recovery_pending=mic_recovery_started=false;
+    two_hosts=mic_draining=standby_drain=controls_uncertain=false;rejected_yields=0;
+    endpoint.abort_stream=endpoint.close_stream=endpoint.start_stream=endpoint.suspend_stream=endpoint.initiator_config_state=0;
     memset(&media_tracker, 0, sizeof(media_tracker));
     media_tracker.avdtp_cid = 10; media_tracker.local_seid = 5;
     media_tracker.rtp_timestamp = 40*480;
@@ -388,6 +424,9 @@ static void usb_onset_survives_restart(void) {
     assert(media_tracker.streaming && is_streaming && playback_idle_phase == PLAYBACK_RUNNING);
     assert(get_a2dp_connected_flag());
     assert(playback_pcm.priming == 4800 && playback_pcm.used == 480);
+    // A second Start on the running channel cannot discard the retained onset.
+    accept(AVDTP_SI_START, 5);
+    assert(playback_pcm.used == 480);
     for(unsigned i=0;i<PLAYBACK_FILTER_TAPS*2;++i)assert(playback_pcm.history[i]==0.0f);
     for (unsigned i = 0; i < 10; ++i) {
         assert(playback_pcm_read(&playback_pcm, output, 480) == 0);
@@ -729,10 +768,12 @@ static void automatic_usb_restart_samples_queue_once(void) {
     queue_known=true;
     playback_transport_recover(&media_tracker);
     playback_transport_recover(&media_tracker);
-    assert(queue_samples==1 && suspends==1 && recovery_trace.count==2);
+    assert(queue_samples==1 && suspends==1 && recovery_trace.count==3);
     playback_trace_event_t event=recovery_trace.events[0];
     assert(event.kind==TRACE_USB_RADIO_QUEUE && event.a==0x00080800u && event.b==158);
-    assert(recovery_trace.events[1].kind==TRACE_USB_RECOVERY_STAGE && recovery_trace.restart_seen);
+    assert(recovery_trace.events[1].kind==TRACE_USB_RADIO_BUS &&
+           recovery_trace.events[1].a==0x7fff0002 && recovery_trace.events[1].b==0x00030005);
+    assert(recovery_trace.events[2].kind==TRACE_USB_RECOVERY_STAGE && recovery_trace.restart_seen);
     manual_restart_fixture(false);
     playback_restart_begin(17,1,now,false);
     assert(suspends==1 && queue_samples==1 && !recovery_trace.count);
@@ -789,7 +830,8 @@ static void automatic_usb_restart_preserves_scan_deferral(void) {
         playback_game=(playback_game_t){.target=150};
         game_eligible=true;
         now=31;
-        media_tracker.codec_ready_to_send=action!=NO_HOLD;
+        media_tracker.codec_ready_to_send=0;
+        if (action==NO_HOLD) atomic_store(&usb_program_stamp,0);
         assert(dongle_playback_defer_scan()==(action!=NO_HOLD));
         if (action==MANUAL) {
             uint8_t out[8];
@@ -1064,12 +1106,20 @@ static void cancelled_start_cleanup_preserves_peer_intent(void) {
             assert(starts==2);
         }
     }
-    // An accepted newer peer Start already running our sender wins over the old ACK.
-    cancelled_start_fixture(0);
-    local_accept=false;accept(AVDTP_SI_START,5);local_accept=true;
-    assert(media_tracker.streaming);
-    accept(AVDTP_SI_START,5);playback_idle_poll(++now);
-    assert(media_tracker.streaming && !manual_restart.reconciling && suspends==1 && starts==1);
+    // A newer peer Start already running our sender wins over either local reply.
+    for (unsigned rejected=0;rejected<2;++rejected) {
+        cancelled_start_fixture(0);
+        local_accept=false;accept(AVDTP_SI_START,5);local_accept=true;
+        assert(media_tracker.streaming);
+        unsigned before=priority_suspends;
+        if (rejected) {
+            uint8_t reject[8]={0,0,0,10,0,5,1,AVDTP_SI_START};
+            signaling_command_rejected(reject,sizeof reject);
+        } else accept(AVDTP_SI_START,5);
+        playback_idle_poll(++now);
+        assert(priority_suspends==before);
+        assert(media_tracker.streaming && !manual_restart.reconciling && suspends==1 && starts==1);
+    }
 
     // A peer Start during cleanup becomes fresh intent after the local stop completes.
     cancelled_start_fixture(0);accept(AVDTP_SI_START,5);
@@ -1211,6 +1261,7 @@ static void manual_restart_reconciles_only_its_own_stop(void) {
             manual_restart_fixture(relay);
             assert(dongle_playback_restart_audio(true,2,out)==DONGLE_ACCEPTED);
             accept(AVDTP_SI_SUSPEND,5);
+            unsigned before=priority_suspends;
             start_error=late?0:1;playback_idle_poll(++now);
             if(late) {
                 now+=PLAYBACK_TRANSITION_MS;assert(!playback_restart_poll(now));
@@ -1220,6 +1271,7 @@ static void manual_restart_reconciles_only_its_own_stop(void) {
                 accept(AVDTP_SI_START,5);
             }
             assert(manual_restart.phase==RESTART_UNCONFIRMED && !media_tracker.streaming && !closes);
+            assert(priority_suspends==before+!late);
             if(relay) assert(bridge_phone_recovering());
             atomic_store(&usb_program_stamp,now+1);
             assert(dongle_playback_restart_audio(true,2,out)==DONGLE_ACCEPTED && out[1]==RESTART_UNCONFIRMED);
@@ -1257,6 +1309,7 @@ static void manual_restart_reconciles_only_its_own_stop(void) {
             manual_restart_fixture(relay);
             assert(dongle_playback_restart_audio(true,12,out)==DONGLE_ACCEPTED);
             accept(AVDTP_SI_SUSPEND,5);
+            unsigned before=priority_suspends;
             encoder_ready=!reset_failed;playback_idle_poll(++now);
             if(reset_failed) assert(!handleAAC && !starts);
             else {
@@ -1264,6 +1317,7 @@ static void manual_restart_reconciles_only_its_own_stop(void) {
                 signaling_command_rejected(reject,sizeof reject);
             }
             assert(manual_restart.phase==RESTART_UNCONFIRMED && !media_tracker.streaming && !closes);
+            assert(priority_suspends==before+!reset_failed);
             encoder_ready=true;
             assert(dongle_playback_restart_audio(true,13,out)==DONGLE_ACCEPTED);
             playback_idle_poll(++now);assert(handleAAC && suspends==1 && starts==(reset_failed?1u:2u));
@@ -1594,6 +1648,103 @@ static void claim_ownership_loss_suspends_without_pcm(void) {
     }
 }
 
+static void owned_start_fixture(bool repair, bool automatic) {
+    fixture();
+    two_hosts=true;
+    reconnect_automatic=automatic;
+    if (repair) {
+        is_usb_streaming=mic_requested=mic_active=true;
+        mic_recovery_pending=mic_recovery_started=true;
+        mic_recovery_cid=media_tracker.avdtp_cid;
+        playback_transport_recover(&media_tracker);
+        assert(suspend_recovery_pending && !media_tracker.streaming);
+        accept(AVDTP_SI_SUSPEND,5);
+    } else {
+        suspend_idle();set_usb_streaming(true);
+        playback_idle_poll(++now);
+    }
+    assert(starts==1 && suspends==1 && playback_idle_phase==PLAYBACK_STARTING);
+    assert(!media_tracker.streaming && !is_streaming && endpoint.state==AVDTP_STREAM_ENDPOINT_OPENED);
+}
+static void rejected_start_yields_only_a_current_two_host_route(void) {
+    uint8_t reject[8]={0,0,0,10,0,5,1,AVDTP_SI_START};
+    for (unsigned repair=0;repair<2;++repair) for (unsigned automatic=0;automatic<2;++automatic) {
+        owned_start_fixture(repair,automatic);
+        uint32_t revision=mic_recovery_revision;
+        unsigned prior=priority_suspends;
+        playback_game.requested=true;
+        signaling_command_rejected(reject,sizeof reject);
+        assert(!audio_owned && rejected_yields==1 && !mic_active && !mic_recovery_pending);
+        assert(mic_recovery_revision==revision && playback_game.requested);
+        assert(playback_idle_phase==PLAYBACK_SUSPENDED && !media_tracker.streaming);
+        assert(priority_suspends==prior+1 && !usb_pauses && !phone_pauses && !closes);
+        assert(get_a2dp_connected_flag() && finish_scan_avdtp_codec && endpoint.l2cap_media_cid==0x40);
+        for (unsigned i=0;i<20;++i) {
+            now+=500;atomic_store(&usb_program_stamp,now+1);
+            playback_idle_poll(now);
+        }
+        assert(starts==1 && suspends==1 && !closes && !media_tracker.audio_timer.active);
+        // Only a later authorized route can start this channel again.
+        mic_requested=false;
+        audio_owned=true;dongle_playback_ownership_changed(true);
+        playback_idle_poll(++now);
+        assert(starts==2);
+        accept(AVDTP_SI_START,5);
+        assert(media_tracker.streaming && !closes && !usb_pauses);
+    }
+    for (unsigned guard=0;guard<17;++guard) {
+        owned_start_fixture(true,true);
+        switch (guard) {
+            case 0: two_hosts=false;break;
+            case 1: mic_draining=true;break;
+            case 2: control_ready=false;break;
+            case 3: endpoint.l2cap_media_cid=0;break;
+            case 4: endpoint.state=AVDTP_STREAM_ENDPOINT_STREAMING;break;
+            case 5: endpoint.initiator_config_state=AVDTP_INITIATOR_W4_ANSWER;break;
+            case 6: endpoint.suspend_stream=1;break;
+            case 7: phone_active=true;break;
+            case 8: call_in_progress=true;break;
+            case 9: profile_pending=true;break;
+            case 10: mic_recovery_started=false;break;
+            case 11: ++mic_recovery_cid;break;
+            case 12: now+=PLAYBACK_TRANSITION_MS;break;
+            case 13: reject[7]=AVDTP_SI_SUSPEND;break;
+            case 14: cur_codec=1;break;
+            case 15: endpoint.close_stream=1;break;
+            case 16: endpoint.abort_stream=1;break;
+        }
+        signaling_command_rejected(reject,sizeof reject);
+        assert(closes==1 && !rejected_yields && !usb_pauses);
+        reject[7]=AVDTP_SI_START;
+    }
+    owned_start_fixture(true,true);
+    playback_idle_poll(now+=PLAYBACK_TRANSITION_MS);
+    assert(closes==1 && !rejected_yields); // Timeout is not a reject.
+    for (unsigned change=0;change<4;++change) {
+        owned_start_fixture(false,true);
+        if (change==0) ++endpoint.l2cap_media_cid;
+        if (change==1) ++control_session;
+        if (change==2) {
+            audio_owned=false;++ownership_epoch;dongle_playback_ownership_changed(false);
+            audio_owned=true;dongle_playback_ownership_changed(true);
+        }
+        if (change==3) claim_pending=true;
+        signaling_command_rejected(reject,sizeof reject);
+        playback_idle_poll(now+=PLAYBACK_TRANSITION_MS);
+        assert(!closes && !rejected_yields && !usb_pauses && audio_owned && starts==1);
+        assert(claim_pending==(change==3));
+        if (change==2) {
+            set_usb_streaming(false);set_usb_streaming(true);
+            playback_idle_poll(++now);
+            assert(starts==2); // A genuinely new source can still resume.
+        }
+    }
+    owned_start_fixture(true,true);
+    local_accept=false;accept(AVDTP_SI_START,5);local_accept=true;
+    assert(media_tracker.streaming && !mic_recovery_pending);
+    signaling_command_rejected(reject,sizeof reject);
+    assert(!closes && !rejected_yields && !usb_pauses && audio_owned && media_tracker.streaming);
+}
 static void crossed_phone_suspend_keeps_the_selected_transport(void) {
     for(unsigned rejected=0;rejected<2;++rejected) {
         fixture();reconnect_automatic=reconnect_auto_intent=is_usb_streaming=true;
@@ -1619,6 +1770,7 @@ static void crossed_phone_suspend_keeps_the_selected_transport(void) {
     }
 }
 static void automatic_return_requires_live_selected_usb_audio(void) {
+    rejected_start_yields_only_a_current_two_host_route();
     crossed_phone_suspend_keeps_the_selected_transport();
     fixture();reconnect_automatic=is_usb_streaming=true;
     assert(!dongle_playback_return_signal(selected_peer,now));
@@ -1648,6 +1800,332 @@ static void automatic_return_requires_live_selected_usb_audio(void) {
     set_usb_streaming(false);assert(!atomic_load(&usb_program_stamp));
 }
 
+static void shared_usb_fixture(void) {
+    fixture();
+    two_hosts=true;
+    set_usb_streaming(true);
+    now=UINT32_MAX-400;
+    playback_accessory_signal((const int16_t[]){5,-5},1,false);
+}
+static void gain_swipe_parks_only_silent_owned_usb(void) {
+    for (unsigned shared=0; shared<2; ++shared) {
+        shared_usb_fixture();
+        two_hosts=shared;
+        gain_swipe_enabled=true;
+        now+=200;playback_idle_poll(now);
+        playback_idle_poll(now+=2999);
+        assert(!suspends);
+        // Even a single nonzero sample below the AVRCP program threshold
+        // interrupts the silence window. Exercise the timer across wrap.
+        playback_accessory_signal((const int16_t[]){0,1},1,false);
+        playback_idle_poll(++now);
+        playback_idle_poll(now+=200);
+        playback_idle_poll(now+=2999);
+        assert(!suspends);
+        playback_accessory_signal((const int16_t[]){0,0},1,false);
+        playback_idle_poll(++now);
+        assert(suspends==1 && shared_pause.parked && shared_pause.for_gain);
+        accept(AVDTP_SI_SUSPEND,5);
+        playback_idle_poll(now+=60000);
+        assert(!starts && !closes && !media_tracker.streaming && is_usb_streaming && !usb_pauses);
+        // No assumption that the first sample exceeds the dither threshold.
+        int16_t onset[960]={1}, output[960];
+        playback_accessory_signal(onset,480,false);
+        playback_pcm_push(&playback_pcm,onset,480);
+        playback_idle_poll(++now);
+        assert(starts==1 && !shared_pause.media_cid);
+        accept(AVDTP_SI_START,5);
+        assert(media_tracker.streaming && !closes && !usb_pauses && !phone_pauses);
+        for (unsigned i=0;i<10;++i) assert(!playback_pcm_read(&playback_pcm,output,480));
+        assert(playback_pcm_read(&playback_pcm,output,480)==480 && !memcmp(onset,output,sizeof onset));
+    }
+    for (unsigned guard=0;guard<9;++guard) {
+        shared_usb_fixture();
+        gain_swipe_enabled=guard!=0;
+        playback_idle_poll(now+=200);
+        switch(guard) {
+            case 1: mic_requested=true;break;
+            case 2: phone_opened=true;break;
+            case 3: call_active=true;break;
+            case 4: controls_uncertain=true;break;
+            case 5: playback_game.waiting_report=true;break;
+            case 6: cur_codec=0;break;
+            case 7: control_ready=false;break;
+            case 8: mic_active=true;break;
+        }
+        playback_idle_poll(now+=5000);
+        assert(!suspends && !closes && media_tracker.streaming);
+    }
+    shared_usb_fixture(); two_hosts=false; gain_swipe_enabled=true;
+    playback_idle_poll(now+=200); suspend_error=1;
+    playback_idle_poll(now+=3000);
+    playback_idle_poll(now+=10000);
+    assert(suspends==1 && !closes && media_tracker.streaming && !shared_pause.media_cid);
+}
+
+static void gain_swipe_resumes_quiet_pcm_after_automatic_claim(void) {
+    explicit_claim_fixture();
+    endpoint.state=AVDTP_STREAM_ENDPOINT_OPENED;
+    two_hosts=reconnect_automatic=reconnect_auto_intent=true;
+    playback_accessory_signal((const int16_t[]){5,-5},1,false);
+    playback_idle_poll(now);
+    assert(starts==1 && playback_claim.active);
+    accept(AVDTP_SI_START,5);
+    assert(playback_idle_phase==PLAYBACK_CLAIMING && reconnect_auto_intent);
+    audio_owned=true;claim_pending=false;dongle_playback_ownership_changed(true);
+    playback_idle_poll(++now);
+    assert(media_tracker.streaming && is_streaming);
+    playback_pcm.priming=0;playback_pcm_sent(&playback_pcm);
+
+    gain_swipe_enabled=true;
+    playback_idle_poll(now+=200);
+    playback_idle_poll(now+=3000);
+    assert(suspends==1 && shared_pause.parked && shared_pause.for_gain);
+    accept(AVDTP_SI_SUSPEND,5);
+    playback_idle_poll(now+=60000);
+    assert(starts==1 && !media_tracker.streaming);
+    // The automatic claim needed program audio. Resuming our own gain pause
+    // on the same owned channel only needs a nonzero sample.
+    playback_accessory_signal((const int16_t[]){1,0},1,false);
+    playback_idle_poll(++now);
+    assert(starts==2 && !shared_pause.media_cid && !reconnect_auto_intent);
+    accept(AVDTP_SI_START,5);
+    assert(media_tracker.streaming && !closes && !usb_pauses);
+}
+
+static void shared_pause_needs_silence_and_preserves_resume(void) {
+    for (unsigned automatic=0;automatic<2;++automatic) {
+        shared_usb_fixture();
+        reconnect_automatic=automatic;
+        dongle_playback_shared_pause();
+        assert(shared_pause.media_cid && !shared_pause.parked);
+        now+=50;playback_accessory_signal((const int16_t[]){0,6},1,false); // Player tail.
+        now+=999;playback_accessory_signal((const int16_t[]){4,-4},1,false); // Dither only.
+        playback_idle_poll(now);
+        assert(!suspends && media_tracker.streaming);
+        playback_idle_poll(++now);
+        assert(suspends==1 && shared_pause.parked && media_tracker.streaming);
+        accept(AVDTP_SI_SUSPEND,5);
+        assert(!media_tracker.streaming && is_usb_streaming && !closes && !usb_pauses);
+        standby_drain=mic_active=true; // Unsolicited type-58 uplink is being stopped.
+        playback_idle_poll(++now);
+        assert(shared_pause.media_cid && !starts);
+        standby_drain=mic_active=false;
+        now+=60000;playback_accessory_signal((const int16_t[]){0,0},1,false);
+        playback_idle_poll(now);
+        assert(!starts && !closes);
+        unsigned previous=start_rejections;
+        accept(AVDTP_SI_ACCEPT_START,5);
+        assert(start_rejections==previous+1 && shared_pause.media_cid);
+        int16_t onset[960],output[960];
+        for(unsigned i=0;i<960;++i) onset[i]=(int16_t)(i+1);
+        playback_accessory_signal(onset,480,false);
+        playback_pcm_push(&playback_pcm,onset,480);
+        playback_idle_poll(++now);
+        assert(starts==1 && !media_tracker.streaming && !shared_pause.media_cid);
+        accept(AVDTP_SI_START,5);
+        assert(media_tracker.streaming && !closes && !usb_pauses && !phone_pauses);
+        for (unsigned i=0;i<10;++i) assert(!playback_pcm_read(&playback_pcm,output,480));
+        assert(playback_pcm_read(&playback_pcm,output,480)==480 && !memcmp(onset,output,sizeof onset));
+        playback_idle_poll(now+=60000);
+        assert(suspends==1); // No second Pause during an ordinary quiet passage.
+    }
+    shared_usb_fixture();dongle_playback_shared_pause();
+    playback_idle_poll(now+=1000);accept(AVDTP_SI_SUSPEND,5);
+    standby_drain=mic_active=mic_requested=true;
+    playback_idle_poll(++now);assert(starts==1); // Actual capture still wakes.
+    fixture();suspend_idle();
+    two_hosts=standby_drain=mic_active=true;
+    playback_idle_poll(++now);assert(!starts);
+    set_usb_streaming(true);
+    playback_idle_poll(++now);assert(!starts);
+    mic_requested=true;playback_idle_poll(++now);assert(starts==1);
+}
+static void shared_pause_expires_and_follows_the_original_route(void) {
+    shared_usb_fixture();
+    dongle_playback_shared_pause();
+    for (unsigned i=0;i<4;++i) {
+        now+=500;playback_accessory_signal((const int16_t[]){5,5},1,false);
+        dongle_playback_shared_pause(); // Duplicates cannot extend the window.
+        playback_idle_poll(now);
+    }
+    assert(!shared_pause.media_cid && !suspends);
+    playback_idle_poll(now+=5000);assert(!suspends);
+    for (unsigned guard=0;guard<17;++guard) {
+        shared_usb_fixture();
+        if (guard>=3) dongle_playback_shared_pause();
+        switch(guard) {
+            case 0: two_hosts=false;break;
+            case 1: now+=150;break;
+            case 2: playback_pcm.primed_on_wire=false;break;
+            case 3: ++control_session;break;
+            case 4: ++claim_revision;break;
+            case 5: ++endpoint.l2cap_media_cid;break;
+            case 6: playback_restart_channel_changed();break;
+            case 7: set_usb_streaming(false);set_usb_streaming(true);break;
+            case 8: ++usb_mic_generation;break;
+            case 9: call_in_progress=true;break;
+            case 10: mic_recovery_pending=true;break;
+            case 11: phone_opened=true;break;
+            case 12: control_ready=false;break;
+            case 13: two_hosts=false;break;
+            case 14: claim_pending=true;break;
+            case 15: mic_requested=true;break;
+            case 16: mic_active=true;break;
+        }
+        if (guard<3) dongle_playback_shared_pause();
+        playback_idle_poll(now+=1000);
+        assert(!shared_pause.media_cid && !suspends && !closes);
+    }
+    shared_usb_fixture();dongle_playback_shared_pause();
+    audio_owned=false;dongle_playback_ownership_changed(false);
+    assert(!shared_pause.media_cid);
+}
+static void shared_pause_with_a_peer_suspend_needs_a_witnessed_gap(void) {
+    for (unsigned path=0;path<6;++path) {
+        shared_usb_fixture();dongle_playback_shared_pause();
+        local_accept=false;accept(AVDTP_SI_SUSPEND,5);
+        assert(playback_peer_suspended && shared_pause.parked);
+        now+=50;playback_accessory_signal((const int16_t[]){6,7},1,false);
+        playback_idle_poll(now);
+        assert(!starts && !shared_pause.peer_silent); // Player tail cannot reclaim.
+        if (path!=1) {
+            playback_idle_poll(now+=1000);
+            assert(shared_pause.peer_silent && !starts);
+        }
+        now+=3000;
+        if (path==2) accept(AVDTP_SI_SUSPEND,5);
+        if (path==3) ++control_session;
+        if (path==4) ++claim_revision;
+        if (path==5) ++controls_epoch; // Different phone, same TOPO_BOTH.
+        local_accept=true;
+        playback_accessory_signal((const int16_t[]){8,9},1,false);
+        playback_idle_poll(now);
+        assert(starts==(path==0) && !suspends && !closes);
+        assert(playback_peer_suspended==(path!=0));
+    }
+}
+static void shared_peer_pause_wakes_for_fresh_usb_capture_only(void) {
+    enum { PAUSE_FIRST, SUSPEND_FIRST, UNPAIRED, NO_SILENCE, STALE_MIC, MIC_CLOSED,
+           NO_OWNER, PENDING, UNCERTAIN, SESSION, ROUTE, CONTROLS, CHANNEL, NO_SHARED,
+           NO_CONTROL, RECOVERY, USB_CLOSED, REPEATED_STOP, CASES };
+    for (unsigned path=0;path<CASES;++path) {
+        shared_usb_fixture();
+        if (path!=SUSPEND_FIRST && path!=UNPAIRED) dongle_playback_shared_pause();
+        local_accept=false;
+        accept(AVDTP_SI_SUSPEND,5);
+        if (path==SUSPEND_FIRST) dongle_playback_shared_pause();
+        if (path!=NO_SILENCE) playback_idle_poll(now+=1000);
+        assert(!starts && playback_peer_suspended && !media_tracker.streaming);
+        if (path!=UNPAIRED && path!=NO_SILENCE) assert(shared_pause.parked && shared_pause.peer_silent);
+        mic_requested=mic_prepare_open=true;
+        if (path!=STALE_MIC) ++usb_mic_generation;
+        switch(path) {
+            case MIC_CLOSED: mic_requested=mic_prepare_open=false; ++usb_mic_generation; break;
+            case NO_OWNER: audio_owned=false; break;
+            case PENDING: claim_pending=true; break;
+            case UNCERTAIN: controls_uncertain=true; break;
+            case SESSION: ++control_session; break;
+            case ROUTE: ++claim_revision; break;
+            case CONTROLS: ++controls_epoch; break;
+            case CHANNEL: ++endpoint.l2cap_media_cid; break;
+            case NO_SHARED: two_hosts=false; break;
+            case NO_CONTROL: control_ready=false; break;
+            case RECOVERY: mic_recovery_pending=true; break;
+            case USB_CLOSED: set_usb_streaming(false); break;
+            case REPEATED_STOP: accept(AVDTP_SI_SUSPEND,5); break;
+        }
+        local_accept=true;
+        playback_idle_poll(++now);
+        bool wake=path==PAUSE_FIRST || path==SUSPEND_FIRST;
+        assert(starts==wake && !suspends && !closes && !media_tracker.streaming);
+        if (wake) {
+            assert(playback_idle_phase==PLAYBACK_STARTING && !playback_peer_suspended);
+            accept(AVDTP_SI_START,5);
+            playback_accessory_signal((const int16_t[]){8,9},1,false);
+            playback_idle_poll(++now);
+            assert(media_tracker.streaming && starts==1 && !shared_pause.media_cid && !usb_pauses);
+        } else {
+            playback_idle_poll(now+=4000);
+            assert(!starts && !closes && !media_tracker.streaming);
+        }
+    }
+    // Local gain-swipe parking needs no peer silence witness.
+    shared_usb_fixture(); two_hosts=false; gain_swipe_enabled=true;
+    playback_idle_poll(now+=200); playback_idle_poll(now+=3000);
+    accept(AVDTP_SI_SUSPEND,5);
+    assert(shared_pause.for_gain && !playback_peer_suspended && !media_tracker.streaming);
+    ++usb_mic_generation; mic_requested=mic_prepare_open=true;
+    playback_idle_poll(++now);
+    assert(starts==1 && !shared_pause.media_cid);
+    accept(AVDTP_SI_START,5);
+    assert(media_tracker.streaming && !closes);
+}
+static void shared_pause_checks_controls_before_parking_and_resuming(void) {
+    shared_usb_fixture();dongle_playback_shared_pause();
+    ++controls_epoch;
+    playback_idle_poll(now+=1000);
+    assert(!suspends && !shared_pause.media_cid);
+    shared_usb_fixture();dongle_playback_shared_pause();
+    playback_idle_poll(now+=1000);
+    ++controls_epoch;controls_uncertain=true;two_hosts=false; // Truncated 0x2e before ACK.
+    accept(AVDTP_SI_SUSPEND,5);
+    playback_idle_poll(++now);
+    assert(!starts && shared_pause.media_cid && !media_tracker.streaming);
+    playback_accessory_signal((const int16_t[]){8,9},1,false);
+    playback_idle_poll(++now);
+    assert(!starts); // Unverified control even with fresh PCM.
+    now+=200;controls_uncertain=false;two_hosts=true;++controls_epoch;
+    playback_idle_poll(now);
+    assert(!starts && !closes); // Host list recovery alone is not Play.
+    playback_accessory_signal((const int16_t[]){8,9},1,false);
+    playback_idle_poll(++now);
+    assert(starts==1);
+}
+static void shared_pause_refusal_keeps_only_the_running_sender(void) {
+    uint8_t reject[8]={0,0,0,10,0,5,1,AVDTP_SI_SUSPEND};
+    for (unsigned path=0;path<8;++path) {
+        shared_usb_fixture();dongle_playback_shared_pause();
+        if (path==0) suspend_error=1;
+        playback_idle_poll(now+=1000);
+        assert(suspends==1);
+        if (path==2) ++endpoint.l2cap_media_cid;
+        if (path==3) endpoint.initiator_config_state=AVDTP_INITIATOR_W4_ANSWER;
+        if (path==4) endpoint.state=AVDTP_STREAM_ENDPOINT_OPENED;
+        if (path==5) endpoint.suspend_stream=1;
+        if (path==6) ++controls_epoch;
+        if (path==7) now+=PLAYBACK_TRANSITION_MS;
+        if (path) signaling_command_rejected(reject,sizeof reject);
+        if (path>1) {assert(closes==1);continue;}
+        playback_idle_poll(now+=10000);
+        assert(!closes && !starts && !usb_pauses && suspends==1 && !shared_pause.media_cid);
+        assert(playback_idle_phase==PLAYBACK_RUNNING && media_tracker.streaming && media_tracker.audio_timer.active);
+    }
+}
+static void shared_pause_matches_only_a_recent_unclaimed_peer_stop(void) {
+    for (unsigned path=0;path<7;++path) {
+        shared_usb_fixture();
+        local_accept=false;accept(AVDTP_SI_SUSPEND,5);
+        assert(playback_peer_suspended && dongle_playback_shared_pause_recent());
+        now+=path==1?150:30;
+        if (path==2) ++controls_epoch;
+        if (path==3) ++endpoint.l2cap_media_cid;
+        if (path==4) ++usb_mic_generation;
+        if (path==5) accept(AVDTP_SI_SUSPEND,5);
+        local_accept=true;
+        assert(dongle_playback_shared_pause_recent()==(path==0 || path==6));
+        if (path!=6) dongle_playback_shared_pause();
+        if (path==0) assert(!dongle_playback_shared_pause_recent());
+        now+=20;playback_accessory_signal((const int16_t[]){6,7},1,false);
+        playback_idle_poll(now);
+        assert(!starts); // Existing program tail.
+        playback_idle_poll(now+=1000);
+        assert(!starts);
+        playback_accessory_signal((const int16_t[]){8,9},1,false);
+        playback_idle_poll(++now);
+        assert(starts==(path==0) && !suspends && !closes);
+    }
+}
 static void passive_media_open_does_not_start_silent_pc(void) {
     fixture();
     reconnect_automatic=reconnect_auto_intent=is_usb_streaming=true;
@@ -1667,6 +2145,15 @@ int main(void) {
     retained_usb_needs_a_confirmed_boundary();
 #endif
     passive_media_open_does_not_start_silent_pc();
+    gain_swipe_parks_only_silent_owned_usb();
+    gain_swipe_resumes_quiet_pcm_after_automatic_claim();
+    shared_pause_needs_silence_and_preserves_resume();
+    shared_pause_expires_and_follows_the_original_route();
+    shared_pause_with_a_peer_suspend_needs_a_witnessed_gap();
+    shared_peer_pause_wakes_for_fresh_usb_capture_only();
+    shared_pause_checks_controls_before_parking_and_resuming();
+    shared_pause_refusal_keeps_only_the_running_sender();
+    shared_pause_matches_only_a_recent_unclaimed_peer_stop();
     automatic_return_requires_live_selected_usb_audio();
     fixture();
     atomic_store(&usb_signal_stamp, 100);

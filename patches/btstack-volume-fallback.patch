@@ -1,0 +1,52 @@
+--- a/src/classic/avrcp.h
++++ b/src/classic/avrcp.h
+@@ -753,4 +753,6 @@
+     uint32_t controller_volume_event_generation;
+     uint8_t  controller_volume_label;
++    uint8_t  controller_volume_fallback_label;
++    uint8_t  controller_volume_expired_label;
+     bool     controller_volume_active;
+     bool     controller_volume_interim;
+--- a/src/classic/avrcp_controller.c
++++ b/src/classic/avrcp_controller.c
+@@ -702,8 +702,11 @@
+     // transport header : transaction label | Packet_type | C/R | IPID (1 == invalid profile identifier)
+     connection->transaction_id = avrcp_controller_get_next_transaction_label(connection);
+-    // A burst of other commands can wrap the label back to the last
+-    // volume request. Its delayed INTERIM must not satisfy this one.
+-    if (event_id == AVRCP_NOTIFICATION_EVENT_VOLUME_CHANGED && connection->transaction_id == connection->controller_volume_label)
+-        connection->transaction_id = avrcp_controller_get_next_transaction_label(connection);
++    if (event_id == AVRCP_NOTIFICATION_EVENT_VOLUME_CHANGED){
++        // A timeout can restore the old subscription while the refresh reply is still in flight.
++        while (connection->transaction_id == connection->controller_volume_label ||
++               connection->transaction_id == connection->controller_volume_expired_label)
++            connection->transaction_id = avrcp_controller_get_next_transaction_label(connection);
++        connection->controller_volume_expired_label = 0;
++    }
+     command[pos++] = (connection->transaction_id << 4) | (AVRCP_SINGLE_PACKET << 2) | (AVRCP_COMMAND_FRAME << 1) | 0;
+     
+@@ -920,11 +923,15 @@
+     bool volume = event_id == AVRCP_NOTIFICATION_EVENT_VOLUME_CHANGED;
+     if (volume){
+-        if (size != 2 || !connection->controller_volume_active ||
+-            connection->controller_last_confirmed_transaction_id != connection->controller_volume_label) return;
++        // The target may keep its original subscription during a return refresh.
++        bool fallback = ctype == AVRCP_CTYPE_RESPONSE_CHANGED_STABLE &&
++            connection->controller_volume_fallback_label != 0 &&
++            connection->controller_last_confirmed_transaction_id == connection->controller_volume_fallback_label;
++        if (size != 2 || (!fallback && (!connection->controller_volume_active ||
++            connection->controller_last_confirmed_transaction_id != connection->controller_volume_label))) return;
+         if (ctype == AVRCP_CTYPE_RESPONSE_INTERIM){
+             if (connection->controller_volume_interim) return;
+             connection->controller_volume_interim = true;
+         } else if (ctype == AVRCP_CTYPE_RESPONSE_CHANGED_STABLE){
+-            if (!connection->controller_volume_interim) return;
++            if (!fallback && !connection->controller_volume_interim) return;
+             connection->controller_volume_active = false;
+             connection->controller_volume_interim = false;
+@@ -932,4 +939,5 @@
+             return;
+         }
++        connection->controller_volume_fallback_label = 0;
+         connection->controller_volume_event_generation = connection->controller_volume_generation;
+     }

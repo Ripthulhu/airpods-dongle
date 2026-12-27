@@ -1,17 +1,13 @@
 # Phone connections and audio ownership
 
-| Where the phone connects | What the Pico does |
-| --- | --- |
-| **AirPods directly** | The phone and dongle have separate links to the buds. [Audio ownership](#audio-ownership-and-takeover) controls when the Pico can send PC music. |
-| **AirPods Dongle** in the phone's Bluetooth settings | The Pico receives [Bluetooth music](#codec-and-buffering) and encodes it for its saved pair. [USB audio disappears](#usb-audio-presence-and-bluetooth-selection) while this connection selects the relay. |
+Pair the phone directly to the AirPods for [PC and phone handoff](#audio-ownership-and-takeover).
+The phone and Pico each have their own Bluetooth connection to the buds.
+A phone acting as a USB host can also use the Pico's [USB audio interfaces](#phone-calls-over-usb).
 
-See [pairing](#pairing-and-controls) to set up the relay. Pausing a player
-does not disconnect the phone's link to the dongle. Disconnect **AirPods
-Dongle** on the phone to return to USB.
-
-Bluetooth phone calls are disabled by default on the supported Pico 2 W build.
-USB calls and Bluetooth music remain available. The HFP/SCO description below
-documents an experimental implementation, not supported Bluetooth call audio.
+Standard and diagnostic builds no longer pair with phones or accept Bluetooth
+music, hands-free calls or RFCOMM controls from them. Updating the Pico leaves
+old phone bonds stored but inactive. See [legacy Bluetooth relay](#legacy-bluetooth-relay)
+for earlier builds.
 
 ## USB audio presence and Bluetooth selection
 
@@ -22,115 +18,55 @@ removes USB audio, even if a USB microphone was open. Ordinary music pause,
 media Suspend/Start, Game Mode adjustment, microphone recovery and standby
 ownership changes retain the connection and do not change the USB identity.
 
-| AirPods connection | Input selection | USB interfaces |
-| --- | --- | --- |
-| Absent | Any | HID/CDC only (`CAFE:4005`) |
-| Present | USB | Speaker, microphone, HID/CDC (`CAFE:4015`) |
-| Present | Bluetooth phone selected | HID/CDC only (`CAFE:4005`) |
-| Present | Already accepted USB microphone request | Audio retained; USB capture has priority over Bluetooth selection |
-
-The existing 250 ms detach interval coalesces rapid connection changes. Controls
-remain available after re-enumeration; clients must reopen their handles as with
-the existing Bluetooth mode switch. USB availability does not depend on active
-playback or owning the AirPods audio route, which avoids a circular dependency
-when starting music or requesting takeover. The host decides its output route
-when the audio device is removed or restored.
-
-An authenticated Bluetooth music connection selects the wireless input,
-even before codec negotiation or Play and while paused. The dongle briefly detaches USB and returns
-as `CAFE:4005` with CDC and HID only, so the host cannot select USB playback instead. Reconnect diagnostic handles after this change. The serial number and
-control protocol remain the same. Pairing, AVRCP alone, and an idle HFP connection
-do not select this mode.
-
-Once selected, media setup failure, profile teardown, pause and retry retain
-wireless mode for that phone connection. Only releasing the entire phone ACL
-connection (or replacing that phone) clears the selection and restores
-`CAFE:4015`, the S16, float32 and PCM32 speaker and unchanged microphone, if the
-AirPods are still connected. A session
-token prevents a later connection reusing the same address/handle from inheriting
-old mode state. Bluetooth voice capture/cleanup also hold wireless selection. An already
-accepted USB microphone request retains priority while the AirPods are connected;
-merely ringing is insufficient
-to remove a USB call's audio devices. Selecting Bluetooth while USB recording
-is active remains subject to that priority.
-
-This mode change addresses host routing, not Bluetooth radio delivery. The
-[0.1.39 audit](archive/AUDIT-0.1.39.md) documents the separate audio stalls and the narrow
-overflow-accounting correction. Pixel testing confirmed that 0.1.40 removed the
-USB sound card while CDC/HID remained usable, but its media-profile-only lifetime
-restored USB during a failed startup. That fallback was captured and is the
-regression addressed by 0.1.41. Pixel checks on 29 October confirmed control-only
-USB with no sound card, persistence after disabling Media audio while the phone
-ACL survived, and restoration after full Bluetooth disconnect. Media reconnection
-removed USB audio again. The idle-HFP-only reconnect test was inconclusive because
-media became enabled too; it is covered by the host regression, not that hardware test.
+With the AirPods connected, the Pico presents `CAFE:4015` with speakers,
+microphone, HID and CDC. The existing 250 ms detach interval coalesces rapid
+connection changes. Clients must reopen their handles after re-enumeration.
+The host chooses its audio route when the device is removed or restored.
 
 ## Pairing and controls
 
-Pair the AirPods first: put them in pairing mode, then hold BOOTSEL for at least
-one second but less than three seconds and release. To pair the phone, hold for
-three seconds and release, then select **AirPods Dongle** in the phone's Bluetooth
-settings within two minutes. The phone bond is saved separately from the two
-AirPods slots. Only the selected AirPods and saved phone are accepted outside
-that explicit pairing window. A new phone must complete encrypted, bonded access
-before its identity is retained.
-
-Pause playback and close microphone use before pairing a new phone. Firmware
-rejects a new pairing request while audio is active or changing state. Once
-opened, the window survives idle output transitions, but playback/microphone
-demand or the original two-minute deadline closes it. Saved phones can reconnect during playback.
-An already in-flight BTstack link-key notification can still write flash before
-the application's cancellation check; this does not guarantee uninterrupted
-audio when a host starts playback during bonding.
-
-AirPods stem media commands and absolute volume go to the phone during phone
-playback. USB media commands stay on the USB path. During ringing or an active
-phone call, a supported stem press answers or ends the call through HFP. A BLE
-settings interface is not implemented.
+Put the AirPods in pairing mode. On the powered Pico, hold BOOTSEL for at
+least one second and release before three seconds. Holding for three seconds
+or longer has no effect. Use the phone's Bluetooth settings to pair with the
+AirPods separately.
 
 The settings service accepts legacy Call Management (`0x24`) values `00 03 00 00`
 (double press to end a call) and `00 02 00 00` (single press to end). These do not
-establish a complementary mute assignment. They are independent of the HFP
-transport described below. Newer
-Apple versions contain independent end-call and mute fields; do not flatten a
-newer or unknown report into one of these legacy values. Complete modern writes
+establish a complementary mute assignment. Newer Apple versions contain
+independent end-call and mute fields. Preserve newer or unknown reports
+without converting them to legacy values. Complete modern writes
 and physical call behavior through this dongle remain unverified.
 
-Confirmed AirPods volume is mirrored to both hosts. The
-[USB volume relay](USB-CONTROL.md#stem-volume) remains under revision in 0.1.38.
-Both 0.1.34 and 0.1.36 failed Android volume listening: the latter partly followed
-the phone UI but retained an audible second gain step and possible divergence.
-Fresh Pixel and Windows checks remain required.
-A host volume request remains
-an intent until the AirPods confirm it; temporary AVRCP busy states retain the
-latest request. A controls-only connection or input switch does not replay a
+Confirmed AirPods gain updates follow the [active volume route](HOST-VOLUME.md).
+A USB volume request stays pending until the AirPods confirm it. If AVRCP
+is busy, the Pico retains the latest request. A controls-only connection or input switch does not replay a
 reported level as a new request. New AirPods connections start with unknown
 volume until fresh readback arrives. USB mute preserves volume and silences PCM.
 
 ## Audio ownership and takeover
 
-The dongle already advertises Apple's Bluetooth Device ID (`004C:0000:0000`).
-Version 0.1.38 adds the separate ownership exchange used by LibrePods; spoofing
-the Device ID alone did not implement switching. Two concurrent host connections
-are a protocol capability, not a claim that this candidate has passed a
-two-dongle listening test.
+The [reconnect policy](CONTROL-EXTENSIONS.md#reconnect-preference) determines
+when the Pico can connect. [Routing status](CONTROL-EXTENSIONS.md#explicit-routing-handover)
+shows which host owns playback. A Bluetooth connection alone establishes
+neither audio ownership nor permission to send media commands.
 
-With a saved AirPods pair, a single BOOTSEL press requests takeover. A double
-press still toggles Game Mode, and the existing long holds still open pairing.
-In 0.1.58, startup and periodic retries remain passive until a button or app Connect
-request. That peer-bound outgoing permission lasts ten seconds; it is consumed
-when takeover completes and is not renewed by proximity, playback, recording or a
-disconnect. Saved-headset incoming connections remain accepted, so an AirPods-initiated
-case return does not require an outgoing reconnect loop. First pairing discovery
-also requires the button/app action. An owned codec-profile reconfiguration can
-finish its existing bounded reconnect; changing an offline preference does not connect.
-Standby routing sends no automatic NearbyAudioScore/TIPI introductions. The explicit
-OWN/media/Hijackv2 button exchange is unchanged.
-The button claims the audio route; it does not send Play to a paused player.
-In 0.1.59, app Connect creates the same permission as the physical button.
-The [routing extension](CONTROL-EXTENSIONS.md#explicit-routing-handover) adds
-confirmed non-destructive release and intent-fenced acquisition for a host
-coordinator. It does not turn background playback into takeover permission.
+### Manual takeover
+
+With a saved pair, press BOOTSEL once or choose **Connect** to request
+takeover. A double press toggles Game Mode. See [pairing and controls](#pairing-and-controls)
+for longer holds.
+
+Manual leaves outgoing reconnects idle until an explicit request. Permission
+applies to the selected pair and expires after ten seconds or on takeover.
+Proximity, playback, recording and disconnects cannot renew it. The saved
+AirPods can initiate a connection themselves, including on case return.
+Discovery requires a button or app action. A codec change on an owned link can
+finish its bounded reconnect. Changing an offline preference leaves it offline.
+
+Standby sends no automatic NearbyAudioScore/TIPI introductions. The button
+requests the route without sending Play to a paused player. Use the
+[routing extension](CONTROL-EXTENSIONS.md#explicit-routing-handover) to
+release or acquire a pair without removing its saved bond.
 Already-playing input can resume once ownership and the stream are confirmed.
 The routing exchange uses Control Command `0x09`, property `0x06` (ownership),
 Audio Source `0x0E`, Connected Devices `0x2E`, and targeted routing messages
@@ -166,12 +102,15 @@ control session and request revision. Cancellation, a newer remote request or
 scope loss suspends it; a peer Suspend does not automatically retry the same
 intent. The multipoint preview also uses this bounded negotiation for a
 qualified automatic return.
+
+### Automatic return
+
 An authoritative foreign CALL source report cancels pending takeover work and
 blocks a new media takeover until a valid noncall report or session reset clears
 it. With Automatic enabled, the firmware opens A2DP signaling directly to the
 selected bonded pair in standby, then opens AACP. This exposes USB audio to
-Windows while the phone can retain media
-ownership. The initial USB playback Start requires both positive ownership
+Windows while the phone can retain media ownership. The initial USB
+playback Start requires both positive ownership
 and real PCM. A connected-device list alone cannot identify which host is playing.
 
 On a two-host link, Audio Source NONE can name the other host directly. An
@@ -185,8 +124,9 @@ above four PCM16 steps (or its float equivalent) after the idle report authorize
 the request once the phone has stayed idle for 350 ms. A second phone sound
 restarts the wait. Automatic return first asks for ownership and waits up to
 250 ms for confirmation before using the peer-directed handover sequence.
-A confirmed ownership reply skips those extra messages. A button press still
-requests immediate handover. Digital silence or dither cannot trigger it. A renewed phone
+A confirmed ownership grant cancels any unsent automatic MEDIA or HIJACK message,
+even if the 250 ms wait has elapsed. A button press still requests immediate
+handover. Digital silence or dither cannot trigger it. A renewed phone
 source, call, takeover, pair or session change cancels the pending return.
 A list naming only one foreign host can appear before the dongle is listed as an
 audio host. In that topology, accept idle only after observing media or a call
@@ -194,7 +134,8 @@ from that exact host during the same session, or after an explicit source read
 returns idle naming that host. A directed reply can precede its matching device
 list. The dongle holds it for up to 800 ms from the request and discards it on a
 newer source, takeover, invalid list or session change. An idle report naming
-the dongle cannot release another host's audio.
+the dongle or a different phone cannot release the current phone's audio.
+A qualifying idle notification supersedes a queued source read.
 
 Music or a call can be announced before the host list arrives. The list
 must identify that same active phone before a subsequent anonymous idle
@@ -231,6 +172,14 @@ busy advertisement. The dongle asks for ownership once. After 250 ms of
 continued idle evidence it can negotiate a single signaling-only Start. The
 attempt expires 800 ms after the ownership request. Media packets and timers
 require positive ownership; there is no peer-directed MEDIA or HIJACK fallback.
+
+The same idle check can run once when the AirPods reject a stereo Start
+after a local USB microphone has closed and its uplink has drained. Both
+four-second windows start over. A new USB capture, a phone call, an ownership
+denial or a takeover cancels the probe. An expired probe stays spent across
+a PC pause. Ordinary Start rejections and Bluetooth call repairs still wait
+for a source change or an explicit Connect.
+
 The `r` diagnostic includes the latest matched state, age, idle series length,
 the gap between the last two matched advertisements, and the age of the PC
 playback intent. Its `guard` bitmap reports eligible routing scope (1), fresh
@@ -250,6 +199,97 @@ Actual media-channel release still requires transport recovery.
 Unknown routing stays passive, including at startup; standalone automatic start
 therefore needs a valid local-owner/source or sole-local device report. Older
 models and cold standalone startup require hardware verification.
+
+A confirmed competing owner suspends the dongle's outgoing media while retaining
+the control connection. Manual requests Pause from the active music host. In
+Automatic the USB host can continue supplying program audio while the phone
+plays. A user pause stops the meaningful PCM required for automatic return.
+Volume, microphone acquisition and Game Mode's
+receiver-buffer writes also stay passive. A takeover invalidates stale gain:
+only a new host volume SET deferred during standby or a fresh native AVRCP
+readback can establish the next baseline. Active calls are not answered or ended
+as a side effect. Physical takeover is blocked while local capture is
+requested. Call handoff remains unverified.
+
+### Handoff diagnostics
+
+Manual `t` diagnostics include
+a bounded `[ROUTING]` state line. `remote` reports unknown (0), active (1),
+qualified idle (2), automatic return pending (3), consumed/canceled (4), or
+handoff awaiting a source report (5).
+`returns` counts admitted automatic requests in the current pair context.
+Bare CDC `r` returns a bounded `[ROUTE]` history independently of the long
+timing dump. The eight newest events are ordered oldest first. Entries contain
+uptime in milliseconds, kind and two small arguments. `d` gives host count
+and local membership, `x` an invalid list, `s` source type and address class
+(zero, local, listed peer, other or invalid numbered 0–4), `o` ownership,
+`e` session reset, `a` AVDTP stage/status (0 submission, 1 signaling
+result, 2 release, 3 pending-profile retirement, 4 retained open media channel,
+5 rejected Start/Suspend with its signal ID, 6 released media channel), and `c` AACP stage/status
+(0 channel submission, 1 current open result, 2 retired open result).
+`sub` records the sent standby subscription. `reads` counts source requests
+actually sent in this session, `read_age` is milliseconds since the last send
+and `reply` identifies its first source report by the same address class as
+`s` (255 until a response arrives).
+`top` values 0–3 denote unknown, local only, both and
+foreign only. No Bluetooth addresses are recorded.
+
+Three event types help diagnose a handoff. `k` records a pressed AVRCP
+operation and whether the PC held media controls. `m` records Stop (0),
+Start (1) or unexpected uplink (2). Its second argument is the mic owner
+for Start (1 USB, 2 legacy phone call), or USB capture demand for the other events.
+`y` records a yield after Start rejection, with flags for mic repair and
+USB capture demand.
+
+The `[HANDOFF]` row keeps the last key and its ownership, USB mic request,
+mic Start, unexpected uplink and yield times in milliseconds since boot.
+`[HID]` counts completed USB Play, Pause and toggle presses since boot.
+`toggle_pause` counts toggles that came from Pause. `last` is the latest
+completed nonzero usage in decimal and `last_us` is a wrapping 32-bit
+microsecond timestamp. These rows survive a Bluetooth reconnect. USB
+completion alone cannot tell which player acted on a command.
+
+The same command includes a `[STEM]` row. Counters reset when the AACP
+connection changes, so compare rows with the same `epoch`. `lease` shows
+whether a listener holds the shortcut lease. `mask` is the Pico's local
+state (0 unknown, 1 native, 2 triple press, 3 clearing, 4 reselecting).
+`changes` counts successful mask submissions. The AirPods can still route a
+press to another host. `rx` counts valid triple presses, `queued` counts
+those admitted to the USB queue and `ack` counts consumed entries. An ACK
+doesn't establish whether a setting changed. `last_ms` and `bud` give the
+last received press time and side (1 left, 2 right). `mode_rev` and
+`gate_rev` track incoming Hearing Aid and assistance reports independently
+of outbound writes.
+
+### Two-host playback
+
+When a directly connected phone takes over, the Pico can pause the USB
+player. Automatic USB Pause uses explicit Consumer Pause (`0xB1`),
+expires if delayed, and is canceled when ownership
+returns. Single-host stem Play/Pause uses `0xCD`. With two hosts, explicit
+Play and Pause use `0xB0` and `0xB1`. The queue discards presses after
+500 ms or a change of host, control authority or USB capture. Some players
+ignore explicit commands. Retrying with a toggle could resume a paused player.
+See the [re-audit](archive/AUDIT-0.1.42.md) for the reproduced failures and host limitation.
+
+Windows can keep USB audio open while a player sends silence. After a
+two-host Pause during stereo AAC-ELD playback, the Pico watches for a full
+second without program audio within a two-second window. Only then can it
+suspend the stream and wait for fresh samples. Silence alone does not arm
+this behavior. The normal USB reserve and Game Mode target stay unchanged.
+
+When the AirPods reject a local stereo Start during a handoff, the Pico
+can yield on the same open channel. This requires a matching paired
+device, current media and control sessions, an idle endpoint and no
+active mic uplink or call. A new source report or an explicit Connect
+can bring the PC back. A stray mic packet without a local Start triggers
+a Stop and drain. It does not schedule a stereo restart on a shared route.
+
+### Earlier handoff evidence
+
+Version 0.1.38 added the separate ownership exchange used by LibrePods.
+Advertising Apple's Bluetooth Device ID (`004C:0000:0000`) alone did not
+implement switching. A two-dongle listening test remains outstanding.
 
 The 0.1.69 Game Mode change separately releases PCM exclusion between bounded
 preparation chunks and rechecks encoder/source identity before continuing.
@@ -271,60 +311,108 @@ Subsequent manual setting/reconnect experiments use a new session and are exclud
 Actual interrupt-mask latency, acoustic latency, weak signal and live calls were
 not measured in this check. LibrePods and the phone dongle were unchanged.
 
-A confirmed competing owner suspends the dongle's outgoing media while retaining
-the control connection. Manual requests Pause from the active music host. In
-Automatic the USB host can continue supplying program audio while the phone
-plays. A user pause stops the meaningful PCM required for automatic return.
-Volume, microphone acquisition and Game Mode's
-receiver-buffer writes also stay passive. A takeover invalidates stale gain:
-only a new host volume SET deferred during standby or a fresh native AVRCP
-readback can establish the next baseline. Active calls are not answered or ended
-as a side effect. A standby dongle does not automatically claim ownership for an
-incoming Bluetooth call; existing preparation timeouts release an unusable voice
-link. Physical takeover is blocked while local capture is requested. Call handoff
-remains unverified. Manual `t` diagnostics include
-a bounded `[ROUTING]` state line. `remote` reports unknown (0), active (1),
-qualified idle (2), automatic return pending (3), consumed/canceled (4), or
-other-host takeover without a source report (5).
-`returns` counts admitted automatic requests in the current pair context.
-Bare CDC `r` returns a bounded `[ROUTE]` history independently of the long
-timing dump. The eight newest events are ordered oldest first. Entries contain
-uptime in milliseconds, kind and two small arguments. `d` gives host count
-and local membership, `x` an invalid list, `s` source type and address class
-(zero, local, listed peer, other or invalid numbered 0–4), `o` ownership,
-`e` session reset, `a` AVDTP stage/status (0 submission, 1 signaling
-result, 2 release, 3 pending-profile retirement, 4 retained open media channel,
-5 rejected Start/Suspend with its signal ID, 6 released media channel), and `c` AACP stage/status
-(0 channel submission, 1 current open result, 2 retired open result).
-`sub` records the sent standby subscription. `reads` counts source requests
-actually sent in this session, `read_age` is milliseconds since the last send
-and `reply` identifies its first source report by the same address class as
-`s` (255 until a response arrives).
-`top` values 0–3 denote unknown, local only, both and
-foreign only. No Bluetooth addresses are recorded.
+## Phone calls over USB
 
-In 0.1.43, phone takeover Pause takes priority over old queued media commands.
-Input stops immediately; media teardown waits for AVRCP operation completion
-or a two-second deadline. An unresolved command is canceled on its exact control
-channel, and fresh Start cannot race it. Automatic USB Pause uses explicit
-Consumer Pause (`0xB1`), expires if delayed, and is canceled when ownership
-returns. Intentional stem Play/Pause remains `0xCD`. Android's generic mapping
-may ignore explicit USB Pause; no toggle fallback risks resuming an already
-paused player. Command delivery does not prove the host application paused.
-See the [re-audit](archive/AUDIT-0.1.42.md) for the reproduced failures and host limitation.
+With the Pico connected to a phone's USB port, the phone sends call playback
+through the USB speaker interface and opens the USB microphone interface for
+uplink. This path needs no companion app. Closing capture performs the same
+microphone drain/playback repair as other USB recording sessions.
 
-LibrePods connects to the saved phone's encrypted, bonded RFCOMM service for
+The USB microphone remains 16-bit mono at 64 kHz, with its existing direct PCM
+delivery. Captured Pro 3 runs decoded about 132–136 units per second, each
+containing 480 mono samples, consistent with that presentation clock. The
+hardcoded AAC decoder ASC reports 48 kHz; this coding configuration alone does
+not establish the physical sample cadence or justify a USB rate conversion.
+Playback remains a separate 48 kHz clock.
+See [microphone cadence evidence](archive/2026-10-usb-audio.md#microphone-coexistence-investigation-0122-s16).
+
+The existing headphone/microphone terminals and HID interface satisfy
+[AOSP's USB headset classification](https://android.googlesource.com/platform/frameworks/base/+/master/services/usb/java/com/android/server/usb/descriptors/UsbDescriptorParser.java).
+Single-host stem commands retain Consumer Play/Pause (`0x0c:0x00cd`), which Android's
+[USB headset specification](https://source.android.com/docs/core/interaction/accessories/headset/usb-device)
+and [Telecom handler](https://android.googlesource.com/platform/packages/services/Telecomm/+/master/src/com/android/server/telecom/HeadsetMediaButton.java)
+use for answering/ending calls. The phone interprets the current call context;
+the Pico does not infer a USB telephone call merely because a microphone opens.
+
+Actual Pixel telephony routing, microphone speech quality, stem behavior during
+a call and return to music still require a physical USB call test. A media-only
+or Symfonium-exclusive playback test does not validate communication capture.
+Opening settings never takes audio; no PC/phone handoff commands are added.
+
+Automatic pause belongs to the app using the active input. It consumes fresh
+ear-state reports and resumes only the player it paused, while it still owns
+that pause. Disconnect, stale reports, another input or a manual playback change
+revokes that ownership. Stored device ear detection is a separate AirPods setting.
+
+## Legacy Bluetooth relay
+
+The remaining sections describe the retired phone-to-Pico relay and its
+test results. CMake defaults `AIRPODS_LEGACY_PHONE_RELAY` to `OFF`. The
+`ON` setting exists only for reproducing earlier builds.
+
+### Bluetooth input selection
+
+An authenticated Bluetooth music connection selects the wireless input,
+even before codec negotiation or Play and while paused. The dongle briefly detaches USB and returns
+as `CAFE:4005` with CDC and HID only, so the host cannot select USB playback instead. Reconnect diagnostic handles after this change. The serial number and
+control protocol remain the same. Pairing, AVRCP alone, and an idle HFP connection
+do not select this mode.
+
+Once selected, media setup failure, profile teardown, pause and retry retain
+wireless mode for that phone connection. Only releasing the entire phone ACL
+connection (or replacing that phone) clears the selection and restores
+`CAFE:4015`, the S16, float32 and PCM32 speaker and unchanged microphone, if the
+AirPods are still connected. A session
+token prevents a later connection reusing the same address/handle from inheriting
+old mode state. Bluetooth voice capture/cleanup also hold wireless selection. An already
+accepted USB microphone request retains priority while the AirPods are connected;
+merely ringing is insufficient
+to remove a USB call's audio devices. Selecting Bluetooth while USB recording
+is active remains subject to that priority.
+
+This mode change addresses host routing, not Bluetooth radio delivery. The
+[0.1.39 audit](archive/AUDIT-0.1.39.md) documents the separate audio stalls and the narrow
+overflow-accounting correction. Pixel testing confirmed that 0.1.40 removed the
+USB sound card while CDC/HID remained usable, but its media-profile-only lifetime
+restored USB during a failed startup. That fallback was captured and is the
+regression addressed by 0.1.41. Pixel checks on 29 October confirmed control-only
+USB with no sound card, persistence after disabling Media audio while the phone
+ACL survived, and restoration after full Bluetooth disconnect. Media reconnection
+removed USB audio again. The idle-HFP-only reconnect test was inconclusive because
+media became enabled too; it is covered by the host regression, not that hardware test.
+
+### Phone pairing and controls
+
+The legacy build used a three-second hold to open a two-minute phone
+pairing window. It saved the phone bond separately from the two AirPods
+slots after encrypted, bonded access. Outside the window, only the selected
+AirPods and the saved phone could connect.
+
+Legacy firmware rejects a new pairing request while audio is active or
+changing state. Once
+opened, the window survives idle output transitions, but playback/microphone
+demand or the original two-minute deadline closes it. Saved phones can reconnect during playback.
+An already in-flight BTstack link-key notification can still write flash before
+the application's cancellation check; this does not guarantee uninterrupted
+audio when a host starts playback during bonding.
+
+During relay playback the Pico sends stem media commands to the paired
+phone. A suspended relay can still receive Play. A stopped or displaced
+relay loses queued commands. While the route is changing, the Pico drops
+ambiguous presses so a phone gesture cannot operate a Windows player.
+During ringing or an active phone call, a supported stem press answers
+or ends the call through HFP when Bluetooth calls are enabled.
+
+The legacy relay offered LibrePods an encrypted, bonded RFCOMM service for
 device settings, hearing profiles, saved checks, audio profiles, performance
 readings and nearby finding. See [control extensions](CONTROL-EXTENSIONS.md) for
 the UUID and wire format. These controls do not need a PC, a phone vendor-ID
 override or an audio stream.
 
-## Phone calls over Bluetooth (disabled by default)
+### Phone calls over Bluetooth (disabled by default)
 
-The default build does not register HFP, advertise its service, connect to the
-phone's HFP service, or accept incoming SCO/eSCO links. This also rejects a phone
-attempting to reuse cached call-profile information. USB call routing and the
-Bluetooth music/AVRCP profiles are unchanged.
+Even with the legacy relay enabled, the Pico defaults to rejecting HFP and
+SCO/eSCO links, including requests using cached call-profile information.
 
 [Raspberry Pi issue 1461](https://github.com/raspberrypi/pico-sdk/issues/1461)
 documents a CYW43 firmware failure during SCO connection setup. On 30 October
@@ -336,13 +424,9 @@ matching the base `.0065` firmware reported in the issue's February 2026
 reproduction. This is closely matching evidence, not proof of the exact failed
 controller event: no packet capture of that setup attempt was available.
 
-For controlled firmware research only, configure CMake with
-`-DAIRPODS_ENABLE_BLUETOOTH_CALLS=ON`. CMake passes the numeric
-`AIRPODS_ENABLE_BLUETOOTH_CALLS` definition to the firmware sources; absent a
-definition, `phone_call.c` also defaults to disabled. Enabling this option can
-stall Bluetooth until reboot and does not make calls supported. Host tests run
-the production call module both with its default disabled policy and with an
-explicit opt-in for the existing HFP/CVSD tests.
+The historical call experiment requires both `AIRPODS_LEGACY_PHONE_RELAY`
+and `AIRPODS_ENABLE_BLUETOOTH_CALLS`. Enabling calls can stall Bluetooth
+until reboot.
 
 With that experimental option enabled, the Pico advertises an HFP Hands-Free service on RFCOMM channel 8; the companion
 control service keeps channel 7. The saved phone uses standard CVSD (8 kHz)
@@ -370,6 +454,8 @@ treated as valid PCM. The microphone's USB format remains unchanged.
 Call gains are local attenuation from mute to unity; they do not overwrite the
 AirPods' confirmed absolute volume. The microphone converter uses averaged
 queue occupancy for continuous clock correction bounded near ±1,000 ppm.
+The uplink converts from the measured 64 kHz presentation clock to CVSD's
+8 kHz. Its drift correction handles small clock differences.
 
 Wideband mSBC is not advertised. Its additional decoder/encoder state exceeded
 the linked codec-memory gate's required 64 KiB runtime reserve. A real-SDK
@@ -384,45 +470,7 @@ verify incoming and outgoing calls, audible speech in both directions, call
 answer/end, USB takeover, call end followed by music, and radio loss/reconnect.
 No end-to-end call latency has been measured.
 
-## Phone calls over USB
-
-With the Pico connected to a phone's USB port, the phone sends call playback
-through the USB speaker interface and opens the USB microphone interface for
-uplink. This path uses neither HFP nor SCO between phone and Pico; both
-companion apps can remain closed. Active USB playback or capture prevents the
-Bluetooth call bridge from acquiring audio. Closing capture performs the same
-microphone drain/playback repair as other USB recording sessions.
-
-The USB microphone remains 16-bit mono at 64 kHz, with its existing direct PCM
-delivery. Captured Pro 3 runs decoded about 132–136 units per second, each
-containing 480 mono samples, consistent with that presentation clock. The
-hardcoded AAC decoder ASC reports 48 kHz; this coding configuration alone does
-not establish the physical sample cadence or justify a USB rate conversion.
-The Bluetooth call uplink therefore converts from the measured 64 kHz
-presentation clock to CVSD's 8 kHz. Its drift correction handles small clock
-differences, not a 48/64 kHz mismatch. Playback remains a separate 48 kHz clock.
-See [microphone cadence evidence](archive/2026-10-usb-audio.md#microphone-coexistence-investigation-0122-s16).
-USB and Bluetooth consumers never share capture ownership.
-
-The existing headphone/microphone terminals and HID interface satisfy
-[AOSP's USB headset classification](https://android.googlesource.com/platform/frameworks/base/+/master/services/usb/java/com/android/server/usb/descriptors/UsbDescriptorParser.java).
-Stem commands retain Consumer Play/Pause (`0x0c:0x00cd`), which Android's
-[USB headset specification](https://source.android.com/docs/core/interaction/accessories/headset/usb-device)
-and [Telecom handler](https://android.googlesource.com/platform/packages/services/Telecomm/+/master/src/com/android/server/telecom/HeadsetMediaButton.java)
-use for answering/ending calls. The phone interprets the current call context;
-the Pico does not infer a USB telephone call merely because a microphone opens.
-
-Actual Pixel telephony routing, microphone speech quality, stem behavior during
-a call and return to music still require a physical USB call test. A media-only
-or Symfonium-exclusive playback test does not validate communication capture.
-Opening settings never takes audio; no PC/phone handoff commands are added.
-
-Automatic pause belongs to the app using the active input. It consumes fresh
-ear-state reports and resumes only the player it paused, while it still owns
-that pause. Disconnect, stale reports, another input or a manual playback change
-revokes that ownership. Stored device ear detection is a separate AirPods setting.
-
-## Codec and buffering
+### Codec and buffering
 
 - Input is 48 kHz stereo. Discovery prefers LHDC v5, then classic aptX, then SBC;
   a phone initiating configuration can choose an available codec. LHDC is limited
@@ -490,7 +538,7 @@ Small codec frames alone do not establish end-to-end delay: Android's batching,
 radio scheduling, resampling and AirPods rendering must also be measured. aptX
 to AAC-ELD is still a lossy transcode.
 
-## Memory and ownership
+### Memory and ownership
 
 Bluetooth, USB, playback encoding and PCM publication run on core 0. Core 1 owns
 phone LHDC/aptX/SBC decoding or USB microphone decoding; the two inputs are mutually
@@ -509,7 +557,7 @@ AVDTP discovery is filtered before the sink framework sees AirPods events.
 Two Classic links fill the controller connection pool; passive BLE scanning uses
 no connection slot. A connected BLE case would require a separate capacity review.
 
-## Validation and remaining checks
+### Validation and remaining checks
 
 Native sanitizer tests cover negotiation, framing, stale events, pairing-window
 ownership, startup gating, bounded queues, controls and decoder release. Eighteen
@@ -654,7 +702,7 @@ LHDC sources: [pinned AOSP framing and configuration](https://android.googlesour
 [decoder provenance and local fixes](../3rd-party/lhdcv5/README.dongle.md),
 [synthetic fixture provenance](../tests/lhdc/fixture.json).
 
-## Bluetooth recovery candidate 0.1.56
+### Bluetooth recovery candidate 0.1.56
 
 The later [0.1.57 offline investigation](archive/VALIDATION-0.1.57.md) reproduces a
 separate CYW43 driver fault: ring-full writes were discarded while reported as
@@ -672,7 +720,7 @@ returned the saved AirPods with AAC-ELD after reboot, but its physical case-retu
 result and relay listening acceptance remain pending. Earlier failed runs below
 remain historical evidence.
 
-## Bluetooth continuity candidate 0.1.42
+### Bluetooth continuity candidate 0.1.42
 
 The confirmed Bluetooth-only 0.1.41 run sounded good initially and then became
 silent. USB alternate 0 and control-only identity persisted throughout. Between
@@ -698,7 +746,7 @@ ownership loss and intentional Game Mode timing adjustments. No buffer-size,
 clock-speed, scanning or radio-role policy change is included. Submission remains
 distinct from actual radio delivery, and final listening validation is pending.
 
-## Earlier evidence
+### Earlier evidence
 
 Firmware 0.1.26 pairs with the Pixel 10 Pro XL and plays LHDC through the Pico,
 but its phone buffering can lose samples. Version 0.1.27's larger PCM reserve

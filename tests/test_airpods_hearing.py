@@ -261,6 +261,43 @@ class HearingWorkflowTests(unittest.TestCase):
             self.assertFalse(fake.requests)
             self.assertEqual(fake.entered, fake.exited)
 
+    def test_stem_guard_is_in_the_same_workflow_and_rejects_a_stale_press(self):
+        with fixture() as (fake, client):
+            def expired():
+                self.assertEqual(fake.entered, fake.exited + 1)
+                raise RuntimeError('Press expired')
+            with self.assertRaisesRegex(RuntimeError, 'Press expired'):
+                client.set('hearing-aid', None, stem_guard=expired)
+            self.assertFalse(fake.requests)
+            self.assertFalse(fake.writes)
+            client.set('hearing-aid', None, stem_guard=lambda: None)
+            self.assertTrue(client.get('hearing-aid'))
+            client.set('hearing-aid', None, stem_guard=lambda: None)
+            self.assertFalse(client.get('hearing-aid'))
+
+    def test_stem_waits_for_both_live_revisions_without_blocking_lease(self):
+        with fixture() as (fake, client):
+            fake.reports.update(records(ha=True))
+            fake.confirm_reports = False
+            def press():
+                client.set('hearing-aid', None, stem_guard=lambda: None)
+            with self.assertRaises(hearing.HearingReportsPending):
+                press()
+            self.assertLess(fake.now, 1.5)
+            with self.assertRaises(hearing.HearingReportsPending):
+                press()  # stale cache from earlier firmware
+            fake.reports[2] = (0, 22, records()[2][2])
+            with self.assertRaises(hearing.HearingReportsPending):
+                press()  # only one fresh report
+            fake.reports[3] = None
+            with self.assertRaises(hearing.HearingReportsPending):
+                press()  # invalidated cache from newer firmware
+            self.assertEqual([0x33, 0x2c], [p[6] for p in fake.requests])
+            fake.reports[3] = (0, 23, records()[3][2])
+            fake.confirm_reports = True
+            press()
+            self.assertTrue(client.get('hearing-aid'))
+
     def test_clinical_mode_enable_preserves_fitting_and_full_disable_keeps_enrollment(self):
         with fixture() as (fake, client):
             original = fake.profiles[hearing.FITTING]

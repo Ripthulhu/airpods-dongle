@@ -42,10 +42,13 @@ command. The serial identifies the Pico, not the AirPods or a COM port:
 python tools/airpods.py --serial YOUR_PICO_USB_SERIAL get mode
 ```
 
-Close NTPods and other HID control clients before using control commands. USB
-clients share one transaction channel; a busy result is an error, not permission
-to cancel another client's work or retry a write. Serial diagnostics can remain
-open during ordinary HID commands. Firmware installation needs the serial port.
+For [saved triple-press assignments](#triple-press-shortcuts) or a
+[motion snapshot](#check-head-tracking) during tracking, leave
+NTPods running. Close other HID control apps before direct USB changes. USB
+clients share one transaction channel. If busy, wait for the other action to
+finish. Never cancel another client's work or repeat an uncertain write.
+Serial diagnostics can remain open during ordinary HID commands.
+Firmware installation needs the serial port.
 
 ## Commands
 
@@ -53,6 +56,7 @@ open during ordinary HID commands. Firmware installation needs the serial port.
 |---|---|
 | `help [COMMAND_OR_SETTING]` | Commands, examples and accepted values; never opens hardware |
 | `status` | Connection, settings readiness, output codec and cached batteries |
+| [`stems`](#triple-press-shortcuts) | Read or save left and right triple presses in NTPods. Use `--run` for direct USB control without NTPods. |
 | `battery [--json]` | Current-session AACP percentages, raw charging states, report ages and revisions |
 | `charge-to-full` | Request four hours of full charging on AirPods Pro 3 running 9B47 |
 | `hearing-backup FILE.bin [--compare]` | Save or compare an enrolled Pro 3 hearing profile (9B47) without changing the buds |
@@ -68,7 +72,7 @@ open during ordinary HID commands. Firmware installation needs the serial port.
 | `update-firmware --verify-build BUILD` | Read both earbuds' active builds through a fresh updater session |
 | `update-firmware --case-only --install` | Install the matching case firmware separately |
 | `update-firmware --case-only --verify-build BUILD` | Check the case's active build without offering firmware |
-| `pair [airpods\|phone]` | Start new AirPods pairing (default), or open phone pairing for 120 seconds |
+| `pair [airpods]` | Start pairing new AirPods |
 | `connect` | Explicitly connect to the saved AirPods and request audio ownership |
 | `disconnect` | Release the AirPods and hold automatic reconnect off, keeping pairing |
 | `restart-audio` | Restart the owned AAC-ELD output once and wait for a fresh audio packet |
@@ -91,7 +95,7 @@ AACP snapshot. The existing `status` command still works with older firmware
 and reports the dongle's ordinary cached battery view.
 
 Use `restart-audio` if AAC-ELD playback keeps glitching while the dongle still
-owns audio. Leave the USB player or Bluetooth relay playing and close the
+owns audio. Leave the USB player running and close the
 microphone. The command waits for the dongle to send a new music packet after
 one Suspend/Start on the same connection. If the first reply goes missing,
 the CLI checks the original request on that connection. It keeps the Game Mode
@@ -182,6 +186,24 @@ changed settings and 1 for an invalid file, different pair or failed read.
 
 ## Motion and receiver diagnostics
 
+### Check head tracking
+
+Run `python tools/airpods.py motion-status` twice while tracking is active.
+The command reads [feature 30](USB-CONTROL.md#motion-status) without starting
+or renewing tracking. Compare snapshots from the same control session.
+
+| What you see | What it means |
+| --- | --- |
+| `service`, `stage` and `applied_hz` are zero | No active sensor. This is expected after a stop or while waiting for discovery. Check the mic is idle and the PC owns playback. |
+| `accepted` and `withheld_no_role` rise together | Samples arrive while the Pico waits for the buds to identify the primary. |
+| `published` rises | The Pico queued poses for USB. Count received poses at the host to check delivery. |
+| `generation` changes | Start a new comparison. The previous pose may belong to a different source. |
+
+`applied_hz` is the current request. The raw `advertised` byte has unverified
+units and reads null when unavailable. Neither value measures delivery.
+
+### Read stored results
+
 Use `saved-diagnostics` to read the last stored per-ear results with both
 buds connected. A missing result stays unknown. The command shows component
 flags on Pro 2 or on Pro 3 running 9B47, or raw ANC scores on AirPods 4 ANC.
@@ -193,11 +215,19 @@ diagnostic asset without writing a file or acknowledging completion. On
 history. Unknown layouts are counted separately. No offer or no matching
 event tells you nothing about whether playback was clean.
 
-`python tools/airpods.py motion-status` reports a single snapshot. Compare two
-snapshots during the same connection. If `accepted` and `withheld_no_role`
-rise together, motion is arriving while the dongle waits for a primary bud.
-`published` counts USB mailbox updates. Measure the actual pose rate at the
-host. `advertised` is the raw sensor configuration byte, or null if unknown.
+For the 451-byte Pro 3 audio record on 9B47, compare the start, end and
+change count for volume mode, volume level and hardware level separately.
+These are raw earbud fields. A change does not establish that the Windows
+slider moved. The report also separates A2DP and eSCO G/B counters and
+breaks down primary-bud swap requests by signal quality, channel hopping,
+retransmissions and cooldown expiry. The seven cooldown bins count blocked
+requests. The signed improvement fields preserve negative values.
+These session totals cannot timestamp an interruption or establish a
+packet loss rate. The legacy `silent_packets` and `loud_packets` fields
+count audio blocks that meet the low and high signal thresholds. Firmware
+can round down or reset either counter.
+
+### Save a receiver report
 
 Pause audio and microphone use on both hosts before running
 `python tools/airpods.py collect-mtic receiver.bin`. It waits up to 15 seconds
@@ -324,6 +354,52 @@ The case must report that build as active. A staged version or
 matching earbuds alone cannot confirm the case update.
 [USB update contract](USB-CONTROL.md#airpods-update-transport)
 
+## Triple-press shortcuts
+
+On Pro 2 and Pro 3 each stem can use `previous`, `hearing-aid` or
+`conversation-awareness`. Both sides can have the same action. Hearing Aid
+requires an existing fitting. Enabling it selects Transparency and keeps
+your saved fitting. These assignments leave other gestures and handoff settings alone.
+
+### Save in NTPods on Windows
+
+Use the matching NTPods **dongle-only** preview with the correct pair selected. With no
+options, `stems` prints the saved choices. Changing one side preserves the
+other. These commands use the running NTPods app and its per-pair settings.
+
+```sh
+python tools/airpods.py stems
+python tools/airpods.py stems --left hearing-aid --right conversation-awareness
+python tools/airpods.py stems --left previous
+python tools/airpods.py stems --left previous --right previous
+```
+
+Previous Track on both sides restores the native controls. With one side on
+Previous Track, the dongle sends a USB media key for that side. The other
+side runs its assigned action. A saved preference confirms the assignment.
+The AirPods still need to report the required settings for it to work.
+
+### Run directly on Linux or Windows
+
+Close NTPods first. Start with the PC controlling playback and the mic
+idle. Choose at least one shortcut. An omitted side uses Previous Track.
+
+```sh
+python tools/airpods.py stems --run --left hearing-aid --right conversation-awareness
+```
+
+Leave this command running. It suspends shortcuts during a phone takeover
+and resumes on a confirmed PC return in the same session. Press Ctrl+C to
+stop. If the connection is replaced, start the command again. This mode
+leaves saved NTPods preferences unchanged. If the process exits unexpectedly,
+the dongle requests native controls after three seconds.
+
+If the current setting is unknown, the listener skips that press. The
+other stem can still use its own shortcut. If Hearing Aid changes without
+a reply, the listener waits for new reports before accepting another
+Hearing Aid toggle. It does not repeat the write.
+If the warning persists, reconnect the AirPods and restart the listener.
+
 ## Settings readback
 
 Scalar `get` and `settings` read the device-reported cache; they do not force a new Apple
@@ -340,11 +416,11 @@ stream became idle; connecting the AirPods cannot start playback. The host/playe
 must support dedicated Play/Pause commands, and generic USB cannot identify every
 manual media action, so resumption is best effort.
 
-`conversation-awareness on` enables speech detection and the dongle's smooth
-music attenuation/restoration on USB and relay input. It does not change host or
-AirPods volume settings. Known dongle call/microphone paths suspend automatic
-behavior. Generic USB does not identify a host call using the host's own
-microphone; its audio can receive the same processing as music.
+`conversation-awareness on` enables speech detection. The dongle lowers USB
+music during speech and restores it afterward without moving the host or AirPods
+volume settings. Opening the dongle microphone suspends this behavior. If a
+call uses the host's own microphone, USB audio can receive the same processing
+as music.
 See the [0.1.66 release notes](releases/0.1.66.md) for validation limits and
 the fix for initial wear reports arriving before connection setup finishes.
 
@@ -367,16 +443,9 @@ clears their saved bond and starts discovery. Use it only to replace or redo
 pairing. A successful response says pairing **started**, not that the AirPods
 have already paired. Use `status` to check the eventual connection.
 
-To pair a phone to the dongle's Bluetooth relay, stop playback and microphone
-use, disconnect any existing phone relay connection, then run:
-
-```powershell
-python tools/airpods.py pair phone
-```
-
-This opens a 120-second phone pairing window. Select **AirPods Dongle** in the
-phone's Bluetooth settings. It does not clear the saved AirPods bond or promise
-that phone pairing has completed. `--replace` does not apply to phone pairing.
+For phone handoff, pair
+the phone directly to the AirPods. Standard and diagnostic builds do not
+support `pair phone`. Existing phone bonds stay stored but inactive.
 
 `disconnect` releases the AirPods without erasing pairing. Automatic reconnect
 remains held off until an explicit `connect`, a dongle button press or reboot.
@@ -495,6 +564,27 @@ documented in LibrePods); firmware and CLI up to 0.1.66 had both reversed, which
 opposite action whenever both ears were set the same. Tone/case volume refers to notification
 sounds, not music volume. No raw ATT packets or hearing-threshold edits are exposed.
 
+### Hearing Aid gain swipes
+
+`gain-swipe` controls stem swipes for Hearing Aid gain. To enable or disable
+them, use `python tools/airpods.py set gain-swipe on` or replace `on` with
+`off`. The dongle must have received a valid On or Off value first.
+
+Use Transparency with Hearing Aid on and both players paused. During
+media playback a swipe adjusts media volume. If Windows keeps USB audio
+open, the current firmware waits for at least three seconds of digital
+silence before suspending Bluetooth playback. A live microphone or a
+background sound can keep playback active.
+
+The AirPods sometimes apply this setting without reporting a change. Each
+explicit command sends the value once, even if the cached value already
+matches. This lets you reverse a previous request while the cache is stale.
+The CLI checks once after sending. A fresh match confirms the change. If
+there is no new report, the CLI prints `sent, no fresh AirPods report` and
+exits successfully. A fresh conflicting report or a lost connection after
+the send gives exit code 3. `get gain-swipe` shows the last device report
+and its age.
+
 ### Hearing adjustments
 
 `help SETTING` lists every accepted range. Both `hearing-` and `transparency-`
@@ -537,7 +627,8 @@ newer settings. Reading settings never connects, starts audio or runs a hearing 
 
 ## Confirmation and exit codes
 
-A successful USB transmission alone does not confirm a device change. For `set`, the CLI
+A successful USB transmission alone does not confirm a device change. For
+ordinary `set` commands other than [gain swipes](#hearing-aid-gain-swipes), the CLI
 waits for the requested value with a different report revision in the same
 connection generation. A reconnect invalidates the operation. If the cache
 already reports the requested value, the CLI prints its age and sends no setting
@@ -545,7 +636,7 @@ write; that is distinct from a newly confirmed change.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Read/help succeeded, change confirmed, already reported, or pairing/legacy connection request accepted as described in its output |
+| `0` | Read/help succeeded, change confirmed, already reported, gain swipe sent, or pairing/legacy connection request accepted as described in its output |
 | `1` | Connection/protocol failure, unknown requested reading, or rejected operation |
 | `2` | Invalid command or value |
 | `3` | Unconfirmed or partial write, unverified firmware version, or hearing backup comparison found differences |

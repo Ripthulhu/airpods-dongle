@@ -201,12 +201,25 @@ def audiogram_curves(fitting):
     return struct.pack('<8f', *normalized) * 4
 
 
+def _mode_slots(packets):
+    return {2 if p[6] == 0x2c else 3 if p[6] == 0x33 else 4
+            for p in packets if p[4] == 0x53 or (p[4] == 9 and p[6] in (0x2c, 0x33))}
+
+
+class HearingReportsPending(Unconfirmed):
+    """A shortcut needs new mode reports before another toggle is safe."""
+
+
 class HearingSettings:
     def __init__(self, device, generation=None):
         self.att = AttSettings(device, generation)
+        self._stem_revisions = {}
 
-    def _records(self):
+    def _records(self, *, stem=False):
         records = [self.att.cached(slot) for slot in (2, 3, 4)]
+        if stem and any(not record or record[1] == self._stem_revisions.get(slot)
+                        for slot, record in enumerate(records, 2)):
+            raise HearingReportsPending('Waiting for current Hearing Aid reports. Reconnect if the setting stays unavailable.')
         if any(record is None for record in records):
             raise RuntimeError('Hearing modes have not been reported on this connection')
         modes(records)
@@ -294,7 +307,9 @@ class HearingSettings:
                 current[2][2] not in (baseline[2][2], requested_pme)):
             raise RuntimeError('Hearing modes changed during the edit')
 
-    def set(self, name, value):
+    def set(self, name, value, *, stem_guard=None):
+        if stem_guard is not None and (name != 'hearing-aid' or value is not None):
+            raise ValueError('A stem toggle can only request Hearing Aid from its live state')
         attempted = False
         try:
             with self.att.workflow():
@@ -311,8 +326,13 @@ class HearingSettings:
                     self._confirm_cached(7, before, bytes(requested))
                     return True
                 self._model()
-                records = self._records()
+                records = self._records(stem=stem_guard is not None)
                 if name in ('hearing-aid', 'media-assist'):
+                    if stem_guard is not None:
+                        hearing, gate, _, _ = modes(records)
+                        if hearing and not gate:
+                            raise RuntimeError('Hearing Aid state is uncertain. Check the current settings first.')
+                        value = not hearing
                     packets, desired = mode_plan(records, name, value)
                     if not packets:
                         return False
@@ -326,10 +346,16 @@ class HearingSettings:
                             raise RuntimeError('Turn Custom Transparency off first')
                     if [record[1:] for record in self._records()] != [record[1:] for record in records]:
                         raise RuntimeError('Hearing modes changed before the write')
+                    if stem_guard is not None:
+                        # Recheck the press after the reads. Finish the normal mode plan
+                        # and confirmation together once its first write is submitted.
+                        stem_guard()
+                        # Older firmware can keep pre-write reports after a silent change.
+                        self._stem_revisions = {slot: records[slot - 2][1] for slot in _mode_slots(packets)}
                     for packet in packets:
                         self.att.request(packet)
                         attempted = True
-                    self._confirm_modes(records, desired, packets, name)
+                    self._confirm_modes(records, desired, packets, name, stem=stem_guard is not None)
                     if fitting is not None and self._profile(True)[1] != fitting:
                         raise Unconfirmed('Hearing fitting changed during the mode edit')
                     return True
@@ -412,12 +438,15 @@ class HearingSettings:
             time.sleep(.1)
         raise Unconfirmed('No fresh matching device report; read settings before retrying')
 
-    def _confirm_modes(self, before, expected, packets, name):
-        changed_slots = {2 if p[4] == 9 and p[6] == 0x2c else 3 if p[4] == 9 and p[6] == 0x33 else 4
-                         for p in packets if not (p[4] == 9 and p[6] == 0x0d)}
-        deadline = time.monotonic() + 8
+    def _confirm_modes(self, before, expected, packets, name, *, stem=False):
+        changed_slots = _mode_slots(packets)
+        # A silent write must not run down the three-second shortcut lease.
+        deadline = time.monotonic() + (1 if stem else 8)
         while time.monotonic() < deadline:
-            current = self._records()
+            current = [self.att.cached(slot) for slot in (2, 3, 4)]
+            if any(record is None for record in current):
+                time.sleep(.1)
+                continue
             if modes(current) == expected and all(current[slot - 2][1] != before[slot - 2][1] for slot in changed_slots):
                 previous, reported = before[2][2], current[2][2]
                 inactive_ha_curves = name == 'hearing-aid' and not expected[2] and not expected[3] and (
@@ -427,6 +456,8 @@ class HearingSettings:
                     return
                 raise Unconfirmed('Unrelated hearing configuration changed')
             time.sleep(.1)
+        if stem:
+            raise HearingReportsPending('Hearing Aid change unconfirmed. Waiting for fresh device reports.')
         raise Unconfirmed('Hearing mode did not receive fresh matching reports; read before retrying')
 
 

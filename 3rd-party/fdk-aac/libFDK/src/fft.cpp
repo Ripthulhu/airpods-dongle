@@ -1724,27 +1724,36 @@ static inline void fft12(FIXP_DBL *pInput) {
 }
 #endif /* #ifndef FUNCTION_fft12 */
 
+// Both 480-sample ELD paths use fft240. Keep the other lengths in flash
+// so that the stereo encoder, mono decoder and USB service fit in SRAM.
+#if defined(__arm__) && defined(FDK_AIRPODS_PROFILE)
+#define FDK_OTHER_FFT __attribute__((section(".text.fdk_alt_fft")))
+#else
+#define FDK_OTHER_FFT
+#endif
+
 #ifndef FUNCTION_fft20
+FDK_OTHER_FFT
 static inline void fft20(FIXP_DBL *pInput) {
   fftN2(FIXP_DBL, pInput, 20, 4, 5, fft_4, fft5, RotVectorReal20,
         RotVectorImag20);
 }
 #endif /* FUNCTION_fft20 */
 
+FDK_OTHER_FFT
 static inline void fft24(FIXP_DBL *pInput) {
   fftN2(FIXP_DBL, pInput, 24, 2, 12, fft2, fft12, RotVectorReal24,
         RotVectorImag24); /* 16,73 */
 }
 
+FDK_OTHER_FFT
 static inline void fft48(FIXP_DBL *pInput) {
   fftN2(FIXP_DBL, pInput, 48, 4, 12, fft_4, fft12, RotVectorReal48,
         RotVectorImag48); /* 16,32 */
 }
 
 #ifndef FUNCTION_fft60
-#if defined(__arm__) && defined(FDK_AIRPODS_PROFILE)
-__attribute__((section(".text.fdk_fft60")))
-#endif
+FDK_OTHER_FFT
 static inline void fft60(FIXP_DBL *pInput) {
   fftN2(FIXP_DBL, pInput, 60, 4, 15, fft_4, fft15, RotVectorReal60,
         RotVectorImag60); /* 15,51 */
@@ -1752,6 +1761,7 @@ static inline void fft60(FIXP_DBL *pInput) {
 #endif /* FUNCTION_fft60 */
 
 #ifndef FUNCTION_fft80
+FDK_OTHER_FFT
 static inline void fft80(FIXP_DBL *pInput) {
   fftN2(FIXP_DBL, pInput, 80, 5, 16, fft5, fft_16, RotVectorReal80,
         RotVectorImag80); /*  */
@@ -1759,6 +1769,7 @@ static inline void fft80(FIXP_DBL *pInput) {
 #endif
 
 #ifndef FUNCTION_fft96
+FDK_OTHER_FFT
 static inline void fft96(FIXP_DBL *pInput) {
   fftN2(FIXP_DBL, pInput, 96, 3, 32, fft3, fft_32, RotVectorReal96,
         RotVectorImag96); /* 15,47 */
@@ -1766,6 +1777,7 @@ static inline void fft96(FIXP_DBL *pInput) {
 #endif /* FUNCTION_fft96*/
 
 #ifndef FUNCTION_fft120
+FDK_OTHER_FFT
 static inline void fft120(FIXP_DBL *pInput) {
   fftN2(FIXP_DBL, pInput, 120, 8, 15, fft_8, fft15, RotVectorReal120,
         RotVectorImag120);
@@ -1773,6 +1785,7 @@ static inline void fft120(FIXP_DBL *pInput) {
 #endif /* FUNCTION_fft120 */
 
 #ifndef FUNCTION_fft192
+FDK_OTHER_FFT
 static inline void fft192(FIXP_DBL *pInput) {
   fftN2(FIXP_DBL, pInput, 192, 16, 12, fft_16, fft12, RotVectorReal192,
         RotVectorImag192); /* 15,50 */
@@ -1787,6 +1800,7 @@ static inline void fft240(FIXP_DBL *pInput) {
 #endif
 
 #ifndef FUNCTION_fft384
+FDK_OTHER_FFT
 static inline void fft384(FIXP_DBL *pInput) {
   fftN2(FIXP_DBL, pInput, 384, 12, 32, fft12, fft_32, RotVectorReal384,
         RotVectorImag384); /* 16.02 */
@@ -1794,6 +1808,7 @@ static inline void fft384(FIXP_DBL *pInput) {
 #endif /* FUNCTION_fft384 */
 
 #ifndef FUNCTION_fft480
+FDK_OTHER_FFT
 static inline void fft480(FIXP_DBL *pInput) {
   fftN2(FIXP_DBL, pInput, 480, 32, 15, fft_32, fft15, RotVectorReal480,
         RotVectorImag480); /* 15.84 */

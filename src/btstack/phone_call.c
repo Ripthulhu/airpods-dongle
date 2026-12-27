@@ -268,6 +268,8 @@ static void hfp_packet(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
             break;
         default: break;
     }
+    // A ring and its cancellation can both arrive before the next AACP poll.
+    if (phone_call_active()) aacp_media_controls_release();
 }
 
 bool phone_call_media_control(uint8_t operation) {

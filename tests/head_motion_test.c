@@ -5,10 +5,17 @@
 #include "../src/btstack/head_motion.h"
 #include "../src/tinyusb/motion_usb.h"
 #include "head_motion_announcement.inc"
+#include "heart_rate_announcement.inc"
 
 static uint32_t now, writes, reports;
 static uint32_t readiness_checks, absolute_time_reads, parser_clock, publish_during_send;
 static bool hid_ready, hid_accepts, tx_ready;
+static bool audio_available = true, owned = true;
+static uint32_t capture;
+bool aacp_audio_owned(void) { return owned; }
+bool usb_audio_available(void) { return audio_available; }
+bool usb_mic_requested(void) { return capture & 1u; }
+uint32_t usb_mic_request_generation(void) { return capture; }
 static uint8_t sent[32], output[USB_MOTION_SIZE];
 static uint16_t sent_size;
 
@@ -143,6 +150,92 @@ static void test_packed_motion_validation(void) {
     assert(reports == 1 && output[14] == 4 && !output[1]);
 }
 
+static void test_log_five_pair(void) {
+    uint8_t packet[160];
+    setup(sizeof(motion_announcement));
+    size_t n = make_report(packet, 5, 16, 2) - 2;
+    memcpy(packet + n, packet + 16, 60);
+    packet[n + 5] = 3;
+    packet[n + 60] = 0x48; // Shared 9B47 trailer can look like a protobuf field.
+    packet[n + 61] = 1;
+    packet[10] += 60;
+    const uint8_t invalid[][2] = {
+        {15, 7}, {21, 0}, {n + 2, 17}, {n + 3, 1}, {n + 4, 2},
+        {n + 5, 1}, {n + 5, 2}, {n + 12, 0x80},
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        uint8_t *p = packet + invalid[i][0], saved = *p;
+        *p = invalid[i][1];
+        head_motion_receive(packet, n + 62, now);
+        usb_motion_task();
+        assert(!reports);
+        *p = saved;
+    }
+    head_motion_receive(packet, n + 3, now);
+    head_motion_receive(packet + n + 3, 59, now);
+    usb_motion_task();
+    assert(reports == 1 && output[14] == 3 && !output[1]);
+}
+
+static void test_service_retirement(void) {
+    uint8_t packet[sizeof(motion_announcement) + 4];
+    setup(sizeof(motion_announcement));
+    size_t n = make_report(packet, 3, 16, 1);
+    head_motion_receive(packet, n, now);
+    uint32_t generation = head_motion_status().generation;
+    uint8_t change[] = {4,0,4,0,0x17,0,0,0,0x10,0,10,0,8,1,16,3,0x32,2,8,16,0x30,1};
+    head_motion_receive(change, sizeof(change), now); // Mixed wire types invalidate the batch.
+    change[10] = 8;
+    change[19] = 17;
+    head_motion_receive(change, 20, now);
+    change[19] = 16;
+    change[15] = 7;
+    head_motion_receive(change, 20, now);
+    assert(head_motion_status().generation == generation && head_motion_status().rate_hz == 50);
+    change[15] = 1;
+    head_motion_receive(change, 20, now);
+    usb_motion_task();
+    assert(!reports && !head_motion_status().service && !head_motion_status().rate_hz);
+    assert(head_motion_status().generation != generation && head_motion_status().primary == 1);
+    head_motion_poll(++now, 100, send);
+    assert(writes == 4 && sent[14] == 0x22); // Discover, never send a stop to the retired ID.
+    head_motion_receive(motion_announcement, sizeof(motion_announcement), now);
+    head_motion_poll(++now, 100, send);
+    head_motion_poll(++now, 100, send);
+    feature(16, 1, 20000);
+
+    // A replacement and a withdrawal can arrive in one catalog.
+    memcpy(packet, motion_announcement, sizeof(motion_announcement));
+    packet[20] = 17;
+    packet[10] = (uint8_t)(sizeof(packet) - 12);
+    packet[11] = (sizeof(packet) - 12) >> 8;
+    memcpy(packet + sizeof(motion_announcement), change + 16, 4);
+    head_motion_receive(packet, sizeof(packet), now);
+    head_motion_poll(++now, 100, send);
+    feature(17, 4, 1);
+    head_motion_poll(++now, 100, send);
+    feature(17, 1, 20000);
+    usb_motion_reset();
+    head_motion_poll(++now, 100, send);
+    feature(17, 4, 10);
+    change[19] = 17;
+    change[15] = 3;
+    head_motion_receive(change, 20, now);
+    uint32_t before = writes;
+    head_motion_poll(++now, 100, send);
+    assert(writes == before && !head_motion_status().service);
+
+    // A replacement arriving during shutdown cannot be reused after a gap in reception.
+    setup(sizeof(motion_announcement));
+    usb_motion_reset();
+    head_motion_poll(++now, 100, send);
+    head_motion_receive(packet, sizeof(packet), now);
+    assert(!head_motion_status().service);
+    usb_motion_set_rate(50);
+    head_motion_poll(++now, 100, send);
+    assert(sent[14] == 0x22);
+}
+
 static void test_packed_motion_and_sequence_wrap(void) {
     uint8_t packet[256], extra[80], descriptor[sizeof(motion_announcement)];
     setup(sizeof(motion_announcement));
@@ -186,6 +279,8 @@ static void test_packed_motion_and_sequence_wrap(void) {
     packet[13] = 0xff;
     packet[14] = 0x7f;  // 14-bit envelope sequence 16383.
     head_motion_receive(packet, n + 1, now);
+    n = make_report(packet, 9, 16, 8);
+    head_motion_receive(packet, n, now); // Rejected envelopes cannot consume the wrap.
     n = make_report(packet, 3, 16, 8);
     packet[13] = 0;
     head_motion_receive(packet, n, now);
@@ -229,6 +324,29 @@ static void test_mailbox_idle_and_publish_during_send(void) {
     now += 3000;
     usb_motion_task();
     assert(readiness_checks == 2 && !usb_motion_lease(&rate));
+}
+
+static void test_mailbox_capture_boundary(void) {
+    uint8_t frame[80];
+    setup(sizeof(motion_announcement));
+    for (unsigned i = 0; i < 4; ++i) {
+        size_t n = make_report(frame, 3, 16, i + 1);
+        head_motion_receive(frame, n, now);
+        // The USB tick can run before the Bluetooth side sees a new route.
+        if (i == 0) capture += 2; // Open and close while HID was busy.
+        if (i == 1) ++capture;
+        if (i == 2) owned = false;
+        if (i == 3) audio_available = false;
+        usb_motion_task();
+        if (usb_mic_requested()) ++capture;
+        owned = audio_available = true;
+        usb_motion_task();
+        assert(!reports && usb_motion_rate() == 50);
+    }
+    size_t n = make_report(frame, 3, 16, 5);
+    head_motion_receive(frame, n, now);
+    usb_motion_task();
+    assert(reports == 1 && output[14] == 5);
 }
 
 static unsigned role_attempts;
@@ -626,13 +744,190 @@ static void test_owned_motion_return(void) {
     assert(writes == interrupted);
 }
 
+static const uint8_t heart_packet[40] = {
+    4,0,4,0,0x17,0,0,0,0x10,0,28,0,8,4,16,1,0x3a,22,8,20,0x1a,18,1,72,160,[37]=0x10
+};
+
+static void check_heart(uint32_t expected, uint32_t when, uint8_t value) {
+    uint32_t sequence, received;
+    uint8_t bpm;
+    assert(heart_rate_sample(&sequence, &received, &bpm) == (expected != 0));
+    assert(sequence == expected && received == when && bpm == value);
+}
+
+static void test_heart_activation(void) {
+    setup(sizeof(motion_announcement));
+    assert(!heart_rate_begin());
+    usb_motion_reset();
+    head_motion_poll(++now, 100, send);
+    assert(!heart_rate_begin()); // Motion stop still in flight.
+    head_motion_poll(++now, 100, send);
+    head_motion_reset();
+    assert(!head_motion_receive(heart_announcement, sizeof(heart_announcement), now));
+    assert(!heart_rate_discover(send) && !heart_rate_command(true, send));
+    usb_motion_set_rate(50);
+    assert(!heart_rate_begin());
+    usb_motion_reset();
+    assert(heart_rate_begin() && !heart_rate_begin());
+    assert(heart_rate_discover(send) && sent_size == 16 && sent[13] == 1 && sent[14] == 0x22);
+    uint32_t envelopes = head_motion_status().envelopes;
+    assert(head_motion_receive(heart_packet, sizeof(heart_packet), now));
+    check_heart(0, 0, 0);
+
+    uint8_t catalog[sizeof(heart_announcement)];
+    memcpy(catalog, heart_announcement, sizeof(catalog));
+    // Unknown name/key, vendor, maximum, HID layout and non-live log cannot bind.
+    const unsigned changed[] = {36, 60, 92, 124, 160, 285, 15};
+    for (unsigned i = 0; i < sizeof(changed) / sizeof(*changed); ++i) {
+        catalog[changed[i]] ^= 1;
+        assert(head_motion_receive(catalog, sizeof(catalog), now));
+        assert(!heart_rate_bound() && !heart_rate_command(true, send));
+        catalog[changed[i]] ^= 1;
+    }
+    assert(head_motion_receive(catalog, 127, now) && !heart_rate_bound());
+    assert(head_motion_receive(catalog + 127, sizeof(catalog) - 127, now));
+    assert(heart_rate_bound() && !heart_rate_discover(send));
+    tx_ready = false;
+    assert(!heart_rate_command(true, send));
+    assert(head_motion_receive(heart_packet, sizeof(heart_packet), now));
+    check_heart(0, 0, 0);
+    assert(head_motion_receive(heart_packet, 25, now));
+    tx_ready = true;
+    assert(!heart_rate_command(true, send));
+    assert(head_motion_receive(heart_packet + 25, sizeof(heart_packet) - 25, now));
+    assert(heart_rate_command(true, send) && !heart_rate_command(true, send));
+    const uint8_t start[] = {8,2,16,2,0x42,11,8,84,16,2,0x1a,5,1,0x40,0x42,0x0f,0};
+    assert(sent_size == 29 && !memcmp(sent + 12, start, sizeof(start)));
+    check_heart(0, 0, 0);
+
+    uint8_t sample[sizeof(heart_packet)];
+    memcpy(sample, heart_packet, sizeof(sample));
+    const uint8_t invalid[][2] = {
+        {13,0}, {15,2}, {15,5}, {16,0x42}, {16,0x4a}, {19,84}, {19,19}, {21,17},
+        {22,2}, {23,29}, {23,221}, {24,127}, {37,0}, {38,1}, {39,1}
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        unsigned offset = invalid[i][0];
+        sample[offset] = invalid[i][1];
+        assert(head_motion_receive(sample, sizeof(sample), ++now));
+        check_heart(0, 0, 0);
+        sample[offset] = heart_packet[offset];
+    }
+    const uint8_t tails[][3] = {
+        {0x10,0,0}, {0x10,0,0x80}, {0x20,0,0}, {0x20,0x80,0}, {0x20,2,0x80}, {0x20,0x82,0x80}
+    };
+    for (unsigned i = 0; i <= sizeof(sample); ++i) {
+        sample[13]++;
+        sample[15] = i % 2 ? 1 : 3;
+        sample[23] = i % 2 ? 30 : 220;
+        sample[24] = 128;
+        memcpy(sample + 37, tails[i % 6], 3);
+        head_motion_receive(sample, i, ++now);
+        head_motion_receive(sample + i, sizeof(sample) - i, now);
+        check_heart(i + 1, now, sample[23]);
+        head_motion_receive(sample, sizeof(sample), ++now);
+        check_heart(i + 1, now - 1, sample[23]); // Duplicate cannot refresh age.
+        if (i) {
+            sample[13]--;
+            head_motion_receive(sample, sizeof(sample), now);
+            check_heart(i + 1, now - 1, sample[23]); // An older frame arrived late.
+            sample[13]++;
+        }
+    }
+    assert(head_motion_status().envelopes == envelopes && !reports);
+    heart_rate_end();
+    assert(!heart_rate_armed() && !heart_rate_bound());
+    check_heart(0, 0, 0);
+    assert(heart_rate_command(false, send));
+    assert(sent_size == 29 && sent[13] == 3 && !memcmp(sent + 14, start + 2, 11));
+    assert(!sent[25] && !sent[26] && !sent[27] && !sent[28]);
+}
+
+static void test_heart_retirement(void) {
+    uint8_t withdrawal[] = {4,0,4,0,0x17,0,0,0,0x10,0,8,0,8,5,16,3,0x32,2,8,19};
+    uint8_t catalog[sizeof(heart_announcement)];
+    for (unsigned i = 0; i < 8; ++i) {
+        head_motion_reset();
+        head_motion_role((const uint8_t[]){1,0,1,0});
+        assert(heart_rate_begin());
+        memcpy(catalog, heart_announcement, sizeof(catalog));
+        assert(head_motion_receive(catalog, sizeof(catalog), now));
+        if (i == 7) {
+            withdrawal[19] = 20;
+            assert(head_motion_receive(withdrawal, 18, now));
+            assert(!heart_rate_command(true, send));
+            assert(head_motion_receive(withdrawal + 18, 2, now));
+            assert(!heart_rate_armed() && !heart_rate_command(true, send));
+            break;
+        }
+        assert(heart_rate_command(true, send));
+        assert(head_motion_receive(heart_packet, sizeof(heart_packet), now));
+        withdrawal[19] = 19;
+        assert(head_motion_receive(withdrawal, sizeof(withdrawal), now));
+        check_heart(1, now, 72);
+        switch (i) {
+            case 0:
+                withdrawal[19] = 20;
+                head_motion_receive(withdrawal, sizeof(withdrawal), now);
+                break;
+            case 1: case 2: case 3:
+                catalog[i == 1 ? 20 : i == 2 ? 160 : 13] ^= 2; // Remap, replacement, restart.
+                head_motion_receive(catalog, sizeof(catalog), now);
+                break;
+            case 4: head_motion_role((const uint8_t[]){2,0,1,0}); break;
+            case 5: head_motion_pause(); break;
+            case 6: head_motion_yield(); break;
+        }
+        assert(!heart_rate_armed() && !heart_rate_bound());
+        assert(!head_motion_receive(heart_packet, sizeof(heart_packet), ++now));
+        check_heart(0, 0, 0);
+    }
+}
+
+static void test_heart_rollover(void) {
+    uint8_t catalog[sizeof(heart_announcement)], before[sizeof(heart_packet) + 1];
+    memcpy(catalog, heart_announcement, sizeof(catalog));
+    memcpy(catalog + 36, "AccessoryService", 16);
+    catalog[20] = 27;
+    assert(heart_rate_begin());
+    assert(head_motion_receive(catalog, sizeof(catalog), now));
+    assert(heart_rate_command(true, send));
+    assert(head_motion_receive(heart_packet, sizeof(heart_packet), now));
+    check_heart(0, 0, 0);
+    memcpy(before, heart_packet, 13);
+    before[10]++;
+    before[13] = 0xff;
+    before[14] = 0x7f;
+    memcpy(before + 15, heart_packet + 14, sizeof(heart_packet) - 14);
+    before[20] = 27;
+    assert(head_motion_receive(before, sizeof(before), ++now));
+    check_heart(1, now, 72);
+    catalog[13] = 1;
+    assert(head_motion_receive(catalog, sizeof(catalog), now));
+    uint8_t after[sizeof(heart_packet)];
+    memcpy(after, heart_packet, sizeof(after));
+    after[19] = 27;
+    after[23] = 75;
+    assert(head_motion_receive(after, sizeof(after), ++now));
+    assert(head_motion_receive(before, sizeof(before), ++now));
+    check_heart(2, now - 1, 75);
+    head_motion_reset();
+    check_heart(0, 0, 0);
+}
+
 int main(void) {
+    test_heart_activation();
+    test_heart_retirement();
+    test_heart_rollover();
     test_mailbox_idle_and_publish_during_send();
+    test_mailbox_capture_boundary();
     test_late_primary(false);
     test_late_primary(true);
     test_rejected_motion_shapes();
     test_long_report_without_device_time();
     test_packed_motion_validation();
+    test_log_five_pair();
+    test_service_retirement();
     test_packed_motion_and_sequence_wrap();
     for (size_t split = 0; split <= sizeof(motion_announcement); ++split) setup(split);
     uint8_t frame[160];
@@ -718,6 +1013,10 @@ int main(void) {
     feature(16, 4, 10);
     head_motion_poll(now, 100, send);
     feature(16, 1, 0);
+    assert(!head_motion_status().service);
+    usb_motion_set_rate(50);
+    head_motion_poll(now, 100, send);
+    assert(sent[14] == 0x22); // The catalog could have changed while reception was off.
 
     setup(sizeof(motion_announcement));
     usb_motion_set_rate(100);

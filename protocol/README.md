@@ -28,18 +28,24 @@ specification.
 | Task | Report or typed feature | Contract |
 | --- | --- | --- |
 | Controls and settings | Report 2, features 1, 2 and 10 | [Settings](../docs/CONTROL-EXTENSIONS.md#settings-rpc-additions) and [workflow lease](../docs/CONTROL-EXTENSIONS.md#settings-workflow-lease) |
+| Hearing settings and saved checks | Report 3, cached slots 1–5 and 9, features 10 and 34 | [Hearing transactions](../docs/SETTINGS-PARITY.md#hearing-transaction-details) and [cached reports](../docs/USB-CONTROL.md#cached-reports) |
 | Route ownership and reconnects | Features 20, 21 and 23 | [Explicit handover](../docs/CONTROL-EXTENSIONS.md#explicit-routing-handover) and [reconnect policy](../docs/CONTROL-EXTENSIONS.md#reconnect-preference) |
-| Audio profile and Game Mode | Features 3, 4, 9 and 29 | [Output profiles](../docs/CONTROL-EXTENSIONS.md#output-profiles) and [receiver target](../docs/GAME-TRANSITION.md#game-mode-receiver-target) |
+| Audio profile and Game Mode | Features 3, 4, 9 and 29 | [Output profiles](../docs/CONTROL-EXTENSIONS.md#output-profiles), [receiver target](../docs/CONTROL-EXTENSIONS.md#game-mode-receiver-buffer) and [confirmation](../docs/CONTROL-EXTENSIONS.md#audio-profile-status-20-bytes) |
 | Recover AAC-ELD | Feature 27 | [Restart Audio](../docs/USB-CONTROL.md#restart-audio) |
 | Volume | USB Audio Class, features 16 and 17 | [Hardware gain and authority](../docs/HOST-VOLUME.md) |
 | Motion and primary earbud | HID reports 4 and 5, features 30 and 34 | [Head tracking](../docs/USB-CONTROL.md#head-tracking-preview) and [primary status](../docs/USB-CONTROL.md#primary-earbud-status) |
+| Live heart rate | Feature 37 | [Opt-in USB session and sample expiry](../docs/USB-CONTROL.md#heart-rate) |
+| Triple-press shortcuts | Feature 35 | [USB lease, event delivery and restoration](../docs/USB-CONTROL.md#triple-press-shortcuts) |
+| Find nearby | Features 6–8 and 36 | [Earbud signal](../docs/CONTROL-EXTENSIONS.md#nearby-snapshot-24-bytes) and [case lease](../docs/USB-CONTROL.md#find-nearby) |
 | Charging and battery | Features 28 and 33 | [Battery state](../docs/CONTROL-EXTENSIONS.md#detailed-battery-state) and [charge exception](../docs/USB-CONTROL.md#four-hour-charge-request) |
 | AirPods update | Feature 26 and USB serial | [Transfer, targeting and reconnect](../docs/USB-CONTROL.md#airpods-update-transport) |
 | Capture diagnostics | Features 31 and 32 | [Primary earbud reports](../docs/USB-CONTROL.md#optional-primary-earbud-diagnostics) and [microphone timing](../docs/USB-CONTROL.md#microphone-timing) |
 
-The optional [Bluetooth control transport](../docs/CONTROL-EXTENSIONS.md#phone-transport)
-wraps reports 2 and 3. Check the `clients` restriction on each feature before
-using it over Bluetooth. The current LibrePods app controls the AirPods directly.
+Standard and diagnostic builds expose these controls over USB. For a phone
+paired directly with the AirPods, use [routing status and handover](../docs/CONTROL-EXTENSIONS.md#explicit-routing-handover).
+Only [legacy relay builds](../docs/CONTROL-EXTENSIONS.md#phone-transport)
+wrap reports 2 and 3 over Bluetooth. A missing `clients` restriction in the
+specification does not establish that a feature is available on a given build.
 
 ## Conventions
 

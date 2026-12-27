@@ -34,6 +34,7 @@ uint8_t dongle_playback_game_buffer(bool set,uint8_t ms,uint8_t *current) {(void
 uint16_t dongle_playback_diagnostics(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
 uint16_t phone_sink_diagnostics(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
 uint16_t dongle_playback_trace(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
+uint16_t dongle_playback_incident(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
 uint16_t dongle_playback_usb_queue(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
 uint16_t dongle_playback_late_packet(bool arm,uint8_t *p,uint16_t n) {(void)arm;(void)p;(void)n;return 0;}
 uint16_t dongle_playback_inspect(uint8_t *p,uint16_t n) {(void)p;(void)n;return 0;}
@@ -60,11 +61,74 @@ uint8_t dongle_volume_request(uint8_t client,const uint8_t *p,uint16_t size,
 }
 void dongle_volume_client_disconnect(uint8_t client) {(void)client;}
 void dongle_finder_poll(void) {}
-static void command(uint8_t client,uint8_t op,const uint8_t *p,uint8_t length) {
+uint8_t dongle_case_finder_request(uint8_t action,uint8_t *out) {(void)action;(void)out;return DONGLE_UNSUPPORTED;}
+static void numbered_command(uint8_t client,uint8_t op,uint32_t sequence,const uint8_t *p,uint8_t length) {
     uint8_t report[64]={3,'A','P','D','G',1,64};report[7]=op;
-    dongle_put32(report+8,1);dongle_put32(report+12,1);
+    dongle_put32(report+8,1);dongle_put32(report+12,sequence);
     report[16]=report[20]=length;if(length)memcpy(report+22,p,length);
     assert(dongle_rpc_client_set(client,report));dongle_rpc_poll();
+}
+static void command(uint8_t client,uint8_t op,const uint8_t *p,uint8_t length) {
+    numbered_command(client,op,1,p,length);
+}
+static void feature(uint8_t client,const uint8_t *p,uint8_t length) {
+    uint32_t seq=clients[client].sequence+1;
+    numbered_command(client,DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST,seq,p,length);
+    numbered_command(client,DONGLE_RPC_OPERATION_COMMIT_TRANSACTION,seq,NULL,0);
+}
+static void test_stem_usb_rpc(void) {
+    stem_fixture("A3063");
+    memset(clients,0,sizeof(clients));transport_owner=lease_owner=-1;
+    const uint8_t usb=DONGLE_CLIENT_USB, phone=DONGLE_CLIENT_PHONE;
+    dongle_rpc_client_available(usb,true);dongle_rpc_client_available(phone,true);dongle_rpc_poll();
+    uint8_t request[14]={35,1},report[64];
+    dongle_put32(request+2,control_session);dongle_put32(request+6,42);
+    feature(usb,request,sizeof(request));aacp_poll();aacp_poll();
+    assert(mask_triple==1 && button_zero==1 && transport_owner<0);
+    stem_press(1);stem_press(2);now+=318;
+    feature(phone,request,sizeof(request)); // Even the correct owner token cannot read over a phone.
+    assert(clients[phone].phase==FAILED && clients[phone].failure==UNSUPPORTED);
+    feature(usb,request,sizeof(request));
+    assert(dongle_rpc_client_get(usb,report) && clients[usb].phase==COMPLETE && report[16]==18);
+    const uint8_t *result=report+DONGLE_RPC_OFFSET_PAYLOAD;
+    assert(result[0]==1 && result[1]==15 && result[2]==7 && result[3]==1);
+    assert(dongle_u32(result+4)==control_session && dongle_u32(result+8)==42 && get16(result+16)==318);
+    uint32_t sequence=dongle_u32(result+12);assert(sequence);
+    uint8_t probe[14]={35};
+    feature(usb,probe,sizeof(probe));assert(dongle_rpc_client_get(usb,report));
+    assert(result[1]==3 && !result[2] && !result[3] && !dongle_u32(result+8) && !dongle_u32(result+12));
+    // The hearing settings workflow can hold its own lease through a stem recheck.
+    uint8_t lease[]={DONGLE_FEATURE_SETTINGS_WORKFLOW_LEASE,0,0,0,0,0};
+    feature(usb,lease,sizeof(lease));assert(lease_owner==usb);
+    feature(usb,request,sizeof(request));assert(dongle_rpc_client_get(usb,report));
+    assert(dongle_u32(result+12)==sequence && result[3]==1);
+    dongle_put32(request+10,sequence);
+    feature(usb,request,sizeof(request));assert(dongle_rpc_client_get(usb,report));
+    assert(result[2]==7 && result[3]==2 && dongle_u32(result+12)!=sequence);
+    assert(lease_owner==usb && transport_owner<0 && !setting_sends && !research_pending);
+    // Return the right press as Previous. A failed enqueue leaves the same press
+    // available. A lost response after acceptance cannot eat the next left press.
+    stem_press(1);
+    request[1]=3;sequence=dongle_u32(result+12);dongle_put32(request+10,sequence);
+    previous_busy=true;feature(usb,request,sizeof(request));
+    assert(clients[usb].phase==FAILED && clients[usb].failure==BUSY);
+    assert(!previous_keys && !previous_cancels && aacp_stem_state().sequence==sequence);
+    previous_busy=false;feature(usb,request,sizeof(request));
+    assert(dongle_rpc_client_get(usb,report) && clients[usb].phase==COMPLETE && report[16]==18);
+    uint8_t visible[18]={1,3};dongle_put32(visible+4,control_session);
+    assert(!memcmp(result,visible,sizeof(visible)) && previous_keys==1 && previous_cancels==1);
+    // A repeated commit sees the cached success. A new transaction with the
+    // same acknowledgement is stale, even if another press is already queued.
+    numbered_command(usb,DONGLE_RPC_OPERATION_COMMIT_TRANSACTION,clients[usb].sequence,NULL,0);
+    assert(dongle_rpc_client_get(usb,report) && clients[usb].phase==COMPLETE);
+    assert(!memcmp(result,visible,sizeof(visible)) && previous_keys==1 && previous_cancels==1);
+    feature(usb,request,sizeof(request));
+    assert(clients[usb].phase==FAILED && clients[usb].failure==STALE);
+    assert(previous_keys==1 && previous_cancels==1 && aacp_stem_state().bud==1);
+    assert(aacp_stem_state().owner==42 && aacp_stem_state().sequence!=sequence);
+    request[1]=2;dongle_put32(request+10,0);
+    feature(usb,request,sizeof(request));aacp_poll();
+    assert(mask_zero==1 && !aacp_stem_state().owner && !aacp_stem_state().event);
 }
 static void queued(uint8_t client) {
     fixture();ready();memset(clients,0,sizeof(clients));transport_owner=lease_owner=-1;
@@ -98,6 +162,7 @@ static void test_running_microphone_snapshot(void) {
 }
 
 int main(void) {
+    test_stem_usb_rpc();
     test_running_microphone_snapshot();
     for(uint8_t client=0;client<DONGLE_CLIENT_COUNT;++client){
         for(unsigned poll=0;poll<2;++poll){

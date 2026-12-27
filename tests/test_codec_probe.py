@@ -36,11 +36,11 @@ def elf_header():
     return result
 
 
-SYMBOLS = ("20020000 B end\n2007c000 A __StackLimit\n"
-           "10001000 R airpods_phone_worker_storage_bytes\n"
-           "10001004 R airpods_eld_cbr_bandwidth_hz\n") + "".join(
+USB_SYMBOLS = ("20020000 B end\n2007c000 A __StackLimit\n"
+               "10001004 R airpods_eld_cbr_bandwidth_hz\n") + "".join(
     f"{0x20001000 + index * 0x100:08x} T {name}\n"
     for index, name in enumerate(probe.CODEC_RAM_FUNCTIONS.values()))
+SYMBOLS = USB_SYMBOLS + "10001000 R airpods_phone_worker_storage_bytes\n"
 TABLE_SYMBOLS = "".join(
     f"{name}|{0x20003000 + index * 0x100:08x}| T |OBJECT|00000400||.data\n"
     for index, name in enumerate(probe.CODEC_RAM_TABLES.values()))
@@ -224,15 +224,16 @@ int main() {
         self.run_cpp(source, includes=[fdk / part / "include" for part in ("libSYS", "libFDK", "libPCMutils")],
                      sources=[fdk / "libPCMutils/src/pcm_utils.cpp"], definitions=["FDK_DONGLE_PCM32=1"])
 
-    def test_encoder_rom_must_be_linked_into_main_ram(self):
+    def test_duplex_codec_tables_must_be_linked_into_main_ram(self):
         self.assertEqual(set(probe.codec_ram_tables(TABLE_SYMBOLS)), set(probe.CODEC_RAM_TABLES))
         for index, (member, name) in enumerate(probe.CODEC_RAM_TABLES.items()):
             line = f"{name}|{0x20003000 + index * 0x100:08x}| T |OBJECT|00000400||.data\n"
-            for invalid in ("", line.replace("20003000", "10001000"),
-                            line.replace("20003000", "20080000"),
-                            line.replace("20003000", "2007fffe"),
-                            line.replace("20003000", "1ffffffe"),
-                            line.replace("20003000", "invalid"),
+            address = f"{0x20003000 + index * 0x100:08x}"
+            for invalid in ("", line.replace(address, "10001000"),
+                            line.replace(address, "20080000"),
+                            line.replace(address, "2007fffe"),
+                            line.replace(address, "1ffffffe"),
+                            line.replace(address, "invalid"),
                             line.replace("00000400", "00000000"),
                             line.replace("OBJECT", "FUNC"), line.replace(".data", ".bss"),
                             line + line):
@@ -339,25 +340,29 @@ int main() {
             for label in ["", "lower", 'FDK";', "A-B"]:
                 self.assertRaises(ValueError, stamp.stamp, archive, generated, label)
 
-    def inputs(self, directory):
+    def inputs(self, directory, *, usb_only=False):
         output = Path(directory) / "output"
         output.mkdir()
         (output / "memory-check.json").write_text('{"passed": true}')
         library = Path(directory) / "codec.a"
         library.write_bytes(b"codec archive")
-        lhdc_library = Path(directory) / "lhdc.a"
-        lhdc_library.write_bytes(b"LHDC archive")
-        self.active_lhdc_library = lhdc_library.resolve()
+        image = firmware_image() + b"APDG_FDK_SHA256:" + probe.digest(library).encode() + b"\0"
+        self.active_lhdc_library = None
+        if not usb_only:
+            self.active_lhdc_library = (Path(directory) / "lhdc.a").resolve()
+            self.active_lhdc_library.write_bytes(b"LHDC archive")
+            image += b"APDG_LHDC_SHA256:" + probe.digest(self.active_lhdc_library).encode() + b"\0"
         firmware = Path(directory) / "firmware.elf"
-        firmware.write_bytes(firmware_image() + b"APDG_FDK_SHA256:" +
-                             probe.digest(library).encode() + b"\0APDG_LHDC_SHA256:" +
-                             probe.digest(lhdc_library).encode() + b"\0")
+        firmware.write_bytes(image)
         for suffix in (".uf2", ".bin", ".hex", ".uf2.pending"):
             firmware.with_suffix(suffix).write_bytes(b"stale flash artifact")
-        return argparse.Namespace(output=output, firmware=firmware, library=library,
-                                  lhdc_library=lhdc_library,
+        args = argparse.Namespace(output=output, firmware=firmware, library=library,
+                                  lhdc_library=self.active_lhdc_library,
                                   compiler="arm-none-eabi-gcc", nm="arm-none-eabi-nm",
                                   picotool="picotool", uf2_family="rp2350-arm-s", uf2_abs_block=True)
+        if usb_only:
+            args.usb_only = True
+        return args
 
     def test_timeout_invalidates_old_success_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -386,17 +391,26 @@ int main() {
             self.assertFalse((args.output / "memory-check.json").exists())
 
     def fake_tools(self, transcript=USB_RESULT, compile_error=False, qemu_error=False,
-                   phone_transcript=PHONE_RESULT):
+                   phone_transcript=PHONE_RESULT, symbols=None):
+        usb_only = self.active_lhdc_library is None
+        if symbols is None:
+            symbols = USB_SYMBOLS if usb_only else SYMBOLS
+
         def invoke(command, **kwargs):
             if "--defined-only" in command:
-                return subprocess.CompletedProcess(command, 0, TABLE_SYMBOLS if "--format=sysv" in command else SYMBOLS, "")
+                return subprocess.CompletedProcess(command, 0, TABLE_SYMBOLS if "--format=sysv" in command else symbols, "")
             if "convert" in command:
                 self.assertEqual(command[command.index("-t") + 1], "uf2")
                 Path(command[5]).write_bytes(b"validated UF2")
                 return subprocess.CompletedProcess(command, 0, "", "")
             if "-kernel" not in command:
-                self.assertIn(str(self.active_lhdc_library), command)
-                self.assertIn("-DPROBE_PHONE_WORKER_BYTES=9772", command)
+                if usb_only:
+                    self.assertFalse(any(arg.startswith("-DPROBE_PHONE_WORKER_BYTES") for arg in command))
+                    self.assertNotIn("-DPROBE_PHONE_MODE=1", command)
+                    self.assertFalse(any(arg.endswith(("lhdc.a", "lhdcv5")) for arg in command))
+                else:
+                    self.assertIn(str(self.active_lhdc_library), command)
+                    self.assertIn("-DPROBE_PHONE_WORKER_BYTES=9772", command)
                 self.assertIn("-DFDK_DONGLE_PCM32=1", command)
                 self.assertIn("-DAACELD_CBR_BANDWIDTH=20000", command)
                 return subprocess.CompletedProcess(command, int(compile_error), "", "compile error" if compile_error else "")
@@ -404,6 +418,71 @@ int main() {
                 phone_transcript if "phone_lhdc" in command[-1] else transcript, "")
 
         return invoke
+
+    def test_cli_requires_exactly_one_codec_profile(self):
+        argv = ["run.py", "--firmware", "firmware.elf", "--library", "codec.a"]
+        for options in (["--usb-only"], ["--lhdc-library", "lhdc.a"]):
+            with self.subTest(options=options), patch.object(probe.sys, "argv", argv + options), \
+                 patch.object(probe, "run") as run:
+                self.assertEqual(probe.main(), 0)
+                self.assertEqual(run.call_args.args[0].usb_only, "--usb-only" in options)
+        for options in ([], ["--usb-only", "--lhdc-library", "lhdc.a"]):
+            with self.subTest(options=options), patch.object(probe.sys, "argv", argv + options), \
+                 patch.object(probe.sys, "stderr", io.StringIO()), patch.object(probe, "run") as run:
+                with self.assertRaises(SystemExit) as error:
+                    probe.main()
+                self.assertEqual(error.exception.code, 2)
+                run.assert_not_called()
+
+    def test_usb_only_checks_duplex_without_a_phone_archive_or_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.inputs(directory, usb_only=True)
+            with patch.object(probe.shutil, "which", return_value="tool"), \
+                 patch.object(probe.subprocess, "run", side_effect=self.fake_tools()) as tools, \
+                 redirect_stdout(io.StringIO()):
+                probe.run(args)
+            kernels = [call.args[0][-1] for call in tools.call_args_list if "-kernel" in call.args[0]]
+            self.assertEqual([Path(kernel).name for kernel in kernels], ["codec-probe-usb_mic.elf"])
+            receipt = args.output / "memory-check.json"
+            saved = json.loads(receipt.read_text())
+            self.assertTrue(saved["passed"])
+            self.assertEqual(list(saved["modes"]), ["usb_mic"])
+            self.assertEqual(saved["phone_worker_storage_bytes"], 0)
+            self.assertIsNone(saved["lhdc_sha256"])
+            self.assertEqual(saved["remaining_after_peak_bytes"], 0x5c000 - 188040)
+            self.assertTrue(probe.current_output(args, args.firmware, receipt))
+            args.usb_only = False
+            args.lhdc_library = Path(directory) / "lhdc.a"
+            args.lhdc_library.write_bytes(b"LHDC archive")
+            self.assertFalse(probe.current_output(args, args.firmware, receipt))
+
+    def test_usb_only_still_requires_retained_mic_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.inputs(directory, usb_only=True)
+            transcript = USB_RESULT.replace("retained_mic=1", "retained_mic=0")
+            with patch.object(probe.shutil, "which", return_value="tool"), \
+                 patch.object(probe.subprocess, "run", side_effect=self.fake_tools(transcript)):
+                self.assertRaises(ValueError, probe.run, args)
+            self.assertFalse(args.firmware.with_suffix(".uf2").exists())
+
+    def test_usb_only_rejects_relay_code_and_fingerprints_before_publication(self):
+        for marker in ("fingerprint", "airpods_phone_worker_storage_bytes", "phone_sink_init", "a2dp_sink_init",
+                       "lhdc48_decode", "aptx_decode_sync", "OI_CODEC_SBC_DecodeFrame"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
+                args = self.inputs(directory, usb_only=True)
+                symbols = USB_SYMBOLS
+                if marker == "fingerprint":
+                    args.firmware.write_bytes(args.firmware.read_bytes() + b"APDG_LHDC_SHA256:" + b"0" * 64 + b"\0")
+                elif marker == "airpods_phone_worker_storage_bytes":
+                    symbols = SYMBOLS
+                else:
+                    symbols += f"10002000 T {marker}\n"
+                with patch.object(probe.shutil, "which", return_value="tool"), \
+                     patch.object(probe.subprocess, "run", side_effect=self.fake_tools(symbols=symbols)) as tools:
+                    self.assertRaises(ValueError, probe.run, args)
+                self.assertFalse(any("-mcpu=cortex-m33" in call.args[0] for call in tools.call_args_list))
+                self.assertFalse((args.output / "memory-check.json").exists())
+                self.assertFalse(args.firmware.with_suffix(".uf2").exists())
 
     def test_missing_tools_invalidate_old_receipt(self):
         with tempfile.TemporaryDirectory() as directory:

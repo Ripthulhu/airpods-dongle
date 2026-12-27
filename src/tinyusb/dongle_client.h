@@ -3,5 +3,12 @@
 #define DONGLE_CLIENT_H
 #include <stdbool.h>
 #include <stdint.h>
-enum { DONGLE_CLIENT_USB, DONGLE_CLIENT_PHONE, DONGLE_CLIENT_COUNT };
+#include "../btstack/phone_relay.h"
+enum {
+    DONGLE_CLIENT_USB,
+#if AIRPODS_LEGACY_PHONE_RELAY
+    DONGLE_CLIENT_PHONE,
+#endif
+    DONGLE_CLIENT_COUNT
+};
 #endif

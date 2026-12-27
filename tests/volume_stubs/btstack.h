@@ -17,7 +17,8 @@ enum {AVCTP_CONNECTION_OPENED=0,AVCTP_W2_SEND_COMMAND=1,AVCTP_W2_RECEIVE_RESPONS
 typedef struct {
  uint8_t state,command_opcode,command_type,pdu_id;
  bool wait_to_send;
- uint8_t transaction_id,controller_last_confirmed_transaction_id;
+ uint8_t transaction_id,controller_last_confirmed_transaction_id,controller_volume_label;
+ uint8_t controller_volume_fallback_label,controller_volume_expired_label;
  bool (*controller_volume_can_send)(uint16_t cid,uint8_t level);
  uint16_t avrcp_cid,notifications_enabled,controller_notifications_to_register,controller_notifications_to_deregister;
  uint32_t controller_volume_generation,controller_volume_event_generation;

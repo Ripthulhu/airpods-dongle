@@ -9,10 +9,19 @@
 
 #include "aacenc_lib.h"
 #include "aacdecoder_lib.h"
+#include "aaceld_quality.h"
+
+#ifndef PROBE_PHONE_MODE
+#define PROBE_PHONE_MODE 0
+#endif
+#if PROBE_PHONE_MODE
+#ifndef PROBE_PHONE_WORKER_BYTES
+#error "Pass the linked firmware's retained phone worker storage size"
+#endif
 #include "lhdc48.h"
 #include "lhdc48_bench_fixture.h"
 #include "lhdc_quality.h"
-#include "aaceld_quality.h"
+#endif
 
 #if !defined(FDK_DONGLE_PCM32) || FDK_DONGLE_PCM32 != 1
 #error "The linked firmware codec probe requires the global Q31 ABI"
@@ -32,12 +41,6 @@ static int16_t historical_s16(INT_PCM value) {
 
 #ifndef PROBE_HEAP_BYTES
 #error "Pass the firmware's linked heap capacity as PROBE_HEAP_BYTES"
-#endif
-#ifndef PROBE_PHONE_WORKER_BYTES
-#error "Pass the linked firmware's retained phone worker storage size"
-#endif
-#ifndef PROBE_PHONE_MODE
-#define PROBE_PHONE_MODE 0
 #endif
 
 extern void probe_emit(const char *text);
@@ -205,6 +208,7 @@ static void encode_frame(HANDLE_AACENCODER handle, unsigned channels, unsigned f
     encode_pcm(handle, channels, samples, packet, length);
 }
 
+#if PROBE_PHONE_MODE
 typedef struct {
     HANDLE_AACENCODER encoder;
     unsigned filled, frames, encodes;
@@ -282,6 +286,7 @@ static void check_phone_lhdc(void) {
              phone.frames, phone.encodes, (unsigned)PROBE_PHONE_WORKER_BYTES, (unsigned)phone.checksum);
     probe_emit(text);
 }
+#endif
 
 #include "profile_checks.h"
 
@@ -485,7 +490,8 @@ static void check_variable_encoder(void) {
 int main(void) {
     probe_emit("PCM_ABI encoder_bits=32 decoder_bits=32\n");
     report_heap("baseline");
-    if (PROBE_PHONE_MODE) {
+#if PROBE_PHONE_MODE
+    {
         check_phone_lhdc();
         char text[100];
         snprintf(text, sizeof(text), "HEAP_PEAK bytes=%u\n", (unsigned)peak_heap_break);
@@ -493,6 +499,7 @@ int main(void) {
         probe_emit("CHECKS complete\n");
         return 0;
     }
+#endif
     HANDLE_AACENCODER mono = encoder(1, 64000);
     AACENC_InfoStruct info = {0};
     ENC_OK(aacEncInfo(mono, &info));

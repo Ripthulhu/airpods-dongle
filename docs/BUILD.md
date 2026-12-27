@@ -38,13 +38,17 @@ cmake --build build --parallel 2
 ```
 
 The output is `build/airpods_dongle.uf2`. The SDK helper pins Pico SDK 2.3.1
-and verifies the radio transport patches. Follow the [USB setup](../README.md#set-up-usb-audio) to install it.
+and verifies the radio transport patches. Rerun the helper for an existing SDK
+checkout before rebuilding. The case finder needs the BTstack patch that frees a
+failed LE connection slot and keeps LE cancellation available if a classic
+connection command fails. Follow the [USB setup](../README.md#set-up-usb-audio) to install it.
 
 ## Test a change
 
 ```sh
 python3 tools/gen_protocol.py --check
 python3 tools/test.py --sanitize
+python3 tools/test_case_sdk.py --sdk .sdk/pico-sdk --sanitize
 python3 tools/test_rtp_sdk.py --sdk .sdk/pico-sdk --sanitize
 python3 tools/test_volume_sdk.py --sdk .sdk/pico-sdk --sanitize
 python3 tools/test_cyw43_transport.py --sdk .sdk/pico-sdk --sanitize
@@ -52,8 +56,11 @@ python3 tools/test_phone_codecs.py --sdk .sdk/pico-sdk --sanitize
 python3 tools/lhdc_probe/run.py --sanitize
 ```
 
-The SDK tests use the patched checkout prepared above. See the workflow for
-the additional radio checks and packaging gates. Software checks can verify
+The SDK tests use the patched checkout prepared above. The case test simulates
+controller events with two classic links open. Check simultaneous scanning and
+initiation, continued case advertisements and audio quality on real hardware.
+See the workflow for the additional radio checks and packaging gates.
+Software checks can verify
 packet ordering and decoded levels. For changes to playback, check the
 physical board too. Compare first start, a pause long enough to suspend
 Bluetooth, phone takeover and return, and microphone open and close.

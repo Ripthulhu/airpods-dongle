@@ -1,11 +1,113 @@
 #include <assert.h>
+#include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include "../src/btstack/playback_trace.h"
+
+static char width_line[512];
+static int width_write(const char *format, ...) {
+    va_list args;
+    va_start(args,format);
+    int n=vsnprintf(width_line,sizeof(width_line),format,args);
+    va_end(args);
+    assert(n>0 && n<511 && width_line[n-1]=='\n'); // Room for the serial CR.
+    return n;
+}
+
+static void check_packet_widths(void) {
+    playback_width_t s={0};
+    playback_width_sent(&s,3,true,false,0,0);
+    playback_width_sent(&s,2,true,true,30000,1440);
+    playback_width_sent(&s,2,true,true,21000,2400);
+    playback_width_sent(&s,1,true,true,11000,3360);
+    assert(s.singles==1 && s.pairs==2 && s.triples==1 && s.changes==2);
+    assert(s.after_pair==2 && s.after_pair_max_us==21000 && s.pending);
+    assert(s.pair_single==1 && s.usb_pair_single==1 && s.pair_single_max_us==11000);
+    playback_width_sent(&s,1,true,true,19000,3840);
+    assert(!s.pending && s.following==1 && s.following_max_us==19000);
+    playback_width_report(&s,width_write,81);
+    assert(strstr(width_line,"[ELD_WIDTH] ms=81 singles=2 pairs=2 triples=1 refused=0 changes=2 "));
+    assert(strstr(width_line,"pair_single=1 usb_pair_single=1 pair_single_rtp=3360 pair_single_us=11000 "));
+    assert(strstr(width_line,"following=1 following_us=19000 following_max_us=19000 pending=0\n"));
+
+    // A restart or another codec breaks adjacency. A zero gap is still a send.
+    playback_width_sent(&s,2,false,false,0,0);
+    playback_width_sent(&s,1,true,true,0,960);
+    assert(s.pair_single==2 && s.usb_pair_single==1 && !s.following_us && s.pending);
+    playback_width_sent(&s,2,true,false,0,0);
+    assert(!s.pending && s.following==1);
+    playback_width_sent(&s,1,true,false,0,0);
+    playback_width_sent(&s,2,true,true,10000,480);
+    playback_width_sent(&s,0,false,true,20000,1440);
+    s.singles=UINT32_MAX;
+    playback_width_sent(&s,1,true,true,10000,1920);
+    assert(!s.singles && s.pair_single==2 && s.changes==4 && s.after_pair==3);
+    // All 32-bit counters must fit in one diagnostic record at their maximum.
+    memset(&s,0xff,offsetof(playback_width_t,previous));
+    s.pending=true;
+    playback_width_report(&s,width_write,UINT32_MAX);
+    assert(strstr(width_line,"following_max_us=4294967295 pending=1\n"));
+}
+
+static uint32_t get32(const uint8_t *p) {
+    return p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
+}
+
+static void check_incident_history(void) {
+    playback_trace_t trace={0};
+    uint8_t out[169]={0}, copy[168];
+    assert(!playback_trace_pack_incident(&trace,NULL,8));
+    assert(!playback_trace_pack_incident(&trace,out,7));
+    assert(playback_trace_pack_incident(&trace,out,8)==8);
+    assert(out[0]==1 && out[1]==16 && !out[2] && !out[3] && !get32(out+4));
+    // Fail an in-place repair after the grant returned. The original stall,
+    // grant and final pre-Suspend queue must survive a busy restart.
+    const playback_trace_event_t events[]={
+        {UINT32_MAX-47000,TRACE_USB_STREAM_REPAIR,0,3168},
+        {UINT32_MAX-46990,TRACE_USB_RADIO_QUEUE,0x00070700,90},
+        {UINT32_MAX-46980,TRACE_USB_RADIO_BUS,0x40040010,0x1234ffff},
+        {0,TRACE_USB_RADIO_QUEUE,0x01060701,0},
+        {1,TRACE_USB_RADIO_BUS,0x80000010,0x12350000},
+        {50001,TRACE_USB_STREAM_REPAIR,1,97},
+        {70001,TRACE_USB_STREAM_REPAIR,3,117},
+        {70002,TRACE_USB_RADIO_QUEUE,0x00070700,20},
+        {70003,TRACE_USB_RADIO_BUS,0x00000010,0x12350008},
+        {70004,TRACE_USB_RECOVERY_STAGE,USB_RECOVERY_BEGIN,0}
+    };
+    trace.incident.serial=UINT32_MAX-10;
+    playback_trace_record(&trace,17,TRACE_USB_STREAM_REPAIR,4,0);
+    for(unsigned n=0;n<10;++n) {
+        const playback_trace_event_t *e=&events[n];
+        playback_trace_record(&trace,e->us,e->kind,e->a,e->b);
+        for(unsigned j=0;j<40;++j) playback_trace_record(&trace,e->us,TRACE_LATE,j,0);
+    }
+    for(unsigned n=1;n<=USB_RECOVERY_STAGES;++n) {
+        playback_trace_record(&trace,80000+n,TRACE_FLUSH,1,0);
+        playback_trace_record(&trace,80000+n,TRACE_USB_RECOVERY_STAGE,n,10);
+    }
+    assert(!playback_trace_pack_incident(&trace,out,167));
+    out[168]=42;
+    assert(playback_trace_pack_incident(&trace,out,sizeof(out))==168 && out[168]==42);
+    assert(out[2]==10 && get32(out+4)==0);
+    for(unsigned n=0;n<10;++n) {
+        const uint8_t *p=out+8+16*n;
+        assert(get32(p)==events[n].us && get32(p+4)==events[n].kind);
+        assert(get32(p+8)==events[n].a && get32(p+12)==events[n].b);
+    }
+    assert(playback_trace_pack_incident(&trace,copy,sizeof(copy))==168 && !memcmp(copy,out,168));
+    playback_trace_record(&trace,100000,TRACE_USB_STREAM_REPAIR,0,960);
+    playback_trace_record(&trace,300000,TRACE_USB_STREAM_REPAIR,2,200);
+    for(unsigned n=0;n<70;++n) playback_trace_record(&trace,300000+n,TRACE_CREDIT_GAP,50,5);
+    assert(playback_trace_pack_incident(&trace,out,168)==168 && get32(out+4)==2);
+    assert(get32(out+152)==300000 && get32(out+156)==TRACE_USB_STREAM_REPAIR && get32(out+160)==2);
+}
 int main(void) {
+    check_packet_widths();
+    check_incident_history();
     playback_trace_t trace={0}; uint8_t data[512];
     assert(playback_trace_pack(&trace,data,512,0,0,0,0,0)==512);
     assert(data[28]==0x80 && !data[29] && !data[30] && !data[31]);
-    assert(sizeof(trace)<=540 && data[3]==1);
+    assert(sizeof(trace)<=540+sizeof(playback_incident_t) && data[3]==1);
     assert(playback_trace_age_ms(1500,UINT32_MAX-39500u)==41 && playback_trace_age_ms(300000,0)==254);
     assert(playback_trace_frames(UINT32_MAX)==UINT16_MAX);
     playback_usb_decision_t d={.us=12000,.pcm=4800,.debt=3552,.lost=11,.credit=480,

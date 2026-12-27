@@ -45,11 +45,14 @@ static unsigned clock_reads;
 static bool drop_interim;
 static bool audio_owned=true;
 static bool accepting=true;
+static bool controls_allowed=true;
 bool media_session_accepts_incoming(void){return accepting;}
 static bool profile_connected=true;
 static uint32_t control_generation=1;
 bool aacp_audio_owned(void){return audio_owned;}
+bool aacp_media_controls_owned(void){return audio_owned && accepting && controls_allowed;}
 uint32_t aacp_audio_ownership_epoch(void){return 1;}
+uint32_t aacp_media_controls_epoch(void){return 1;}
 uint32_t usb_mic_request_generation(void){return 0;}
 bool get_a2dp_connected_flag(void){return profile_connected;}
 bool get_usb_streaming(void){return is_usb_streaming;}
@@ -99,7 +102,9 @@ bool usb_mic_requested(void){return mic;}
 bool aacp_mic_requested(void){return mic;}
 bool phone_sink_owns_controls(void){return phone_owner;}
 void phone_sink_volume_invalidated(void){}
-void phone_sink_volume_changed(uint8_t n){(void)n;}
+static unsigned phone_notifications;
+static uint8_t phone_level;
+void phone_sink_volume_changed(uint8_t n){++phone_notifications;phone_level=n;}
 uint32_t btstack_run_loop_get_time_ms(void){return now;}
 #ifndef LINKED_USB_VOLUME
 uint32_t usb_volume_set_revision(void){return revision;}
@@ -108,12 +113,13 @@ uint32_t usb_volume_set_generation(void){return set_generation;}
 static void queue_interim(void){
  if(++registration_generation==0)++registration_generation;
  connection.controller_volume_generation=registration_generation;
+ connection.controller_volume_label=(uint8_t)(registration_generation%15+1);
  connection.controller_volume_active=true;connection.controller_volume_interim=false;
  interim.pending=true;interim.due=now+query_delay;interim.epoch=registration_generation;interim.level=physical;++queries;
 }
 uint8_t avrcp_controller_enable_notification(uint16_t cid,uint8_t event_id){
  assert(cid==sink_volume.cid && event_id==AVRCP_NOTIFICATION_EVENT_VOLUME_CHANGED);
- assert(!connection.controller_volume_active);
+ assert(!connection.controller_volume_active || connection.controller_volume_interim);
  queue_interim();
  return ERROR_CODE_SUCCESS;
 }
@@ -202,6 +208,7 @@ static void fixture(uint8_t level,unsigned mode,bool baseline){
  last_host_set_at=UINT32_MAX;
  ack_delay=host_delay=query_delay=1;queries=0;registration_generation=1;event_generation=0;
  connection.avrcp_cid=7;connection.controller_volume_generation=registration_generation;
+ connection.controller_volume_label=1;
  connection.controller_volume_active=true;
  interim.pending=drop_interim=false;
  audio_owned=profile_connected=accepting=true;control_generation=1;
@@ -215,6 +222,36 @@ static void fixture(uint8_t level,unsigned mode,bool baseline){
 }
 static void assert_native_volume(void) {
  assert(!keys_up && !keys_down);
+}
+static void native_swipes_follow_the_owner(void) {
+ fixture(47,FRACTIONAL_HOST,true);phone_notifications=0;
+ changed(39);advance(20);
+ assert(!phone_notifications && host_db256==bt_volume_to_usb(39));
+ is_usb_streaming=false;phone_owner=true;changed(31);advance(20);
+ assert(phone_notifications==1 && phone_level==31 && host_db256==bt_volume_to_usb(39));
+ host_set(119);advance(20);assert(!absolute_sets && physical==31);
+ phone_owner=false;is_usb_streaming=true;changed(23);advance(20);
+ assert(phone_notifications==1 && host_db256==bt_volume_to_usb(23) && !absolute_sets);
+ controls_allowed=false;changed(15);advance(20);
+ assert(phone_notifications==1 && host_db256==bt_volume_to_usb(23) && !absolute_sets);
+ controls_allowed=true;
+ assert_native_volume();
+}
+static void native_swipes_near_zero(void) {
+ // 9B47 has asymmetric end steps. Preserve the exact bud readback on each route.
+ const uint8_t levels[]={0,7,15,16,8,1,0};
+ for(unsigned phone=0;phone<2;++phone) {
+  fixture(47,FRACTIONAL_HOST,true);
+  phone_notifications=0;phone_owner=phone;is_usb_streaming=!phone;
+  for(unsigned i=0;i<sizeof(levels);++i) {
+   changed(levels[i]);advance(250);
+   assert(physical==levels[i] && !absolute_sets);
+   assert(host_db256==bt_volume_to_usb(phone?47:levels[i]));
+   assert(phone_notifications==(phone?i+1:0));
+   if(phone)assert(phone_level==levels[i]);
+   assert_native_volume();
+  }
+ }
 }
 static void accessory_steps_remain_authoritative(void) {
  fixture(47,FRACTIONAL_HOST,true);
@@ -289,6 +326,16 @@ static void accepted_set_fences_pending_interim(void) {
   uint32_t observation=volume_observation_revision;advance(100);
   assert(physical==80 && sink_volume.confirmed==80 && host_db256==bt_volume_to_usb(80));
   assert(volume_observation_revision==observation && !usb_volume_relay.readback_pending);
+  if(initial) {
+   // Only the SET acknowledgement established gain. The first return's
+   // delayed reading must still be retired on a second takeover.
+   audio_owned=false;bluetooth_volume_ownership_lost();
+   physical=119;audio_owned=true;advance(55);
+   assert(queries==2 && interim.pending);
+   audio_owned=false;bluetooth_volume_ownership_lost();
+   physical=23;audio_owned=true;advance(500);
+   assert(queries==3 && physical==23 && sink_volume.confirmed==23);
+  }
   query_delay=1;changed(72);advance(250);
   assert(physical==72 && sink_volume.confirmed==72 && host_db256==bt_volume_to_usb(72));
   assert(absolute_sets==1);assert_native_volume();
@@ -424,6 +471,29 @@ static void request_host_volume(bool managed,uint32_t token,uint8_t level) {
   uint8_t out[24];assert(host_authority_request(0,3,token,level,out)==DONGLE_ACCEPTED);
  } else host_set(level);
 }
+static void native_readback_hides_the_old_level(void) {
+ fixture(47,FRACTIONAL_HOST,true);
+ query_delay=50;changed(23);
+ decrease_vol_by_key(); // Stepping down from stale 47 would raise 23 to 37.
+ advance(100);assert(!absolute_sets && physical==23);
+ decrease_vol_by_key();advance(20);assert(absolute_sets==1 && physical==13);
+ for(unsigned managed=0;managed<2;++managed) {
+  fixture(47,FRACTIONAL_HOST,true);
+  uint32_t token=managed?acquire_host_authority():0;
+  query_delay=50;changed(23);
+  if(managed) request_host_volume(true,token,47);
+  else {
+   is_usb_streaming=false;phone_owner=true;
+   uint8_t stale;
+   assert(!bridge_phone_get_volume(&stale));
+   assert(bridge_phone_volume(47,now));
+  }
+  // The new explicit SET matches the pre-swipe level, not the actual gain.
+  advance(100);
+  assert(absolute_sets==1 && physical==47 && sink_volume.known && sink_volume.confirmed==47);
+  assert_native_volume();
+ }
+}
 static void ownership_round_trip_between_polls(void) {
  for(unsigned managed=0;managed<2;++managed) {
   fixture(47,FRACTIONAL_HOST,true);
@@ -444,10 +514,10 @@ static void ownership_round_trip_between_polls(void) {
  assert(sink_volume.inflight && absolute_sets==1);
  uint32_t previous_acks=volume_ack_reports;
  // The SET applied before the phone took over and changed the physical gain.
- ack_applied=true;physical=55;
+ ack_applied=true;physical=55;query_delay=150;
  audio_owned=false;bluetooth_volume_ownership_lost();audio_owned=true;
  advance(100);assert(!sink_volume.known && !sink_volume.inflight && volume_ack_reports==previous_acks);
- event_epoch(1,AVRCP_CTYPE_RESPONSE_INTERIM,55,++registration_generation);advance(100);
+ advance(100);assert(queries==1);
  assert(physical==55 && host_db256==bt_volume_to_usb(55) && absolute_sets==1);
 }
 static void overlapping_host_and_accessory_intents(void) {
@@ -796,10 +866,13 @@ static void native_change_fences_undrained_usb_set(void) {
  }
 }
 int main(void) {
+ native_readback_hides_the_old_level();
+ native_swipes_follow_the_owner();
  repair_notification_without_setting_gain();
  native_change_fences_undrained_usb_set();
  grant_validates_the_latest_usb_and_phone_request();
- accessory_steps_remain_authoritative();host_requests_preserve_exact_db_and_actual_clamps();
+ native_swipes_near_zero();accessory_steps_remain_authoritative();
+ host_requests_preserve_exact_db_and_actual_clamps();
  native_observations_keep_receive_order();accepted_set_fences_pending_interim();
  absent_or_stale_readback_never_restores_gain();newer_host_requests_and_stale_receipts();
  pause_reconnect_and_ownership_do_not_replay_gain();standby_volume_on_handoff();ownership_round_trip_between_polls();explicit_host_bridge_remains_isolated();

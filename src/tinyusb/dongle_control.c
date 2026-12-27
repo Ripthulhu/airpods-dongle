@@ -8,6 +8,7 @@
 #include "../btstack/btstack_hci.h"
 #include "../btstack/btstack_avdtp_source.h"
 #include "../btstack/btstack_aacp.h"
+#include "../btstack/phone_relay.h"
 #include "../btstack/phone_sink.h"
 #include "uac.h"
 
@@ -69,6 +70,9 @@ static void execute(control_client_t *c, const uint8_t *p) {
     if (!dongle_command_valid(p, DONGLE_REPORT_SIZE)) c->last_result = DONGLE_MALFORMED;
     else if (dongle_u32(p + DONGLE_COMMAND_OFFSET_CONNECTION_GENERATION) != c->generation ||
              memcmp(p + DONGLE_COMMAND_OFFSET_SELECTED_ADDRESS, selected, DONGLE_COMMAND_SIZE_SELECTED_ADDRESS)) c->last_result = DONGLE_STALE;
+#if !AIRPODS_LEGACY_PHONE_RELAY
+    else if (opcode == DONGLE_COMMAND_OPEN_PHONE_PAIRING) c->last_result = DONGLE_UNSUPPORTED;
+#endif
     else if (dongle_rpc_busy()) c->last_result = DONGLE_BUSY;
     else if (opcode == DONGLE_COMMAND_RECONNECT_AIRPODS) {
         static const uint8_t empty[6];
@@ -83,10 +87,12 @@ static void execute(control_client_t *c, const uint8_t *p) {
         if (!aacp_control_ready()) c->last_result = DONGLE_DISCONNECTED;
         else if (!aacp_control_readback()->anc) c->last_result = DONGLE_UNSUPPORTED;
         else if (!aacp_control_anc(p[DONGLE_COMMAND_OFFSET_ARGUMENT])) c->last_result = DONGLE_BUSY;
+#if AIRPODS_LEGACY_PHONE_RELAY
     } else if (opcode == DONGLE_COMMAND_OPEN_PHONE_PAIRING) {
         if (bt_hci_phone_pairing_busy()) c->last_result = DONGLE_BUSY;
         else if (!bt_hci_phone_pairing_start())
             c->last_result = bt_hci_phone_pairing_busy() ? DONGLE_BUSY : DONGLE_UNSUPPORTED;
+#endif
     }
 }
 void dongle_control_poll(void) {
@@ -102,6 +108,8 @@ void dongle_control_poll(void) {
     for (unsigned client = 0; client < DONGLE_CLIENT_COUNT; ++client) {
         control_client_t *c = &controls[client];
         bool reset = c->seen_epoch != c->epoch;
+        // A host lease cannot survive a USB reset or follow a replaced pair.
+        if (client == DONGLE_CLIENT_USB && (changed || reset)) aacp_stem_stop(0);
         if (reset) {
             c->seen_epoch = c->epoch;
             c->last_sequence = c->last_result = c->last_opcode = 0;
@@ -122,9 +130,11 @@ void dongle_control_poll(void) {
         next[DONGLE_STATUS_OFFSET_FLAGS] = (get_a2dp_connected_flag() ? DONGLE_STATUS_FLAG_A2DP_CONNECTED : 0) |
             (aacp_control_ready() ? DONGLE_STATUS_FLAG_AACP_READY : 0) |
             (check_is_streaming() ? DONGLE_STATUS_FLAG_STREAMING : 0) |
+#if AIRPODS_LEGACY_PHONE_RELAY
             (phone_sink_connected() ? DONGLE_STATUS_FLAG_PHONE_CONNECTED : 0) |
-            (aacp_mic_active() ? DONGLE_STATUS_FLAG_MICROPHONE_ACTIVE : 0) |
             (bt_hci_phone_pairing_active() ? DONGLE_STATUS_FLAG_PHONE_PAIRING : 0) |
+#endif
+            (aacp_mic_active() ? DONGLE_STATUS_FLAG_MICROPHONE_ACTIVE : 0) |
             (get_usb_streaming() ? DONGLE_STATUS_FLAG_USB_PLAYBACK : 0);
         dongle_put32(next + DONGLE_STATUS_OFFSET_CONNECTION_GENERATION, c->generation);
         memcpy(next + DONGLE_STATUS_OFFSET_SELECTED_ADDRESS, selected, DONGLE_STATUS_SIZE_SELECTED_ADDRESS);
@@ -142,12 +152,15 @@ void dongle_control_poll(void) {
         next[DONGLE_STATUS_OFFSET_LAST_COMMAND_RESULT] = c->last_result;
         next[DONGLE_STATUS_OFFSET_LAST_COMMAND_OPCODE] = c->last_opcode;
         // Capability 256: BOOTSEL during audio; 512: confirmed routing handover.
-        uint16_t capabilities = DONGLE_CAPABILITY_PAIR_AND_RECONNECT | DONGLE_CAPABILITY_PHONE_PAIRING |
+        uint16_t capabilities = DONGLE_CAPABILITY_PAIR_AND_RECONNECT |
             DONGLE_CAPABILITY_SETTINGS_TRANSPORT | DONGLE_CAPABILITY_TYPED_FEATURES | DONGLE_CAPABILITY_SETTINGS_WORKFLOW_LEASE |
             DONGLE_CAPABILITY_BATTERY_OBSERVATION_FLAGS | DONGLE_CAPABILITY_USB_HOST_VOLUME_AUTHORITY |
             DONGLE_CAPABILITY_ACTIVE_AUDIO_RUNTIME_UPDATE | DONGLE_CAPABILITY_EXPLICIT_ROUTING_HANDOVER |
             (client==DONGLE_CLIENT_USB ? DONGLE_CAPABILITY_AIRPODS_UPDATE_TRANSPORT : 0) |
             (readback->anc ? DONGLE_CAPABILITY_CONFIRMED_NOISE_CONTROL : 0);
+#if AIRPODS_LEGACY_PHONE_RELAY
+        capabilities |= DONGLE_CAPABILITY_PHONE_PAIRING;
+#endif
         if (client==DONGLE_CLIENT_USB) {
             capabilities |= aacp_pair_lid_status(selected,now);
             if (dongle_playback_conversation_duck((uint32_t)now))

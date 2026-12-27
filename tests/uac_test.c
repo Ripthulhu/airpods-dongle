@@ -424,6 +424,22 @@ static void idle_uses_elapsed_time(void) {
         now += 1000; service(); assert(stops == 2);
     }
 }
+static void returning_packet_precedes_idle_poll(void) {
+    const int16_t pcm[] = {12, -13};
+    for (unsigned gap = USB_PLAYBACK_IDLE_US - 1; gap <= USB_PLAYBACK_IDLE_US + 1; ++gap) {
+        fixture(); open_speaker();
+        interface_alt(ITF_NUM_AUDIO_STREAMING_MIC, 1, false);
+        now = UINT32_MAX - 10000u;
+        assert(packet(pcm, sizeof(pcm), sizeof(pcm), 1));
+        now += gap;
+        // tud_task dispatches OUT before audio_task can expire the old stream.
+        assert(packet(pcm, sizeof(pcm), sizeof(pcm), 1));
+        service();
+        unsigned expired = gap >= USB_PLAYBACK_IDLE_US;
+        assert(stops == expired && starts == 1 + expired);
+        assert(pushes == 2 && speaker_active && usb_mic_requested() && mic_resets == 1);
+    }
+}
 static void lifecycle_stops_both_directions(void) {
     const int16_t pcm[] = {20, -20};
     for (unsigned event = 0; event < 5; ++event) {
@@ -986,7 +1002,7 @@ static void explicit_feedback_lifetime(void) {
     // The endpoint callback can run before audio_task notices playback has stopped.
     now = USB_PLAYBACK_IDLE_US;
     assert(host_feedback_poll() == nominal - 3072 && feedback_queued == nominal);
-    interface_alt(ITF_NUM_AUDIO_STREAMING_SPK, 2, false);
+    interface_alt(ITF_NUM_AUDIO_STREAMING_SPK, AIRPODS_USB_FLOAT ? 2 : 1, false);
     assert(feedback_updates == 5 && feedback_queued == nominal);
     interface_alt(ITF_NUM_AUDIO_STREAMING_SPK, 0, true);
     interface_alt(ITF_NUM_AUDIO_STREAMING_SPK, 0, false);
@@ -1023,6 +1039,7 @@ static void explicit_feedback_recovers_failed_arm(void) {
 
 #ifdef LINKED_USB_VOLUME
 void uac_test_init(void) {fixture();mounted=true;tud_mount_cb();}
+void uac_test_mute(uint8_t value) {assert(feature_set(AUDIO_FU_CTRL_MUTE,0,&value,1));}
 void uac_test_set(int16_t db256) {host_volume(db256);}
 int16_t uac_test_get(void) {return read_volume();}
 unsigned uac_test_notifications(void) {service();return notifications;}
@@ -1049,6 +1066,7 @@ int main(void) {
     mute_preserves_volume_and_stereo();
     playback_ownership_edges();
     idle_uses_elapsed_time();
+    returning_packet_precedes_idle_poll();
     lifecycle_stops_both_directions();
     microphone_fills_one_host_frame();
     volume_notifications_coalesce_and_retry();

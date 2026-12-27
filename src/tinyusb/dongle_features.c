@@ -5,9 +5,13 @@
 #include "../btstack/btstack_aacp.h"
 #include "../btstack/btstack_avdtp_source.h"
 #include "../btstack/btstack_hci.h"
+#include "../btstack/radio_study.h"
 #include "../btstack/dongle_finder.h"
 #include "../btstack/btstack_ble_scan.h"
+#include "../btstack/phone_relay.h"
+#if AIRPODS_LEGACY_PHONE_RELAY
 #include "../btstack/phone_sink.h"
+#endif
 #include "../btstack/volume_authority.h"
 #if AIRPODS_HEAD_TRACKING
 #include "../btstack/head_motion.h"
@@ -86,6 +90,102 @@ static uint16_t firmware_info(uint8_t *out,uint16_t capacity) {
     return DONGLE_FIRMWARE_VERSION_SIZE;
 }
 
+static uint8_t stem_shortcuts(uint8_t client, const uint8_t *p, uint16_t size,
+                             uint8_t *out, uint16_t capacity, uint16_t *length) {
+    if (client != DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+    if (size != DONGLE_STEM_SHORTCUTS_REQUEST_SIZE || capacity < DONGLE_STEM_SHORTCUTS_STATUS_SIZE)
+        return DONGLE_RPC_ERROR_MALFORMED;
+    uint8_t action = p[DONGLE_STEM_SHORTCUTS_OFFSET_ACTION];
+    uint32_t session = dongle_u32(p + DONGLE_STEM_SHORTCUTS_OFFSET_CONTROL_SESSION);
+    uint32_t owner = dongle_u32(p + DONGLE_STEM_SHORTCUTS_OFFSET_OWNER);
+    uint32_t ack = dongle_u32(p + DONGLE_STEM_SHORTCUTS_OFFSET_ACK);
+    bool probe = action == DONGLE_STEM_SHORTCUTS_ACTION_PROBE;
+    bool renew = action == DONGLE_STEM_SHORTCUTS_ACTION_RENEW;
+    bool previous = action == DONGLE_STEM_SHORTCUTS_ACTION_PREVIOUS;
+    if (action > DONGLE_STEM_SHORTCUTS_ACTION_PREVIOUS || (previous ? !ack : (!renew && ack)) ||
+        (probe ? (session || owner) : (!session || !owner))) return DONGLE_RPC_ERROR_MALFORMED;
+    if (!aacp_control_ready() || !aacp_control_session()) return DONGLE_RPC_ERROR_DISCONNECTED;
+    aacp_stem_state_t state = aacp_stem_state();
+    if (!probe) {
+        if (session != state.session) return DONGLE_RPC_ERROR_STALE;
+        if (renew) {
+            if (!(state.flags & DONGLE_STEM_SHORTCUTS_STATUS_FLAG_SUPPORTED))
+                return DONGLE_RPC_ERROR_UNSUPPORTED;
+            if (!aacp_stem_renew(session, owner, ack)) return DONGLE_RPC_ERROR_BUSY;
+        } else if (previous) {
+            uint8_t result = aacp_stem_previous(session, owner, ack);
+            if (result) return result;
+        } else {
+            if (state.owner && owner != state.owner) return DONGLE_RPC_ERROR_STALE;
+            aacp_stem_stop(owner);
+        }
+        state = aacp_stem_state();
+    }
+
+    // The request aliases the response. A probe cannot consume or reveal another client's events.
+    memset(out, 0, DONGLE_STEM_SHORTCUTS_STATUS_SIZE);
+    out[DONGLE_STEM_SHORTCUTS_STATUS_OFFSET_VERSION] = DONGLE_STEM_SHORTCUTS_STATUS_VERSION;
+    dongle_put32(out + DONGLE_STEM_SHORTCUTS_STATUS_OFFSET_CONTROL_SESSION, state.session);
+    out[DONGLE_STEM_SHORTCUTS_STATUS_OFFSET_FLAGS] = state.flags &
+        (DONGLE_STEM_SHORTCUTS_STATUS_FLAG_SUPPORTED | DONGLE_STEM_SHORTCUTS_STATUS_FLAG_ELIGIBLE);
+    if (renew) {
+        if (owner != state.owner || session != state.session) return DONGLE_RPC_ERROR_STALE;
+        out[DONGLE_STEM_SHORTCUTS_STATUS_OFFSET_FLAGS] = state.flags;
+        dongle_put32(out + DONGLE_STEM_SHORTCUTS_STATUS_OFFSET_OWNER, state.owner);
+        if (state.event) {
+            out[DONGLE_STEM_SHORTCUTS_STATUS_OFFSET_EVENT] = state.event;
+            out[DONGLE_STEM_SHORTCUTS_STATUS_OFFSET_BUD] = state.bud;
+            dongle_put32(out + DONGLE_STEM_SHORTCUTS_STATUS_OFFSET_SEQUENCE, state.sequence);
+            out[DONGLE_STEM_SHORTCUTS_STATUS_OFFSET_AGE_MS] = (uint8_t)state.age_ms;
+            out[DONGLE_STEM_SHORTCUTS_STATUS_OFFSET_AGE_MS + 1] = (uint8_t)(state.age_ms >> 8);
+        }
+    }
+    *length = DONGLE_STEM_SHORTCUTS_STATUS_SIZE;
+    return 0;
+}
+
+static uint8_t heart_rate(uint8_t client, const uint8_t *p, uint16_t size,
+                          uint8_t *out, uint16_t capacity, uint16_t *length) {
+    if (client != DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+    if (size != DONGLE_HEART_RATE_REQUEST_SIZE || capacity < DONGLE_HEART_RATE_STATUS_SIZE)
+        return DONGLE_RPC_ERROR_MALFORMED;
+    uint8_t action = p[DONGLE_HEART_RATE_OFFSET_ACTION];
+    uint32_t session = dongle_u32(p + DONGLE_HEART_RATE_OFFSET_CONTROL_SESSION);
+    uint32_t owner = dongle_u32(p + DONGLE_HEART_RATE_OFFSET_OWNER);
+    bool probe = action == DONGLE_HEART_RATE_ACTION_PROBE;
+    if (action > DONGLE_HEART_RATE_ACTION_STOP || (probe ? (session || owner) : (!session || !owner)))
+        return DONGLE_RPC_ERROR_MALFORMED;
+    aacp_heart_rate_state_t state = {0};
+    uint8_t result = aacp_heart_rate_request(action, session, owner, &state);
+    if (result) return result;
+    bool active = action == DONGLE_HEART_RATE_ACTION_START || action == DONGLE_HEART_RATE_ACTION_RENEW;
+    uint8_t flags = state.flags & DONGLE_HEART_RATE_STATUS_FLAG_SUPPORTED;
+    if (!state.session || (!probe && state.session != session)) return DONGLE_RPC_ERROR_STALE;
+    if (active && (!flags || !(state.flags & DONGLE_HEART_RATE_STATUS_FLAG_ACTIVE) || state.owner != owner))
+        return DONGLE_RPC_ERROR_STALE;
+
+    // Only the renewing owner can receive a sample. Probe and Stop omit even the owner.
+    memset(out, 0, DONGLE_HEART_RATE_STATUS_SIZE);
+    out[DONGLE_HEART_RATE_STATUS_OFFSET_VERSION] = DONGLE_HEART_RATE_STATUS_VERSION;
+    out[DONGLE_HEART_RATE_STATUS_OFFSET_LENGTH] = DONGLE_HEART_RATE_STATUS_SIZE;
+    dongle_put32(out + DONGLE_HEART_RATE_STATUS_OFFSET_CONTROL_SESSION, state.session);
+    if (active) {
+        flags |= DONGLE_HEART_RATE_STATUS_FLAG_ACTIVE;
+        dongle_put32(out + DONGLE_HEART_RATE_STATUS_OFFSET_OWNER, owner);
+    }
+    if (action == DONGLE_HEART_RATE_ACTION_RENEW && (state.flags & DONGLE_HEART_RATE_STATUS_FLAG_VALID) &&
+        state.sequence && state.age_ms < DONGLE_HEART_RATE_STATUS_MAX_AGE_MS &&
+        state.bpm >= DONGLE_HEART_RATE_STATUS_MIN_BPM && state.bpm <= DONGLE_HEART_RATE_STATUS_MAX_BPM) {
+        flags |= DONGLE_HEART_RATE_STATUS_FLAG_VALID;
+        out[DONGLE_HEART_RATE_STATUS_OFFSET_BPM] = state.bpm;
+        dongle_put32(out + DONGLE_HEART_RATE_STATUS_OFFSET_SEQUENCE, state.sequence);
+        dongle_put32(out + DONGLE_HEART_RATE_STATUS_OFFSET_AGE_MILLISECONDS, state.age_ms);
+    }
+    out[DONGLE_HEART_RATE_STATUS_OFFSET_FLAGS] = flags;
+    *length = DONGLE_HEART_RATE_STATUS_SIZE;
+    return 0;
+}
+
 // Maps report-2 style results to report-3 failure codes; zero means success.
 static uint8_t error(uint8_t result) {
     switch(result){
@@ -143,6 +243,32 @@ uint8_t dongle_features_request(uint8_t client,const uint8_t *p,uint16_t size,
             if(size!=1)return DONGLE_RPC_ERROR_MALFORMED;
             *length=dongle_playback_status(out,capacity);return *length?0:DONGLE_RPC_ERROR_UNSUPPORTED;
         case DONGLE_FEATURE_READ_AUDIO_TRACE:
+#if AIRPODS_RADIO_STUDY
+            if (size==2 && p[1]==8) {
+                if (client!=DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+                *length=radio_returns_pack(out,capacity);
+                return *length ? 0 : DONGLE_RPC_ERROR_UNSUPPORTED;
+            }
+            if (size==2 && (p[1]==TIMING_READ || p[1]==TIMING_CLOCK ||
+                            p[1]==TIMING_RETRIES || p[1]==TIMING_REQUEST_RETRIES ||
+                            p[1]==TIMING_DETAIL || p[1]==TIMING_REQUEST_DETAIL ||
+                            p[1]==TIMING_CHANNELS || p[1]==TIMING_CHANNEL_RX ||
+                            p[1]==TIMING_CHANNEL_SURVEY)) {
+                if (client!=DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+                *length=bt_hci_radio_timing(out,capacity,p[1]);
+                return *length ? 0 : DONGLE_RPC_ERROR_UNSUPPORTED;
+            }
+            if (size==2 && p[1]==5) {
+                if (client!=DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+                *length=radio_study_pack(out,capacity);
+                return *length ? 0 : DONGLE_RPC_ERROR_UNSUPPORTED;
+            }
+#endif
+            if (size==2 && p[1]==4) {
+                if (client!=DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+                *length=dongle_playback_incident(out,capacity);
+                return *length ? 0 : DONGLE_RPC_ERROR_UNSUPPORTED;
+            }
             if (size==2 && p[1]==3) {
                 if (client!=DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
                 *length=dongle_playback_usb_queue(out,capacity);
@@ -166,7 +292,11 @@ uint8_t dongle_features_request(uint8_t client,const uint8_t *p,uint16_t size,
             dongle_playback_inspect_enable(p[1]!=0);return 0;
         case DONGLE_FEATURE_READ_PHONE_INPUT_COUNTERS:
             if(size!=1)return DONGLE_RPC_ERROR_MALFORMED;
+#if AIRPODS_LEGACY_PHONE_RELAY
             *length=phone_sink_diagnostics(out,capacity);return *length?0:DONGLE_RPC_ERROR_UNSUPPORTED;
+#else
+            return DONGLE_RPC_ERROR_UNSUPPORTED;
+#endif
         case DONGLE_FEATURE_READ_PHYSICAL_VOLUME:
             if(size!=1 || capacity<DONGLE_PHYSICAL_VOLUME_SIZE)return DONGLE_RPC_ERROR_MALFORMED;
             *length=dongle_volume_snapshot(client,out,capacity);return *length?0:DONGLE_RPC_ERROR_UNSUPPORTED;
@@ -227,6 +357,18 @@ uint8_t dongle_features_request(uint8_t client,const uint8_t *p,uint16_t size,
             *length = DONGLE_GAME_BUFFER_SIZE;
             return 0;
         }
+        case DONGLE_FEATURE_STEM_SHORTCUTS:
+            return stem_shortcuts(client, p, size, out, capacity, length);
+        case DONGLE_FEATURE_HEART_RATE:
+            return heart_rate(client, p, size, out, capacity, length);
+        case DONGLE_FEATURE_CASE_FINDER:
+            if (client != DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
+            if (size != DONGLE_CASE_FINDER_REQUEST_SIZE || capacity < DONGLE_NEARBY_FINDER_SIZE)
+                return DONGLE_RPC_ERROR_MALFORMED;
+            result = dongle_case_finder_request(p[DONGLE_CASE_FINDER_OFFSET_ACTION],out);
+            if (result != DONGLE_ACCEPTED) return error(result);
+            *length = DONGLE_NEARBY_FINDER_SIZE;
+            return 0;
         case DONGLE_FEATURE_PRIMARY_STATUS: {
             if (client != DONGLE_CLIENT_USB) return DONGLE_RPC_ERROR_UNSUPPORTED;
             if (size != 1 || capacity < DONGLE_PRIMARY_STATUS_SIZE) return DONGLE_RPC_ERROR_MALFORMED;

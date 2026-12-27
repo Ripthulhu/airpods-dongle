@@ -9,12 +9,16 @@
 #include "pico/stdlib.h"
 
 #include "btstack_hci.h"
+#include "radio_study.h"
 #include "peer_address.h"
 #include "btstack_avdtp_source.h"
 #include "btstack_ble_scan.h"
+#include "case_find.h"
 #include "btstack_aacp.h"
+#include "media_session.h"
 #include "phone_sink.h"
 #include "phone_call.h"
+#include "../tinyusb/airpods_update.h"
 #include "../tinyusb/uac.h"
 #include "../pico_w_led.h"
 #include "../slot_storage.h"
@@ -33,15 +37,17 @@ static bool device_addr_bonded[2];
 static bool scan_active;
 static bool selected_bonded;
 
+#define MEDIA_FLUSH_COMPARISON_MS 120000u
+#if AIRPODS_LEGACY_PHONE_RELAY
 #define PHONE_TAG 0x4150484eu // APHN, independent of APSL and BTstack bond records.
 #define PHONE_PAIRING_MS 120000u
-#define MEDIA_FLUSH_COMPARISON_MS 120000u
 static bd_addr_t phone_address, phone_candidate;
 static bool phone_bonded, phone_pairing, phone_storage_supported;
 static uint32_t phone_pairing_since;
 static uint32_t phone_session_generation;
 static uint16_t phone_session_handle = HCI_CON_HANDLE_INVALID;
 static bd_addr_t phone_session_address;
+#endif
 static uint16_t credit_raw_acl_count, credit_raw_acl_length;
 static bool credit_buffer_known;
 static struct {
@@ -97,6 +103,16 @@ static uint32_t radio_epoch;
 static void controller_reply_wait(uint32_t since) {
     if ((uint32_t)(btstack_run_loop_get_time_ms() - since) >= CONTROLLER_REPLY_LIMIT_MS)
         panic("Controller command reply stalled for 35000 ms");
+}
+// A rejected command can end with only an opcode and error. A short success
+// never substitutes for the expected response or the connection's handle.
+static uint8_t command_rejection(const uint8_t *p, uint16_t size, uint16_t opcode) {
+    if (size != 6) return 0;
+    if (p[0] == HCI_EVENT_COMMAND_STATUS && hci_event_command_status_get_command_opcode(p) == opcode)
+        return p[2];
+    if (p[0] == HCI_EVENT_COMMAND_COMPLETE && ((uint16_t)p[3] | (uint16_t)p[4] << 8) == opcode)
+        return p[5];
+    return 0;
 }
 static const uint16_t radio_opcodes[5]={HCI_OPCODE_HCI_READ_RSSI,HCI_OPCODE_HCI_READ_LINK_QUALITY,
     HCI_OPCODE_HCI_READ_TRANSMIT_POWER_LEVEL,HCI_OPCODE_HCI_READ_TRANSMIT_POWER_LEVEL,0x1406};
@@ -199,15 +215,15 @@ static void priority_reconcile(enum priority_reason enable_reason) {
     if (session && !priority_stream_session) priority_stream_session = session;
     bool wanted = acl && session && session == priority_stream_session && acl->state == OPEN && acl->address_type == BD_ADDR_TYPE_ACL &&
         !memcmp(acl->address, device_addr, 6) && gap_security_level(acl->con_handle) >= LEVEL_2;
-    if (priority.requested && (!wanted || priority.handle != acl->con_handle ||
-        priority.media_cid != cid || priority.session != session)) {
+    bool same_scope = wanted && priority.handle == acl->con_handle &&
+        priority.media_cid == cid && priority.session == session;
+    if (priority.requested && !same_scope) {
         priority.requested = false;
         priority.reason = PRIORITY_SCOPE_LOST;
     }
-    // An old link's write or restoration must finish before acquiring the new scope.
-    bool same_scope_high = wanted && priority.confirmed == 1 && priority.failed && !priority.sent &&
-        priority.handle == acl->con_handle && priority.session == session && priority.media_cid == cid;
-    if (wanted && !priority.requested && !priority.pending && (priority.confirmed != 1 || same_scope_high)) {
+    // The same stream can keep high if its restore lacked command credit or failed.
+    // A submitted restore must finish, and a different scope must start from normal.
+    if (wanted && !priority.requested && !priority.pending && (priority.confirmed != 1 || same_scope)) {
         if (priority.handle != acl->con_handle || memcmp(priority.address, device_addr, 6)) {
             priority_forget(PRIORITY_ARM);
             priority.handle = acl->con_handle;
@@ -238,6 +254,13 @@ static void priority_reconcile(enum priority_reason enable_reason) {
 static void priority_poll(void) { priority_reconcile(PRIORITY_ARM); }
 
 void bt_hci_priority_transition(enum priority_reason reason) {
+#if AIRPODS_EXPERIMENTAL_RADIO0076 && AIRPODS_TEST_USB_A2DP_PRIORITY
+    if (reason == PRIORITY_OFF) {
+        // The same USB stream may still qualify. Avoid sending low then high on one link.
+        priority_poll();
+        return;
+    }
+#endif
     if (reason == PRIORITY_START) {
         uint16_t cid = 0;
         (void)dongle_playback_priority_scope(&cid);
@@ -255,7 +278,8 @@ void bt_hci_priority_transition(enum priority_reason reason) {
         priority_stream_session = session;
     } else if (reason == PRIORITY_ARM || reason == PRIORITY_OFF) {
         priority_declined = false;
-    } else {
+    } else if (reason != PRIORITY_USB_LOST) {
+        // A short USB suspend can resume on the same channel without another AVDTP Start.
         priority_stream_cid = 0;
     }
     if (reason != PRIORITY_ARM && reason != PRIORITY_START && priority.requested) {
@@ -285,11 +309,13 @@ static void priority_event(const uint8_t *p, uint16_t size) {
     }
 }
 
+#if AIRPODS_LEGACY_PHONE_RELAY
 typedef struct {
     uint8_t version;
     uint8_t address[6];
 } phone_record_t;
 _Static_assert(sizeof(phone_record_t) == 7, "phone identity layout changed");
+#endif
 
 static bool airpods_address(const uint8_t address[6]) {
     return peer_address_valid(address) &&
@@ -304,6 +330,23 @@ static bool airpods_key_saved(bd_addr_t address) {
 }
 bool bt_hci_selected_bond(const uint8_t address[6]) {
     return selected_bonded && memcmp(device_addr,address,6)==0;
+}
+
+static bool acl_transitioning(const uint8_t address[6]) {
+    const hci_connection_t *c = hci_connection_for_bd_addr_and_type(address, BD_ADDR_TYPE_ACL);
+    return c && c->state != OPEN;
+}
+
+bool bt_hci_case_available(const uint8_t address[6]) {
+    // Initiating LE uses a much wider scan window than passive observation.
+    // Keep audio, flash updates and classic connection changes first in line.
+    return selected_bonded && !scan_active && !airpods_address(address) &&
+#if AIRPODS_LEGACY_PHONE_RELAY
+        !phone_pairing && (!phone_bonded || (memcmp(address, phone_address, 6) && !acl_transitioning(phone_address))) &&
+#endif
+        !dongle_audio_busy() && !airpods_update_active() &&
+        !media_session_profile_change_pending() && !aacp_takeover_pending(device_addr) &&
+        !acl_transitioning(device_addr);
 }
 
 static void media_flush_forget(void) {
@@ -415,6 +458,8 @@ static void media_flush_poll(void) {
     }
 }
 static void media_flush_event(const uint8_t *p, uint16_t size) {
+    uint8_t error = media_flush_pending.active ?
+        command_rejection(p, size, HCI_OPCODE_HCI_WRITE_AUTOMATIC_FLUSH_TIMEOUT) : 0;
     if (p[0] == BTSTACK_EVENT_STATE && size >= 3 && p[2] != HCI_STATE_WORKING) {
         media_flush_forget();
         media_flush_pending.active = false;
@@ -424,23 +469,24 @@ static void media_flush_event(const uint8_t *p, uint16_t size) {
         for (unsigned i = 0; i < 2; ++i)
             if (media_flush_links[i].handle == handle) media_flush_links[i].handle = HCI_CON_HANDLE_INVALID;
         if (media_flush.handle == handle) media_flush_forget();
-    } else if (p[0] == HCI_EVENT_COMMAND_COMPLETE && size == 8 &&
-        ((uint16_t)p[3] | (uint16_t)p[4] << 8) == HCI_OPCODE_HCI_WRITE_AUTOMATIC_FLUSH_TIMEOUT) {
-        uint16_t handle = (uint16_t)p[6] | (uint16_t)p[7] << 8;
+    } else if (error || (p[0] == HCI_EVENT_COMMAND_COMPLETE && size == 8 &&
+        ((uint16_t)p[3] | (uint16_t)p[4] << 8) == HCI_OPCODE_HCI_WRITE_AUTOMATIC_FLUSH_TIMEOUT)) {
+        uint16_t handle = error ? media_flush_pending.handle : (uint16_t)p[6] | (uint16_t)p[7] << 8;
         (void)media_flush_bind();
         if (media_flush_pending.active && media_flush_pending.handle == handle) {
+            uint8_t status = error ? error : p[5];
             media_flush_pending.active = false;
-            if (p[5] == ERROR_CODE_SUCCESS) {
+            if (status == ERROR_CODE_SUCCESS) {
                 for (unsigned i = 0; i < 2; ++i)
                     if (media_flush_links[i].handle == handle &&
                         media_flush_links[i].epoch == media_flush_pending.link_epoch)
                         media_flush_links[i].confirmed_ms = media_flush_pending.milliseconds;
             }
             if (media_flush_pending.epoch != media_flush.epoch) return;
-            media_flush.status = p[5];
-            media_flush.failed = p[5] != ERROR_CODE_SUCCESS &&
+            media_flush.status = status;
+            media_flush.failed = status != ERROR_CODE_SUCCESS &&
                 media_flush.desired_ms == media_flush_pending.milliseconds;
-            if (p[5] == ERROR_CODE_SUCCESS) {
+            if (status == ERROR_CODE_SUCCESS) {
                 media_flush.confirmed_ms = media_flush_pending.milliseconds;
             }
             return;
@@ -552,20 +598,22 @@ static void media_packet_poll(void) {
     }
 }
 static void media_packet_event(const uint8_t *p, uint16_t size) {
+    uint8_t error = media_packet_pending.active ?
+        command_rejection(p, size, HCI_OPCODE_HCI_CHANGE_CONNECTION_PACKET_TYPE) : 0;
     if (p[0] == BTSTACK_EVENT_STATE && size >= 3 && p[2] != HCI_STATE_WORKING) {
         media_packets[0].handle = media_packets[1].handle = HCI_CON_HANDLE_INVALID;
         media_packet_pending.active = false;
     } else if (p[0] == HCI_EVENT_DISCONNECTION_COMPLETE && size == 6 && p[2] == 0) {
         int index = media_packet_index((uint16_t)p[3] | (uint16_t)p[4] << 8);
         if (index >= 0) media_packets[index].handle = HCI_CON_HANDLE_INVALID;
-    } else if (media_packet_pending.active && p[0] == HCI_EVENT_COMMAND_STATUS && size == 6 &&
-        ((uint16_t)p[4] | (uint16_t)p[5] << 8) == HCI_OPCODE_HCI_CHANGE_CONNECTION_PACKET_TYPE) {
-        media_packet_pending.accepted = p[2] == ERROR_CODE_SUCCESS;
-        if (media_packet_pending.accepted) return;
+    } else if (media_packet_pending.active && p[0] == HCI_EVENT_COMMAND_STATUS && size == 6 && !p[2] &&
+        hci_event_command_status_get_command_opcode(p) == HCI_OPCODE_HCI_CHANGE_CONNECTION_PACKET_TYPE) {
+        media_packet_pending.accepted = true;
+    } else if (error && !media_packet_pending.accepted) {
         media_packet_pending.active = false;
         int index = media_packet_index(media_packet_pending.handle);
         if (index >= 0 && media_packets[index].epoch == media_packet_pending.epoch) {
-            media_packets[index].status = p[2];
+            media_packets[index].status = error;
             media_packets[index].failed = media_packet_pending.baseline ||
                 media_packet_equal(media_packets[index].desired, media_packet_pending.mask);
         }
@@ -596,6 +644,9 @@ static void radio_reset(void) {
     if (!++radio_epoch) ++radio_epoch;
     radio.data.epoch=radio_epoch;
     radio.data.handle=HCI_CON_HANDLE_INVALID;
+#if AIRPODS_RADIO_STUDY
+    radio_study_bind(UINT16_MAX,radio.data.epoch);
+#endif
 }
 static bool radio_bind(void) {
     hci_connection_t *connection=peer_address_valid(device_addr) ?
@@ -607,11 +658,19 @@ static bool radio_bind(void) {
     }
     if (radio.data.handle!=connection->con_handle || memcmp(radio.address,connection->address,6)) {
         radio_reset();radio.data.handle=connection->con_handle;
+#if AIRPODS_RADIO_STUDY
+        radio_study_bind(connection->con_handle,radio.data.epoch);
+#endif
         memcpy(radio.address,connection->address,6);
     }
     return true;
 }
-void bt_hci_radio_active(bool active) {radio.data.active=radio_bind() && active;}
+void bt_hci_radio_active(bool active) {
+    radio.data.active=radio_bind() && active;
+#if AIRPODS_RADIO_STUDY
+    if (!radio.data.active) radio_study_interrupted();
+#endif
+}
 bool bt_hci_radio_diagnostics(bt_hci_radio_diagnostics_t *out) {
     if (!out) return false;
     bool connected=radio_bind();
@@ -625,7 +684,10 @@ static void radio_error(uint8_t status) {
     if (radio_pending.epoch!=radio.data.epoch) return;
     uint8_t bit=1u<<radio_pending.field;
     radio.data.valid&=~bit;
-    if (status==0x01 || status==0x11) radio.data.unavailable|=bit;
+    if (status==0x01 || status==0x11) {
+        radio.data.failed&=~bit; // A late definitive reply supersedes the one-second timeout.
+        radio.data.unavailable|=bit;
+    }
     else radio.data.failed|=bit;
 }
 static void radio_poll(void) {
@@ -675,9 +737,12 @@ static void radio_event(const uint8_t *p,uint16_t size) {
         for (unsigned i=0;i<p[2];++i)
             if ((((uint16_t)p[3+4*i]|(uint16_t)p[4+4*i]<<8)&0x0fffu)==radio.data.handle)
                 radio.data.completed_packets+=(uint16_t)p[5+4*i]|(uint16_t)p[6+4*i]<<8;
-    if (!radio_pending.active || p[0]!=HCI_EVENT_COMMAND_COMPLETE || size<6 ||
-        ((uint16_t)p[3]|(uint16_t)p[4]<<8)!=radio_opcodes[radio_pending.field]) return;
-    if (p[5]) {radio_error(p[5]);radio_pending.active=false;return;}
+    if (!radio_pending.active) return;
+    uint16_t opcode=radio_opcodes[radio_pending.field];
+    bool complete=p[0]==HCI_EVENT_COMMAND_COMPLETE && size>=6 && ((uint16_t)p[3]|(uint16_t)p[4]<<8)==opcode;
+    uint8_t error=complete ? p[5] : command_rejection(p,size,opcode);
+    if (error) {radio_error(error);radio_pending.active=false;return;}
+    if (!complete) return;
     uint16_t expected=radio_pending.field==4?19:9;
     if (size!=expected || ((uint16_t)p[6]|(uint16_t)p[7]<<8)!=radio_pending.handle) return;
     radio_pending.active=false;
@@ -696,6 +761,7 @@ static void radio_event(const uint8_t *p,uint16_t size) {
     radio.data.failed&=~(1u<<field);radio.data.valid|=1u<<field;
 }
 
+#if AIRPODS_LEGACY_PHONE_RELAY
 static void phone_load(void) {
     const btstack_tlv_t *tlv;
     void *context;
@@ -717,8 +783,9 @@ static void phone_load(void) {
     link_key_type_t type;
     phone_bonded = gap_get_link_key_for_bd_addr(phone_address, key, &type);
 }
+#endif
 
-static bool phone_pairing_audio_busy(void) {
+static bool hci_audio_busy(void) {
     return get_usb_streaming() || usb_mic_requested() || aacp_mic_active() || phone_sink_active() || phone_call_active();
 }
 
@@ -741,15 +808,21 @@ static void credit_event(const uint8_t *p, uint16_t size) {
         credit_roles[0].armed = credit_roles[1].armed = false;
     } else if (p[0] == HCI_EVENT_NUMBER_OF_COMPLETED_PACKETS && size >= 3 && size == 3u + p[2] * 4u) {
         uint32_t now = btstack_run_loop_get_time_ms();
-        bool active = phone_pairing_audio_busy();
+        bool active = hci_audio_busy();
         for (unsigned offset = 3; offset < size; offset += 4) {
             uint16_t handle = credit_u16(p + offset) & 0x0fffu;
             hci_connection_t *connection = hci_connection_for_handle(handle);
             if (connection == NULL || connection->address_type != BD_ADDR_TYPE_ACL) continue;
-            int role = memcmp(connection->address, device_addr, 6) == 0 ? 0 :
-                ((peer_address_valid(phone_address) && memcmp(connection->address, phone_address, 6) == 0) ||
-                 (peer_address_valid(phone_candidate) && memcmp(connection->address, phone_candidate, 6) == 0)) ? 1 : -1;
-            if (role < 0) continue;
+            unsigned role = 0;
+            if (memcmp(connection->address, device_addr, 6)) {
+#if AIRPODS_LEGACY_PHONE_RELAY
+                if ((peer_address_valid(phone_address) && memcmp(connection->address, phone_address, 6) == 0) ||
+                    (peer_address_valid(phone_candidate) && memcmp(connection->address, phone_candidate, 6) == 0))
+                    role = 1;
+                else
+#endif
+                    continue;
+            }
             uint16_t completed = credit_u16(p + offset + 2);
             credit_roles[role].totals.events = credit_add(credit_roles[role].totals.events, 1);
             credit_roles[role].totals.packets = credit_add(credit_roles[role].totals.packets, completed);
@@ -800,6 +873,56 @@ bool bt_hci_playback_queue(uint32_t *slots, uint32_t *age_ms) {
     return true;
 }
 
+#if AIRPODS_RADIO_STUDY
+static bool timing_eligible(const hci_connection_t *link) {
+    return link && link->state==OPEN && link->role==HCI_ROLE_MASTER && !link->connection_mode &&
+        radio.data.active && get_usb_streaming() && !usb_mic_requested() &&
+        !aacp_mic_active() && !phone_sink_active() && !phone_call_active();
+}
+
+void bt_hci_radio_context(uint8_t *level, uint8_t *channels, uint32_t *age_ms) {
+    *level = priority.handle==radio.data.handle && !priority.pending ? priority.confirmed : UINT8_MAX;
+    *channels = UINT8_MAX;
+    *age_ms = UINT32_MAX;
+    if (!(radio.data.valid & (1u << 4))) return;
+    *age_ms = btstack_run_loop_get_time_ms() - radio.sampled_at[4];
+    *channels = 0;
+    if (radio.data.afh_mode)
+        for (unsigned i=0; i<10; ++i) *channels += __builtin_popcount(radio.data.afh_map[i]);
+}
+
+bool bt_hci_radio_map(uint8_t *mode, uint8_t map[10], uint32_t *age_ms) {
+    if (!(radio.data.valid & (1u << 4))) return false;
+    *mode=radio.data.afh_mode;
+    memcpy(map,radio.data.afh_map,10);
+    *age_ms=btstack_run_loop_get_time_ms()-radio.sampled_at[4];
+    return true;
+}
+
+uint16_t bt_hci_radio_timing(uint8_t *out, uint16_t capacity, uint8_t selector) {
+    const hci_connection_t *link = radio_bind() ? hci_connection_for_handle(radio.data.handle) : NULL;
+    uint8_t level = link && priority.handle==radio.data.handle && !priority.pending ?
+        priority.confirmed : UINT8_MAX;
+    bool eligible=timing_eligible(link);
+    if (selector==TIMING_RETRIES || selector==TIMING_REQUEST_RETRIES ||
+        selector==TIMING_DETAIL || selector==TIMING_REQUEST_DETAIL || selector==TIMING_CHANNELS ||
+        selector==TIMING_CHANNEL_RX || selector==TIMING_CHANNEL_SURVEY)
+        eligible=eligible && !dongle_playback_game_timing();
+    return radio_timing_pack(out,capacity,selector,level,link ? link->connection_mode : UINT8_MAX,
+                             link ? link->role : UINT8_MAX,eligible);
+}
+
+void bt_hci_radio_study_wait(uint32_t wait_ms, bool mic, bool game) {
+    uint32_t slots, age;
+    if (!radio_bind() || !bt_hci_playback_queue(&slots, &age)) return;
+    const hci_connection_t *link = hci_connection_for_handle(radio.data.handle);
+    if (!link) return;
+    uint8_t level = priority.handle == radio.data.handle && !priority.pending ?
+        priority.confirmed : UINT8_MAX;
+    radio_study_wait(wait_ms, slots, mic, game, level, link->connection_mode, link->role);
+}
+#endif
+
 bool bt_hci_credit_diagnostics(bt_hci_credit_diagnostics_t *out) {
     if (out == NULL) return false;
     memset(out, 0, sizeof(*out));
@@ -813,9 +936,14 @@ bool bt_hci_credit_diagnostics(bt_hci_credit_diagnostics_t *out) {
     out->media_flush_pending = media_flush_pending.active;
     out->media_flush_failed = media_flush.failed;
     credit_link(device_addr, &out->airpods_handle, &out->airpods_local_role);
+#if AIRPODS_LEGACY_PHONE_RELAY
     credit_link(phone_address, &out->phone_handle, &out->phone_local_role);
     if (out->phone_handle == HCI_CON_HANDLE_INVALID)
         credit_link(phone_candidate, &out->phone_handle, &out->phone_local_role);
+#else
+    out->phone_handle = HCI_CON_HANDLE_INVALID;
+    out->phone_local_role = UINT8_MAX;
+#endif
     out->media_packet_requested = out->media_packet_normal = out->media_packet_desired =
         out->media_packet_confirmed = UINT16_MAX;
     out->media_packet_status = UINT8_MAX;
@@ -839,14 +967,15 @@ bool bt_hci_credit_diagnostics(bt_hci_credit_diagnostics_t *out) {
     return credit_buffer_known;
 }
 
+#if AIRPODS_LEGACY_PHONE_RELAY
 bool bt_hci_phone_pairing_busy(void) {
-    return phone_pairing_audio_busy() || dongle_playback_transitioning();
+    return hci_audio_busy() || dongle_playback_transitioning();
 }
 
 bool bt_hci_phone_pairing_active(void) {
     return phone_pairing &&
         // An idle suspend/start must not revoke an already opened pairing window.
-        !phone_pairing_audio_busy() &&
+        !hci_audio_busy() &&
         (uint32_t)(btstack_run_loop_get_time_ms() - phone_pairing_since) < PHONE_PAIRING_MS;
 }
 
@@ -863,16 +992,27 @@ static void phone_pairing_stop(void) {
         if (connection != NULL) gap_disconnect(connection->con_handle);
     }
 }
+#endif
 
 void bt_hci_phone_poll(void) {
     media_packet_poll();
     media_flush_poll();
     priority_poll();
     radio_poll();
-    if (!phone_pairing_audio_busy()) credit_roles[0].armed = credit_roles[1].armed = false;
+#if AIRPODS_RADIO_STUDY
+    if (radio_probe_pending()) {
+        const hci_connection_t *link = radio.data.handle==HCI_CON_HANDLE_INVALID ?
+            NULL : hci_connection_for_handle(radio.data.handle);
+        radio_probe_poll(timing_eligible(link),dongle_playback_game_timing());
+    }
+#endif
+    if (!hci_audio_busy()) credit_roles[0].armed = credit_roles[1].armed = false;
+#if AIRPODS_LEGACY_PHONE_RELAY
     if (phone_pairing && !bt_hci_phone_pairing_active()) phone_pairing_stop();
+#endif
 }
 
+#if AIRPODS_LEGACY_PHONE_RELAY
 bool bt_hci_phone_pairing_start(void) {
     if (bt_hci_phone_pairing_busy()) {
         bt_hci_phone_poll();
@@ -947,18 +1087,23 @@ uint32_t bt_hci_phone_session(const uint8_t address[6]) {
     }
     return phone_session_generation;
 }
+#endif
 
 static int accept_classic_peer(bd_addr_t address, hci_link_type_t link_type) {
     if (!peer_address_valid(address)) return 0;
+    if (link_type == HCI_LINK_TYPE_ACL && memcmp(address, device_addr, 6) == 0) return 1;
+#if AIRPODS_LEGACY_PHONE_RELAY
     if (link_type != HCI_LINK_TYPE_ACL)
         return (link_type == HCI_LINK_TYPE_SCO || link_type == HCI_LINK_TYPE_ESCO) &&
             phone_call_sco_allowed(address) && bt_hci_phone_peer_connected(address);
-    if (peer_address_valid(device_addr) && memcmp(address, device_addr, 6) == 0) return 1;
     if (bt_hci_phone_peer_allowed(address)) return 1;
     if (!bt_hci_phone_pairing_active() || airpods_address(address) ||
         peer_address_valid(phone_candidate)) return 0;
     memcpy(phone_candidate, address, 6);
     return 1;
+#else
+    return 0;
+#endif
 }
 
 static bool pairing_peer_allowed(const uint8_t address[6]) {
@@ -1048,6 +1193,7 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *p
     media_packet_event(packet, size);
     priority_event(packet, size);
     radio_event(packet,size);
+    case_find_hci_event(packet,size);
     dongle_playback_controller_event(packet,size);
     uint8_t status;
     UNUSED(status);
@@ -1063,10 +1209,12 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *p
             if (size < 3) return;
             ble_scan_controller_ready(btstack_event_state_get_state(packet) == HCI_STATE_WORKING);
             if (btstack_event_state_get_state(packet) != HCI_STATE_WORKING) {
-                phone_session_handle = HCI_CON_HANDLE_INVALID;
                 scan_active = false;
+#if AIRPODS_LEGACY_PHONE_RELAY
+                phone_session_handle = HCI_CON_HANDLE_INVALID;
                 phone_pairing = false;
                 memset(phone_candidate, 0, sizeof(phone_candidate));
+#endif
                 gap_discoverable_control(0);
                 ble_scan_set_paused(BLE_SCAN_PAUSE_INQUIRY, false);
                 return;
@@ -1078,9 +1226,11 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *p
 
         case HCI_EVENT_DISCONNECTION_COMPLETE:
             if (size < 6) return;
+#if AIRPODS_LEGACY_PHONE_RELAY
             if (packet[2] == ERROR_CODE_SUCCESS &&
                 (credit_u16(packet + 3) & 0x0fffu) == phone_session_handle)
                 phone_session_handle = HCI_CON_HANDLE_INVALID;
+#endif
             printf("[HCI] disconnect: status=0x%02x reason=0x%02x\n", packet[2], packet[5]);
             break;
         case HCI_EVENT_COMMAND_STATUS:
@@ -1140,7 +1290,9 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *p
             }
             printf("\n");
             if (scan_active && (cod & bluetooth_speaker_cod) == bluetooth_speaker_cod &&
+#if AIRPODS_LEGACY_PHONE_RELAY
                 memcmp(address, phone_address, 6) != 0 && memcmp(address, phone_candidate, 6) != 0 &&
+#endif
                 inquiry_airpods(packet, size, address)){
                 scan_active = false;
                 gap_inquiry_stop();
@@ -1226,9 +1378,11 @@ void bt_hci_init(void){
     media_packets[0].handle = media_packets[1].handle = HCI_CON_HANDLE_INVALID;
     media_packet_pending.active = false;
     radio_reset();radio_pending.active=false;
+#if AIRPODS_LEGACY_PHONE_RELAY
     phone_session_generation = 0;
     phone_session_handle = HCI_CON_HANDLE_INVALID;
     memset(phone_session_address, 0, sizeof(phone_session_address));
+#endif
     credit_buffer_known = false;
     credit_raw_acl_count = credit_raw_acl_length = 0;
     memset(credit_roles, 0, sizeof(credit_roles));
@@ -1259,6 +1413,8 @@ void bt_hci_init(void){
     hci_add_event_handler(&hci_event_callback_registration);
 
     get_link_keys();
+#if AIRPODS_LEGACY_PHONE_RELAY
     phone_load();
+#endif
 
 }

@@ -45,11 +45,18 @@ def check(sdk, apply=False):
             raise ValueError(f"Unknown {library} patch state; refusing to overwrite local changes")
         if not apply:
             raise ValueError(f"Missing {library} patch; run tools/prepare_sdk.py --sdk {sdk}")
-        patch = ROOT / "patches" / source["patch"]
-        git(base, "apply", "--check", str(patch))
+        # Feed one patch stream so Git checks follow-ups against earlier hunks
+        # and applies exactly the bytes checked before changing any checkout.
+        names = (source["patch"], *source.get("additional", ()))
+        patch = b"".join((ROOT / "patches" / name).read_bytes() for name in names)
+        result = subprocess.run(["git", "-C", base, "apply", "--check", "-"],
+                                input=patch, stderr=subprocess.PIPE)
+        if result.returncode:
+            reason = result.stderr.decode(errors="replace").strip()
+            raise ValueError(f"Cannot apply {library} patches: {reason}")
         pending.append((base, patch, spec))
     for base, patch, spec in pending:
-        git(base, "apply", str(patch))
+        subprocess.run(["git", "-C", base, "apply", "-"], input=patch, check=True)
         if any(sha256(base / name) != digest for name, digest in spec["patched"].items()):
             raise ValueError(f"Patch readback failed: {base}")
 

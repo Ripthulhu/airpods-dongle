@@ -12,6 +12,7 @@
 
 #define RPC_LIMIT DONGLE_RPC_MAXIMUM_PAYLOAD_LENGTH
 #define CHUNK DONGLE_RPC_MAXIMUM_FRAGMENT_LENGTH
+#define RPC_TIMEOUT_MS 3500u
 #define LEASE_IDLE_MS 5000u
 #define LEASE_MAX_MS 30000u
 enum { IDLE=DONGLE_RPC_PHASE_IDLE, ASSEMBLING=DONGLE_RPC_PHASE_ASSEMBLING, RUNNING=DONGLE_RPC_PHASE_RUNNING,
@@ -27,14 +28,44 @@ typedef struct {
     uint32_t seen_epoch, target, sequence, touched;
     uint16_t total, received, page;
     uint8_t operation, phase, failure;
-    bool dirty;
+    bool dirty, heart_rate;
 } rpc_client_t;
 static rpc_client_t clients[DONGLE_CLIENT_COUNT];
+// Only the USB report can hold a sample. Publish its lifetime with the bytes under IRQ exclusion.
+static struct { uint32_t epoch, at; volatile bool pending; } heart_reply;
 static int transport_owner = -1;
 static int lease_owner = -1;
 static uint32_t lease_target, lease_token, lease_serial, lease_touched, lease_started;
 static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static void put16(uint8_t *p, uint16_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); }
+static void retire_heart_reply(uint8_t *report) {
+    // Keep the generation and sequence readable for the next transaction.
+    memset(report + DONGLE_RPC_OFFSET_TOTAL_LENGTH, 0, DONGLE_REPORT_SIZE - DONGLE_RPC_OFFSET_TOTAL_LENGTH);
+    put16(report + DONGLE_RPC_OFFSET_TOTAL_LENGTH, 1);
+    report[DONGLE_RPC_OFFSET_FRAGMENT_LENGTH] = 1;
+    report[DONGLE_RPC_OFFSET_RESPONSE_PHASE] = FAILED;
+    report[DONGLE_RPC_OFFSET_PAYLOAD] = STALE;
+    heart_reply.pending = false;
+}
+static void refresh_heart_reply(uint8_t *report, uint32_t now, bool reading) {
+    uint32_t elapsed = now - heart_reply.at;
+    uint8_t *status = report + DONGLE_RPC_OFFSET_PAYLOAD;
+    bool active = status[DONGLE_HEART_RATE_STATUS_OFFSET_FLAGS] & DONGLE_HEART_RATE_STATUS_FLAG_ACTIVE;
+    if (elapsed >= DONGLE_HEART_RATE_STATUS_LEASE_MS ||
+        (active && !aacp_heart_rate_current(heart_reply.epoch))) {
+        retire_heart_reply(report);
+        return;
+    }
+    if (!(status[DONGLE_HEART_RATE_STATUS_OFFSET_FLAGS] & DONGLE_HEART_RATE_STATUS_FLAG_VALID)) return;
+    uint8_t *age = status + DONGLE_HEART_RATE_STATUS_OFFSET_AGE_MILLISECONDS;
+    uint32_t actual = dongle_u32(age) + elapsed;
+    if (actual >= DONGLE_HEART_RATE_STATUS_MAX_AGE_MS) {
+        status[DONGLE_HEART_RATE_STATUS_OFFSET_FLAGS] &= ~DONGLE_HEART_RATE_STATUS_FLAG_VALID;
+        status[DONGLE_HEART_RATE_STATUS_OFFSET_BPM] = 0;
+        dongle_put32(status + DONGLE_HEART_RATE_STATUS_OFFSET_SEQUENCE, 0);
+        dongle_put32(age, 0);
+    } else if (reading) dongle_put32(age, actual);
+}
 static void abort_operation(unsigned client) {
     if (transport_owner != (int)client) return;
     dongle_att_cancel(); aacp_research_cancel(); aacp_setting_cancel(); transport_owner = -1;
@@ -93,6 +124,7 @@ static uint8_t lease_request(unsigned client,const uint8_t *p,uint16_t size,
 }
 void dongle_rpc_client_available(uint8_t client, bool available) {
     if (client>=DONGLE_CLIENT_COUNT) return;
+    if (client == DONGLE_CLIENT_USB && heart_reply.pending) retire_heart_reply(clients[client].published);
     clients[client].online=available; clients[client].queued=false; ++clients[client].epoch;
 }
 void dongle_rpc_available(bool on) { dongle_rpc_client_available(DONGLE_CLIENT_USB,on); }
@@ -101,7 +133,12 @@ bool dongle_rpc_client_get(uint8_t client, uint8_t out[64]) {
         clients[client].seen_epoch!=clients[client].epoch ||
         clients[client].target!=dongle_control_client_generation(client) ||
         clients[client].published[DONGLE_HEADER_OFFSET_REPORT_ID]!=DONGLE_RPC_REPORT_ID) return false;
-    memcpy(out,clients[client].published,DONGLE_REPORT_SIZE); return true;
+    uint8_t *report = clients[client].published;
+    if (client == DONGLE_CLIENT_USB && heart_reply.pending)
+        refresh_heart_reply(report, btstack_run_loop_get_time_ms(), true);
+    memcpy(out, report, DONGLE_REPORT_SIZE);
+    if (client == DONGLE_CLIENT_USB && heart_reply.pending) retire_heart_reply(report);
+    return true;
 }
 uint16_t dongle_rpc_get(uint8_t *out,uint16_t capacity) {
     uint8_t report[DONGLE_REPORT_SIZE];
@@ -126,10 +163,15 @@ static void handle(unsigned client,const uint8_t *p,uint32_t now) {
     uint8_t op=p[DONGLE_RPC_OFFSET_OPERATION],length=p[DONGLE_RPC_OFFSET_FRAGMENT_LENGTH];
     const uint8_t *payload=p+DONGLE_RPC_OFFSET_PAYLOAD;
     bool busy=c->phase==ASSEMBLING || c->phase==RUNNING;
-    if (!dongle_rpc_header_valid(p) || !seq) { if(seq==c->sequence && busy)fail(client,MALFORMED); return; }
     if (gen!=c->target) return;
-    if (op==DONGLE_RPC_OPERATION_CANCEL_TRANSACTION && seq==c->sequence && !size && !offset && !length) { fail(client,CANCELLED); return; }
+    if (!dongle_rpc_header_valid(p) || !seq) { if(seq==c->sequence && busy)fail(client,MALFORMED); return; }
+    if (op==DONGLE_RPC_OPERATION_CANCEL_TRANSACTION && seq==c->sequence && !size && !offset && !length) {
+        if (busy) fail(client,CANCELLED);
+        else if (c->heart_rate && c->phase==COMPLETE) fail(client,STALE);
+        return;
+    }
     if (op==DONGLE_RPC_OPERATION_SELECT_RESPONSE_PAGE && seq==c->sequence && c->phase==COMPLETE && !size && !length && offset<=c->total) {
+        if (c->heart_rate) return; // A single-read response cannot be paged or refreshed.
         if(c->page!=offset){c->page=offset;c->dirty=true;}
         c->touched=now; return;
     }
@@ -141,16 +183,29 @@ static void handle(unsigned client,const uint8_t *p,uint32_t now) {
                              c->payload[0]==DONGLE_FEATURE_MTIC_READ);
         bool update_probe=update_request && c->payload[0]==DONGLE_FEATURE_AIRPODS_UPDATE_TRANSPORT &&
                           c->total==2 && c->payload[1]==0;
-        if(transport_owner>=0 && !update_probe){fail(client,BUSY);return;}
+        bool heart = c->operation == DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST &&
+                     c->payload[0] == DONGLE_FEATURE_HEART_RATE;
+        if (heart && client != DONGLE_CLIENT_USB) {fail(client,UNSUPPORTED);return;}
+        if (heart && (!gen || !dongle_rpc_usb_current(gen))) {fail(client,STALE);return;}
+        bool heart_stop = heart && c->total == DONGLE_HEART_RATE_REQUEST_SIZE &&
+                          c->payload[DONGLE_HEART_RATE_OFFSET_ACTION] == DONGLE_HEART_RATE_ACTION_STOP;
+        if(transport_owner>=0 && !update_probe && !heart_stop){fail(client,BUSY);return;}
         bool version_read=c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST &&
                           c->payload[0]==DONGLE_FEATURE_READ_FIRMWARE_VERSION;
         if ((update_request && !update_probe && lease_owner>=0) || (airpods_update_active() && !update_request &&
-            !version_read && c->operation!=DONGLE_RPC_OPERATION_READ_CACHED_REPORT)) {fail(client,BUSY);return;}
+            !version_read && !heart_stop && c->operation!=DONGLE_RPC_OPERATION_READ_CACHED_REPORT)) {fail(client,BUSY);return;}
         if(c->operation==DONGLE_RPC_OPERATION_SEND_ATT_REQUEST || c->operation==DONGLE_RPC_OPERATION_SEND_AACP_PACKET){
+            if(client!=DONGLE_CLIENT_USB && c->operation==DONGLE_RPC_OPERATION_SEND_ATT_REQUEST &&
+               c->total==6 && c->payload[0]==0x12 && !memcmp(c->payload+3,(uint8_t[]){1,0x0b,1},3)){
+                fail(client,UNSUPPORTED);return;
+            }
             if(lease_owner!=(int)client || !lease_current(now)){fail(client,lease_owner<0?STALE:BUSY);return;}
             lease_touched=now;
         }else if(c->operation==DONGLE_RPC_OPERATION_TYPED_FEATURE_REQUEST && lease_owner>=0 &&
             (c->payload[0]==DONGLE_FEATURE_WRITE_SETTING || c->payload[0]==DONGLE_FEATURE_CHARGE_TO_FULL ||
+             (heart && c->total == DONGLE_HEART_RATE_REQUEST_SIZE &&
+              (c->payload[DONGLE_HEART_RATE_OFFSET_ACTION] == DONGLE_HEART_RATE_ACTION_START ||
+               c->payload[DONGLE_HEART_RATE_OFFSET_ACTION] == DONGLE_HEART_RATE_ACTION_RENEW)) ||
              c->payload[0]==DONGLE_FEATURE_CONFIGURE_AUDIO_PROFILE ||
              c->payload[0]==DONGLE_FEATURE_SET_GAME_MODE || c->payload[0]==DONGLE_FEATURE_REQUEST_ROUTING_HANDOVER ||
              (c->payload[0]==DONGLE_FEATURE_RESTART_AUDIO && c->total==DONGLE_RESTART_AUDIO_REQUEST_SIZE &&
@@ -191,7 +246,11 @@ static void handle(unsigned client,const uint8_t *p,uint32_t now) {
                 result=lease_request(client,c->payload,c->total,c->payload,&count,now);
             else result=dongle_features_request((uint8_t)client,c->payload,c->total,c->payload,sizeof(c->payload),&count);
             if(result)fail(client,result);
-            else if(!setting){c->total=count;c->phase=COMPLETE;c->page=0;}
+            else if (!setting) {
+                c->total=count;c->phase=COMPLETE;c->page=0;c->heart_rate=heart;
+                // Snapshot before another client's command can revoke the new receipt.
+                if (heart) heart_reply.epoch = aacp_heart_rate_epoch();
+            }
         }else fail(client,UNSUPPORTED);
         return;
     }
@@ -202,6 +261,7 @@ static void handle(unsigned client,const uint8_t *p,uint32_t now) {
     if(seq!=c->sequence){
         if(busy || offset || (c->sequence && (uint32_t)(seq-c->sequence)>=UINT32_C(0x80000000)))return;
         c->sequence=seq;c->operation=op;c->phase=ASSEMBLING;c->total=size;c->received=c->page=0;c->failure=0;
+        c->heart_rate=false;
     }
     if(c->phase!=ASSEMBLING || c->operation!=op || c->total!=size)return;
     if(offset<c->received){
@@ -227,6 +287,11 @@ void dongle_rpc_poll(void) {
         if(c->seen_epoch!=c->epoch || c->target!=gen){
             // USB can read status while the main loop prepares the new generation.
             c->published[DONGLE_HEADER_OFFSET_REPORT_ID]=0;
+            if (client == DONGLE_CLIENT_USB) {
+                aacp_heart_rate_disconnect();
+                if (heart_reply.pending) retire_heart_reply(c->published);
+            }
+            c->heart_rate=false;
             abort_operation(client);
             if(lease_owner==(int)client)release_lease();
             if(c->seen_epoch!=c->epoch)dongle_features_disconnect((uint8_t)client);
@@ -235,7 +300,10 @@ void dongle_rpc_poll(void) {
             c->dirty=true;
             memset(c->payload,0,sizeof(c->payload));
         }
+        // A queued fragment or commit must not revive an expired assembly.
+        if(c->phase==ASSEMBLING && now-c->touched>=RPC_TIMEOUT_MS)fail(client,TIMEOUT);
         uint8_t request[DONGLE_REPORT_SIZE];uint32_t irq=save_and_disable_interrupts();
+        if (client == DONGLE_CLIENT_USB && heart_reply.pending) refresh_heart_reply(c->published, now, false);
         bool take=c->queued && c->online;
         if(take)memcpy(request,c->incoming,DONGLE_REPORT_SIZE);
         c->queued=false;restore_interrupts(irq);
@@ -258,10 +326,9 @@ void dongle_rpc_poll(void) {
     }
     for(unsigned client=0;client<DONGLE_CLIENT_COUNT;client++){
         rpc_client_t *c=&clients[client];
-        if((c->phase==ASSEMBLING || c->phase==RUNNING) && (uint32_t)(now-c->touched)>=3500)fail(client,TIMEOUT);
-        // RPC reports contain no live ages. Publish only visible state changes;
-        // queue draining, transport progress and deadlines still run every poll.
-        if(!c->dirty || !c->online)continue;
+        if(c->phase==RUNNING && now-c->touched>=RPC_TIMEOUT_MS)fail(client,TIMEOUT);
+        // A USB loss during Commit still needs to scrub the single-read reply.
+        if(!c->dirty || (!c->online && !c->heart_rate))continue;
         uint8_t report[DONGLE_REPORT_SIZE];
         dongle_header(report);report[DONGLE_HEADER_OFFSET_REPORT_ID]=DONGLE_RPC_REPORT_ID;
         report[DONGLE_RPC_OFFSET_OPERATION]=c->operation;
@@ -274,12 +341,23 @@ void dongle_rpc_poll(void) {
             put16(report+DONGLE_RPC_OFFSET_TOTAL_LENGTH,c->total);put16(report+DONGLE_RPC_OFFSET_FRAGMENT_OFFSET,c->page);
             report[DONGLE_RPC_OFFSET_FRAGMENT_LENGTH]=(uint8_t)count;
             memcpy(report+DONGLE_RPC_OFFSET_PAYLOAD,c->payload+c->page,count);
+            if (c->heart_rate) memset(c->payload, 0, count);
         }
         if(c->phase==FAILED){
             put16(report+DONGLE_RPC_OFFSET_TOTAL_LENGTH,1);report[DONGLE_RPC_OFFSET_FRAGMENT_LENGTH]=1;
             report[DONGLE_RPC_OFFSET_PAYLOAD]=c->failure;
         }
-        uint32_t irq=save_and_disable_interrupts();memcpy(c->published,report,DONGLE_REPORT_SIZE);restore_interrupts(irq);
+        uint32_t irq=save_and_disable_interrupts();
+        memcpy(c->published,report,DONGLE_REPORT_SIZE);
+        if (client == DONGLE_CLIENT_USB) {
+            heart_reply.pending = c->heart_rate && c->phase == COMPLETE;
+            if (heart_reply.pending) {
+                heart_reply.at = c->touched;
+                if (!dongle_rpc_usb_current(c->target)) retire_heart_reply(c->published);
+                else refresh_heart_reply(c->published, now, false);
+            }
+        }
+        restore_interrupts(irq);
         c->dirty=false;
     }
 }

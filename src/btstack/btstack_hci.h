@@ -9,6 +9,7 @@
 #ifndef PICOW_USB_BT_AUDIO_BTSTACK_HCI_H
 #define PICOW_USB_BT_AUDIO_BTSTACK_HCI_H
 #include "a2dp_priority.h"
+#include "phone_relay.h"
 
 void bt_hci_init(void);
 
@@ -19,8 +20,10 @@ void get_link_keys();
 // Call after the selected pairing slot and key have been cleared successfully.
 void bt_hci_retire_selected_peer(void);
 bool bt_hci_selected_bond(const uint8_t address[6]);
+bool bt_hci_case_available(const uint8_t address[6]);
 
 // Phone identity is separate from the two selected AirPods slots.
+#if AIRPODS_LEGACY_PHONE_RELAY
 bool bt_hci_phone_pairing_start(void);
 bool bt_hci_phone_pairing_busy(void);
 bool bt_hci_phone_pairing_active(void);
@@ -29,6 +32,16 @@ bool bt_hci_phone_peer_connected(const uint8_t address[6]);
 // Nonzero token for this authenticated phone ACL; changes across reconnects.
 uint32_t bt_hci_phone_session(const uint8_t address[6]);
 bool bt_hci_phone_address(uint8_t address[6]);
+#else
+static inline bool bt_hci_phone_pairing_start(void) { return false; }
+static inline bool bt_hci_phone_pairing_busy(void) { return false; }
+static inline bool bt_hci_phone_pairing_active(void) { return false; }
+static inline bool bt_hci_phone_peer_allowed(const uint8_t address[6]) { (void)address; return false; }
+static inline bool bt_hci_phone_peer_connected(const uint8_t address[6]) { (void)address; return false; }
+static inline uint32_t bt_hci_phone_session(const uint8_t address[6]) { (void)address; return 0; }
+static inline bool bt_hci_phone_address(uint8_t address[6]) { (void)address; return false; }
+#endif
+// Shared HCI poll always services AirPods packet policy, radio and credits.
 void bt_hci_phone_poll(void);
 // Selected AirPods Game Mode retains the confirmed packet mask and normal 200-ms flush policy.
 // Retiring live links still restore any outstanding packet-policy debt.

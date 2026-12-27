@@ -89,9 +89,11 @@ class LinkerTests(unittest.TestCase):
         with self.fixture_hash():
             generated = make_linker.generate(SOURCE)["default_text_excludes.incl"].decode()
         objects = " ".join("*libfdk-aac.a:" + name for name in make_linker.CODEC_RAM_OBJECTS)
-        self.assertIn("*(EXCLUDE_FILE(*libgcc.a: *libm.a: " + objects + ") .text*)", generated)
-        self.assertEqual(len(make_linker.CODEC_RAM_OBJECTS), 10)
-        flash_fft = "*libfdk-aac.a:fft.cpp.o(.text.fdk_fft60)"
+        runtime = " ".join(make_linker.USB_RAM_OBJECTS)
+        self.assertIn("*(EXCLUDE_FILE(*libgcc.a: *libm.a: " + objects + " " + runtime + ") .text*)", generated)
+        self.assertIn("ldfiltbank.cpp.o", make_linker.CODEC_RAM_OBJECTS)
+        self.assertEqual(len(make_linker.CODEC_RAM_OBJECTS), 15)
+        flash_fft = "*libfdk-aac.a:fft.cpp.o(.text.fdk_alt_fft)"
         flash_tns_init = "*libfdk-aac.a:aacenc_tns.cpp.o(.text.fdk_tns_init)"
         for flash_section in (flash_fft, flash_tns_init):
             self.assertEqual(generated.count(flash_section), 1)

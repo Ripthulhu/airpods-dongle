@@ -172,6 +172,34 @@ static void test_cancellation_queue_failure_and_resume_bounds(void) {
     ears(&s,0,0,303);assert(!accessory_automation_poll(&s,303,false,false,8));
 }
 
+static void test_deferred_conversation_start(void) {
+    accessory_automation_t s;
+    accessory_automation_reset(&s);
+    // Pro 3 9B47 can report 12 instead of 1. Wait for 2 before applying gain.
+    const uint8_t reports[]={12,2,3,11,5,3,4};
+    const uint8_t expected[]={0,2,1,1,1,1,0};
+    for(unsigned i=0;i<sizeof(reports);i++) {
+        speech(&s,reports[i],i);
+        assert(accessory_automation_duck(&s,i)==expected[i]);
+    }
+    const uint8_t cancel[]={3,4,6,7,8,9,10};
+    for(unsigned i=0;i<sizeof(cancel);i++) {
+        speech(&s,12,10);speech(&s,cancel[i],11);speech(&s,2,12);
+        assert(!accessory_automation_duck(&s,12));
+    }
+    speech(&s,12,100);speech(&s,12,2099);speech(&s,2,2100);
+    assert(!accessory_automation_duck(&s,2100));
+    speech(&s,12,2200);accessory_automation_choice(&s,0x28,2);
+    accessory_automation_choice(&s,0x28,1);speech(&s,2,2201);
+    assert(!accessory_automation_duck(&s,2201));
+    speech(&s,12,2300);accessory_automation_reset(&s);speech(&s,2,2301);
+    assert(!accessory_automation_duck(&s,2301));
+    speech(&s,12,UINT32_MAX-100u);speech(&s,2,1898);
+    assert(accessory_automation_duck(&s,1898)==ACCESSORY_DUCK_SECOND);
+    speech(&s,12,31897);
+    assert(!accessory_automation_duck(&s,31898));
+}
+
 static void test_bounded_conversation_awareness(void) {
     accessory_automation_t s;fixture(&s);
     uint8_t malformed[]={4,0,4,0,0x4b,0,2,0,1,1,0};
@@ -189,13 +217,23 @@ static void test_bounded_conversation_awareness(void) {
     assert(!accessory_automation_duck(&s,60099));
     speech(&s,3,60100);assert(!accessory_automation_duck(&s,60100));
     speech(&s,1,100);speech(&s,2,30100);assert(!accessory_automation_duck(&s,30100));
-    const uint8_t stop[]={4,6,7,8,9};
+    const uint8_t stop[]={4,6,7,8,9,10};
     for(unsigned i=0;i<sizeof(stop);++i) {
         speech(&s,1,100);speech(&s,stop[i],101);assert(!accessory_automation_duck(&s,101));
         speech(&s,2,102);assert(!accessory_automation_duck(&s,102));
     }
-    speech(&s,1,100);speech(&s,0,101);speech(&s,5,102);speech(&s,255,103);
+    speech(&s,1,100);speech(&s,0,101);speech(&s,5,102);speech(&s,255,103);speech(&s,11,104);
     assert(accessory_automation_duck(&s,30099));assert(!accessory_automation_duck(&s,30100));
+    speech(&s,1,30200);speech(&s,2,30201);malformed[9]=10;
+    accessory_automation_packet(&s,malformed,sizeof(malformed),30202);
+    accessory_automation_packet(&s,malformed,9,30202);
+    for(unsigned i=0;i<9;++i) {
+        malformed[i]^=1;
+        accessory_automation_packet(&s,malformed,10,30202);
+        malformed[i]^=1;
+    }
+    assert(accessory_automation_duck(&s,30202)==ACCESSORY_DUCK_SECOND);
+    speech(&s,10,30203);assert(!accessory_automation_duck(&s,30203));
     speech(&s,1,UINT32_MAX-100u);assert(accessory_automation_duck(&s,29898));
     assert(!accessory_automation_duck(&s,29899));
     const uint8_t short_packet[]={4,0,4,0,0x4b,0,2,0,1};
@@ -209,5 +247,6 @@ int main(void) {
     test_pause_requires_delivery_then_quiescence();
     test_cancellation_queue_failure_and_resume_bounds();
     test_bounded_conversation_awareness();
+    test_deferred_conversation_start();
     puts("accessory automation: validated wear/speech, delivered-pause idle proof, one-shot actions, manual/queue/owner cancellation and bounded wrap-safe leases passed");
 }

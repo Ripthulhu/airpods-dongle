@@ -4,6 +4,7 @@
 #include "../src/btstack/btstack_ble_scan.c"
 #include "../src/btstack/dongle_case_battery.c"
 void dongle_bud_proximity_report(const ble_scan_report_t *r) {(void)r;}
+void dongle_case_setup_report(const ble_scan_report_t *r) {(void)r;}
 
 static uint64_t now;
 static uint8_t peer[6]={1,2,3,4,5,6}, key_fixture[16];
@@ -18,7 +19,7 @@ bool aacp_pair_case_key(uint8_t address[6],uint8_t key[16]) {
 }
 void hci_add_event_handler(btstack_packet_callback_registration_t *r) { (void)r; }
 bool hci_le_supported(void) { return true; }
-void gap_set_scan_params(uint8_t t,uint16_t i,uint16_t w,uint8_t p) { (void)t;(void)i;(void)w;(void)p; }
+uint8_t gap_set_scan_params(uint8_t t,uint16_t i,uint16_t w,uint8_t p) { (void)t;(void)i;(void)w;(void)p;return 0; }
 void gap_set_scan_duplicate_filter(bool enabled) { assert(!enabled); }
 void gap_start_scan(void) {}
 void gap_stop_scan(void) {}

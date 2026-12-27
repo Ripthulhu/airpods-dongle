@@ -254,11 +254,31 @@ static void recovery_crossfade(void) {
         }
     }
 
+    // A short, already charged trim can leave overlapping spans across wrap.
+    // Compare every sample to the original input, including both ends of the fade.
+    const unsigned losses[]={1,19,48,95,96,144,480};
+    for (unsigned n=0;n<sizeof(losses)/sizeof(*losses);++n) {
+        unsigned lost=losses[n];
+        assert(playback_pcm_reset(&pcm,1024,false));
+        pcm.read=pcm.capacity-18;
+        playback_pcm_push_float(&pcm,input,480+lost);
+        assert(playback_pcm_limit(&pcm,480)==lost);
+        uint32_t retained=pcm.read;
+        assert(!playback_pcm_rebase(&pcm,480,lost));
+        assert(pcm.read==retained && pcm.used==480 && !pcm.dropped_pending);
+        for (unsigned i=0;i<480;++i) for (unsigned ch=0;ch<2;++ch) {
+            double t=i<96 ? i/96.0 : 1.0;
+            double expected=input[2*i+ch]*(1.0-t)+input[2*(i+lost)+ch]*t;
+            assert(fabs(pcm.samples[2*((retained+i)%pcm.capacity)+ch]-expected)<1e-10);
+        }
+    }
+
     // A real overwrite leaves no valid lookback beyond the ring head.
     assert(playback_pcm_reset(&pcm,512,false));
     playback_pcm_push_float(&pcm,input,546);
     uint32_t head=pcm.read;
     assert(!playback_pcm_rebase(&pcm,512,34) && pcm.read==head);
+    assert(pcm.samples[2*head]==input[2*34]);
     assert(playback_pcm_rebase(&pcm,256,34)==256 && pcm.dropped_pending==34);
     assert(pcm.samples[2*pcm.read]==input[2*34]);
 }

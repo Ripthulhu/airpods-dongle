@@ -57,6 +57,20 @@ static inline float *refill_outgoing(playback_resample_t *work) {
     return work->samples + 2*(PLAYBACK_FILTER_TAPS + REFILL_AU);
 }
 
+static inline bool refill_crosses_burst(const playback_pcm_t *pcm, uint32_t lag, const float *outgoing) {
+    // Similar endpoints can surround a much louder sound. Only inspect the
+    // proposed replay if the overlap ends with 32 quiet stereo frames.
+    for (unsigned i = REFILL_OVERLAP - 32; i < REFILL_OVERLAP; ++i)
+        if (fabsf(outgoing[2*i]) > 0x1p-9f || fabsf(outgoing[2*i+1]) > 0x1p-9f) return false;
+    // Sample at most 130 positions beyond the crossfade. Require at least
+    // 30 dB of contrast so continuous quiet audio keeps its ordinary splice.
+    for (unsigned i = REFILL_OVERLAP; i < lag; i += 17) {
+        uint32_t at = refill_lookback_index(pcm, lag - i);
+        if (fabsf(pcm->samples[2*at]) > 0x1p-4f || fabsf(pcm->samples[2*at+1]) > 0x1p-4f) return true;
+    }
+    return false;
+}
+
 static inline uint32_t refill_rewind(playback_pcm_t *pcm, playback_resample_t *work,
                                       uint32_t lag, bool *blend) {
     float *outgoing = refill_outgoing(work);
@@ -65,13 +79,17 @@ static inline uint32_t refill_rewind(playback_pcm_t *pcm, playback_resample_t *w
     memcpy(outgoing, pcm->samples + 2*pcm->read, 2*first*sizeof(float));
     memcpy(outgoing + 2*first, pcm->samples, 2*(REFILL_OVERLAP-first)*sizeof(float));
     // Two matching silent windows can have a complete sound between them.
-    // Extend an exact stereo pause in the outgoing overlap instead. Keep
+    // Extend a stereo pause in the outgoing overlap instead. Keep
     // the tail before the pause once, even when it straddles the ring end.
     *blend = true;
-    unsigned silent = 0;
+    unsigned silent = 0, quiet = 0;
     for (unsigned i = 0; i < REFILL_OVERLAP; ++i) {
         silent = outgoing[2*i] == 0 && outgoing[2*i+1] == 0 ? silent + 1 : 0;
-        if (silent < 4) continue; // Ignore isolated zero crossings.
+        // Dither can leave a one-bit S16 floor. Require a longer run on
+        // both channels to avoid treating a zero crossing as a pause.
+        quiet = fabsf(outgoing[2*i]) <= 0x1p-15f && fabsf(outgoing[2*i+1]) <= 0x1p-15f ? quiet + 1 : 0;
+        if (silent < 4 && quiet < 16 &&
+            (i + 1 != REFILL_OVERLAP || !refill_crosses_burst(pcm, lag, outgoing))) continue;
         // The validated lag covers at least this much consumed ring space.
         lag = pcm->used + REFILL_MIN_LAG < REFILL_AU ? REFILL_AU - pcm->used : REFILL_MIN_LAG;
         uint32_t index = refill_lookback_index(pcm, lag);

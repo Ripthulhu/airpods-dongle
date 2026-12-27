@@ -4,6 +4,62 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include "../diagnostic_report.h"
+
+// Count accepted AAC-ELD packets, not encoder jobs or attempts. Keep the two
+// gaps around a single following a pair separate from radio loss estimates.
+typedef struct {
+    uint32_t singles, pairs, triples, refused, changes;
+    uint32_t after_pair, after_pair_max_us;
+    uint32_t pair_single, usb_pair_single, pair_single_rtp, pair_single_us, pair_single_max_us;
+    uint32_t following, following_us, following_max_us;
+    uint8_t previous;
+    bool previous_usb, pending;
+} playback_width_t;
+_Static_assert(sizeof(playback_width_t) <= 64, "Bound packet width diagnostics");
+
+static inline void playback_width_sent(playback_width_t *s, unsigned width, bool usb,
+                                        bool continuous, uint32_t gap_us, uint32_t rtp) {
+    unsigned prev = continuous ? s->previous : 0;
+    if (width == 1) ++s->singles;
+    else if (width == 2) ++s->pairs;
+    else if (width == 3) ++s->triples;
+    else prev = width = 0;
+    if (prev && prev != width) ++s->changes;
+    if (prev && s->pending) {
+        ++s->following;
+        s->following_us = gap_us;
+        if (gap_us > s->following_max_us) s->following_max_us = gap_us;
+    }
+    s->pending = prev == 2 && width == 1;
+    if (prev == 2) {
+        ++s->after_pair;
+        if (gap_us > s->after_pair_max_us) s->after_pair_max_us = gap_us;
+        if (width == 1) {
+            ++s->pair_single;
+            if (usb && s->previous_usb) ++s->usb_pair_single;
+            s->pair_single_rtp = rtp;
+            s->pair_single_us = gap_us;
+            s->following_us = 0; // Do not display a gap from an earlier transition.
+            if (gap_us > s->pair_single_max_us) s->pair_single_max_us = gap_us;
+        }
+    }
+    s->previous = (uint8_t)width;
+    s->previous_usb = usb;
+}
+
+static inline void playback_width_report(const playback_width_t *s, diagnostic_write_t write, uint32_t ms) {
+    write("[ELD_WIDTH] ms=%lu singles=%lu pairs=%lu triples=%lu refused=%lu changes=%lu "
+          "after_pair=%lu after_pair_max_us=%lu pair_single=%lu usb_pair_single=%lu "
+          "pair_single_rtp=%lu pair_single_us=%lu pair_single_max_us=%lu "
+          "following=%lu following_us=%lu following_max_us=%lu pending=%u\n",
+          (unsigned long)ms, (unsigned long)s->singles, (unsigned long)s->pairs, (unsigned long)s->triples,
+          (unsigned long)s->refused, (unsigned long)s->changes, (unsigned long)s->after_pair,
+          (unsigned long)s->after_pair_max_us, (unsigned long)s->pair_single, (unsigned long)s->usb_pair_single,
+          (unsigned long)s->pair_single_rtp, (unsigned long)s->pair_single_us, (unsigned long)s->pair_single_max_us,
+          (unsigned long)s->following, (unsigned long)s->following_us, (unsigned long)s->following_max_us,
+          (unsigned)s->pending);
+}
 
 enum {
     TRACE_USB_PACKETS, TRACE_USB_FRAMES, TRACE_USB_GAP_US, TRACE_USB_BAD,
@@ -20,7 +76,7 @@ enum { TRACE_DROP=1, TRACE_ZERO, TRACE_LATE, TRACE_SEND_WAIT, TRACE_RECOVERY,
        TRACE_USB_PHASE_DEFICIT, TRACE_USB_EMPTY_RESTORE, TRACE_USB_REFILL, TRACE_USB_RESTART,
        TRACE_BUFFER_WRITE, TRACE_BUFFER_REPORT, TRACE_USB_CANCELLED_GRANT,
        TRACE_USB_GRANT_POLL, TRACE_USB_DRAIN_FINISH, TRACE_USB_DRAIN_STOP, TRACE_USB_RECOVERY_STAGE,
-       TRACE_USB_RADIO_QUEUE, TRACE_USB_STREAM_REPAIR, TRACE_ENCODER_DISCARD };
+       TRACE_USB_RADIO_QUEUE, TRACE_USB_STREAM_REPAIR, TRACE_ENCODER_DISCARD, TRACE_USB_RADIO_BUS };
 enum { USB_RECOVERY_BEGIN, USB_RECOVERY_SUSPENDED, USB_RECOVERY_RESET, USB_RECOVERY_START_REQUEST,
        USB_RECOVERY_STARTED, USB_RECOVERY_PROGRAM, USB_RECOVERY_START_DISPATCH, USB_RECOVERY_BUFFER_FREE,
        USB_RECOVERY_STAGES=USB_RECOVERY_BUFFER_FREE };
@@ -51,6 +107,15 @@ static inline void playback_late_work_until(playback_late_packet_t *p, uint32_t 
 }
 #define PLAYBACK_TRACE_EVENTS 23u
 #define PLAYBACK_TRACE_SIZE 512u
+// Three radio samples (queue + bus), trim, remeasure, outcome, and a
+// possible restart. Ordinary events and Suspend/Start noise can't evict them.
+#define PLAYBACK_INCIDENT_EVENTS 10u
+typedef struct {
+    uint32_t serial;
+    struct { uint32_t us, a, b; } events[PLAYBACK_INCIDENT_EVENTS];
+    uint8_t kind[PLAYBACK_INCIDENT_EVENTS], head, count;
+} playback_incident_t;
+_Static_assert(sizeof(playback_incident_t)<=136, "Bound the additional SRAM used for radio history");
 typedef struct { uint32_t us, kind, a, b; } playback_trace_event_t;
 typedef struct {
     uint32_t us;
@@ -70,6 +135,7 @@ typedef struct {
     bool restart_seen;
     uint32_t restart_us, restart_flush_base;
     uint16_t restart_ms[USB_RECOVERY_STAGES], restart_flushes[USB_RECOVERY_STAGES];
+    playback_incident_t incident;
 } playback_trace_t;
 
 static inline uint8_t playback_trace_age_ms(uint32_t now, uint32_t since) {
@@ -92,6 +158,17 @@ static inline void playback_trace_usb_recovery(playback_trace_t *s, playback_usb
 // Core 0 and its USB IRQ serialize access; callers exclude the IRQ briefly.
 static inline void playback_trace_record(playback_trace_t *s, uint32_t us,
                                           uint32_t kind, uint32_t a, uint32_t b) {
+    if (kind==TRACE_USB_RADIO_QUEUE || kind==TRACE_USB_RADIO_BUS || kind==TRACE_USB_STREAM_REPAIR ||
+        (kind==TRACE_USB_RECOVERY_STAGE && a==USB_RECOVERY_BEGIN)) {
+        playback_incident_t *i=&s->incident;
+        i->kind[i->head]=(uint8_t)kind;
+        i->events[i->head].us=us;
+        i->events[i->head].a=a;
+        i->events[i->head].b=b;
+        if (++i->head==PLAYBACK_INCIDENT_EVENTS) i->head=0;
+        if (i->count<PLAYBACK_INCIDENT_EVENTS) ++i->count;
+        ++i->serial;
+    }
     if (kind==TRACE_USB_RECOVERY_STAGE) {
         if (a==USB_RECOVERY_BEGIN) {
             s->restart_seen=true;
@@ -111,6 +188,24 @@ static inline void playback_trace_record(playback_trace_t *s, uint32_t us,
 }
 static inline void playback_trace_put32(uint8_t *p, uint32_t v) {
     for (unsigned i=0;i<4;++i) p[i]=(uint8_t)(v>>(8*i));
+}
+// USB selector 4. Only the Bluetooth worker records these kinds, so it
+// can serialize the ring directly without excluding the USB interrupt.
+static inline uint16_t playback_trace_pack_incident(const playback_trace_t *s, uint8_t *out, uint16_t capacity) {
+    const playback_incident_t *i=&s->incident;
+    uint16_t length=8u+16u*i->count;
+    if (!out || capacity<length) return 0;
+    out[0]=1; out[1]=16; out[2]=i->count; out[3]=0;
+    playback_trace_put32(out+4,i->serial);
+    for (unsigned n=0;n<i->count;++n) {
+        unsigned index=(i->head+PLAYBACK_INCIDENT_EVENTS-i->count+n)%PLAYBACK_INCIDENT_EVENTS;
+        uint8_t *event=out+8+16*n;
+        playback_trace_put32(event,i->events[index].us);
+        playback_trace_put32(event+4,i->kind[index]);
+        playback_trace_put32(event+8,i->events[index].a);
+        playback_trace_put32(event+12,i->events[index].b);
+    }
+    return length;
 }
 static inline uint16_t playback_trace_pack(const playback_trace_t *s, uint8_t *out,
     uint16_t capacity, uint32_t us, uint32_t used, uint32_t debt, uint32_t game, uint32_t rtp) {

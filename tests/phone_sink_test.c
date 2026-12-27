@@ -96,6 +96,10 @@ bool get_a2dp_connected_flag(void) {return output_connected;}
 bool usb_mic_requested(void) {return usb_capture_busy;}
 bool aacp_mic_active(void) {return mic_cleanup;}
 bool aacp_audio_owned(void) {return audio_owned;}
+bool aacp_media_controls_owned(void) {return audio_owned;}
+static unsigned stem_stops;
+void aacp_media_controls_release(void) {++stem_stops;}
+uint32_t aacp_media_controls_epoch(void) {return stem_stops;}
 bool phone_codec_available(phone_codec_t codec) {return codec==PHONE_CODEC_SBC ||
     (codec==PHONE_CODEC_APTX && aptx_available) || (codec==PHONE_CODEC_LHDCV5 && lhdc_available);}
 bool phone_worker_configure(phone_codec_t codec,const phone_sbc_config_t*sbc) {desired=codec;codec_ready=false;if(codec==PHONE_CODEC_SBC)assert(sbc&&sbc->blocks==16&&sbc->subbands==8&&sbc->channel_mode==2);return true;}
@@ -1024,6 +1028,38 @@ static void test_avrcp_ownership_controls_and_volume(void) {
 static void takeover_fixture(void) {
     fixture(true);playing(false);phone_avrcp_connected(0x50);audio_owned=false;
 }
+static void test_stale_relay_controls(void) {
+    for (unsigned kind=0;kind<9;++kind) {
+        fixture(true);playing(false);phone_avrcp_connected(0x50);
+        stream_event(A2DP_SUBEVENT_STREAM_SUSPENDED,phone.seid);
+        control_busy=true;now=UINT32_MAX-100;
+        assert(phone_sink_media_control(AVRCP_OPERATION_ID_FORWARD));
+        phone_sink_poll();assert(!controls_sent && phone.control_count==1);
+        switch(kind) {
+            case 0: now+=PHONE_CONTROL_TIMEOUT_MS;break;
+            case 1: ++phone_session;break;
+            case 2: aacp_media_controls_release();break;
+            case 3: usb_busy=true;break;
+            case 4: call_busy=true;break;
+            case 5: usb_capture_busy=true;break;
+            case 6: audio_owned=false;break;
+            case 7: mic_cleanup=true;break;
+            case 8: stream_event(A2DP_SUBEVENT_STREAM_STOPPED,phone.seid);break;
+        }
+        control_busy=false;phone_sink_poll();
+        assert(!controls_sent && !phone.control_count);
+    }
+    // A genuine Play after a busy, expired Skip still resumes the paused owner.
+    fixture(true);playing(false);phone_avrcp_connected(0x50);
+    stream_event(A2DP_SUBEVENT_STREAM_SUSPENDED,phone.seid);
+    assert(phone_sink_media_control(AVRCP_OPERATION_ID_FORWARD));
+    now+=PHONE_CONTROL_TIMEOUT_MS;
+    assert(phone_sink_media_control(AVRCP_OPERATION_ID_PLAY));phone_sink_poll();
+    assert(controls_sent==1 && last_control==AVRCP_OPERATION_ID_PLAY && !phone.control_count);
+    // The phone's controls-only baseline can lag a PC swipe. Refresh once on actual acquisition.
+    fixture(true);phone_avrcp_connected(0x50);assert(target_volume==53);
+    confirmed_volume=63;playing(false);assert(target_volume==63 && !bridge_volume_requests);
+}
 static void pause_complete(uint16_t cid,uint8_t operation,uint8_t status) {
     uint8_t packet[]={HCI_EVENT_AVRCP_META,8,AVRCP_SUBEVENT_OPERATION_COMPLETE,
         (uint8_t)cid,(uint8_t)(cid>>8),9,AVRCP_CMD_OPCODE_PASS_THROUGH,0xff,operation,status};
@@ -1456,10 +1492,12 @@ static void test_output_recovery_waits_for_media_open_and_retries_partial_setup(
 
 static void test_bluetooth_route_excludes_usb_audio(void) {
     fixture(true);
+    unsigned prior=stem_stops;
     assert(!phone_sink_usb_exclusion_requested());
     phone_avrcp_connected(0x50);
-    assert(!phone_sink_usb_exclusion_requested()); // Controls alone never remove USB audio.
+    assert(!phone_sink_usb_exclusion_requested() && stem_stops==prior); // Controls alone never remove USB audio.
     signaling(0x40,phone_address);
+    assert(stem_stops==prior+1);
     assert(phone_sink_usb_exclusion_requested()); // Media connection selects Bluetooth before configuration.
     configure(false);
     usb_busy=true;
@@ -1596,6 +1634,7 @@ int main(void) {
     test_output_profile_recovery_retries_are_bounded_and_scoped();
     test_output_recovery_waits_for_media_open_and_retries_partial_setup();
     test_queued_takeover_pause_cannot_reach_fresh_media();
+    test_stale_relay_controls();
     test_takeover_pause_precedes_teardown();
     test_takeover_pause_session_cancellation();
     test_bluetooth_route_lasts_for_phone_acl_session();

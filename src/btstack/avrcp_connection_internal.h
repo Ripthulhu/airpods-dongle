@@ -11,7 +11,7 @@
 // One bounded AVRCP-only reconnect for the current A2DP media session.
 typedef struct {
     bd_addr_t peer;
-    uint16_t media_cid;
+    uint16_t media_cid, setup_cid;
     uint32_t since;
     uint8_t attempts;
     bool pending;

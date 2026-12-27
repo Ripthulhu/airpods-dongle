@@ -16,6 +16,8 @@ uint16_t media_session_cid(void);
 bool media_session_accepts_incoming(void);
 // A codec/profile change is disconnecting and reconnecting the media session.
 bool media_session_profile_change_pending(void);
+// True for a running media sender with active relay audio or recent USB program PCM.
+bool media_session_program_playing(void);
 // Address of the AirPods the current media session belongs to.
 const uint8_t *media_session_active_device(void);
 // Configured codec: 0 none, 1 SBC, 2 AAC, 4 AAC-ELD.

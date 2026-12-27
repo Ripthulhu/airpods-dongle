@@ -14,7 +14,8 @@ static bool fill_error, partial_fill, decode_error, no_info, allocation_error, c
 static unsigned core, opened, closed, decoded, reset_count, wakes, logs;
 static UINT last_flags;
 static uint8_t expected_au;
-static bool reset_in_decode;
+static bool reset_in_decode, submit_in_reset;
+static void enqueue(void);
 static bool release_in_decode, decoder_live;
 static uint32_t test_time_us;
 
@@ -55,6 +56,13 @@ AAC_DECODER_ERROR aacDecoder_ConfigRaw(HANDLE_AACDECODER decoder, UCHAR **config
 AAC_DECODER_ERROR aacDecoder_SetParam(HANDLE_AACDECODER decoder, int param, int value) {
     assert(core == 1 && decoder == &info && decoder_live && param == AAC_TPDEC_CLEAR_BUFFER && value == 1);
     ++reset_count;
+    if (submit_in_reset) {
+        submit_in_reset = false;
+        core = 0;
+        assert(aacp_mic_dec_reset());
+        enqueue();
+        core = 1;
+    }
     return reset_error ? 1 : AAC_DEC_OK;
 }
 AAC_DECODER_ERROR aacDecoder_Fill(HANDLE_AACDECODER decoder, UCHAR **bytes, UINT *size, UINT *valid) {
@@ -72,6 +80,7 @@ AAC_DECODER_ERROR aacDecoder_DecodeFrame(HANDLE_AACDECODER decoder, INT_PCM *pcm
         // Simulate a core0 USB-close/reset while core1 is inside the codec.
         core = 0;
         assert(aacp_mic_dec_reset());
+        if (decode_error) enqueue();
         core = 1;
         reset_in_decode = false;
     }
@@ -142,6 +151,8 @@ int main(void) {
     assert(decoded == before && aacp_mic_dec_completed() == 0);
     assert(step() && decoded == before + 1 && last_flags == AACDEC_CLRHIST);
     assert(aacp_mic_dec_completed() == 1);
+    assert(stats.samples == 480 && stats.peak == 480);
+    assert(stats.sq_sum == 480u * 481u * 961u / 6u);
     assert(aacp_mic_pcm_read(pcm, 64) == 64);
     for (unsigned i = 0; i < 64; ++i) assert(pcm[i] == (int16_t)(i + 1));
     assert(aacp_mic_pcm_read(pcm, 480) == 416);
@@ -169,6 +180,22 @@ int main(void) {
     assert(aacp_mic_pcm_read(pcm, 480) == 0);
     drain();
     assert(aacp_mic_dec_reset_done());
+
+    // A second reset during history clearing must preserve the first new AU.
+    assert(aacp_mic_dec_reset());
+    submit_in_reset = true;
+    drain();
+    assert(aacp_mic_dec_reset_done() && last_flags == AACDEC_CLRHIST);
+    assert(aacp_mic_pcm_read(pcm, 480) == 480);
+
+    // An error in a cancelled decode must not invalidate its replacement AU.
+    enqueue();
+    reset_in_decode = decode_error = true;
+    assert(step());
+    decode_error = false;
+    drain();
+    assert(aacp_mic_dec_reset_done() && last_flags == AACDEC_CLRHIST);
+    assert(aacp_mic_pcm_read(pcm, 480) == 480);
 
     // A reset immediately AFTER publication rejects that frame too.
     enqueue();
@@ -322,6 +349,7 @@ int main(void) {
     unsigned previous_logs = logs;
     aacp_mic_dec_report();
     assert(step() && logs == previous_logs);
+    assert(!report.overruns && !report.output_overruns); // New capture starts with clean loss counters.
     aacp_mic_dec_report();
     assert(!step()); // One unread snapshot prevents overwrite.
     aacp_mic_dec_poll();

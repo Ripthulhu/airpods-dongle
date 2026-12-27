@@ -12,8 +12,10 @@
 #if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
 #include "pico/platform.h"
 #define MIC_SCRATCH_Y(name) __scratch_y(name)
+#define MIC_HOT(name) __not_in_flash(name)
 #else
 #define MIC_SCRATCH_Y(name)
+#define MIC_HOT(name)
 #endif
 
 #define MIC_AU_MAX 255u
@@ -269,26 +271,29 @@ static bool decode_job(HANDLE_AACDECODER decoder, const mic_input_t *job) {
     }
     mic_output_t *frame = &output[w % MIC_OUTPUT_FRAMES];
     frame->generation = job->generation;
-    for(unsigned i=0;i<MIC_FRAME_SAMPLES;++i)frame->samples[i]=mic_pcm_s16(decoded_pcm[i]);
+    for (unsigned i = 0; i < MIC_FRAME_SAMPLES; ++i) {
+        int32_t sample = mic_pcm_s16(decoded_pcm[i]);
+        frame->samples[i] = (int16_t)sample;
+        stats.sq_sum += (uint32_t)(sample * sample);
+        int32_t magnitude = sample < 0 ? -sample : sample;
+        if (magnitude > stats.peak) stats.peak = magnitude;
+    }
     atomic_store_explicit(&output_written, w + 1u, memory_order_release);
     atomic_fetch_add_explicit(&completed, 1u, memory_order_release);
     stats.ok++;
     stats.us_sum += elapsed;
     if (elapsed > stats.us_max) stats.us_max = elapsed;
-    for (unsigned i = 0; i < MIC_FRAME_SAMPLES; ++i) {
-        int32_t sample = frame->samples[i];
-        stats.sq_sum += (uint64_t)((int64_t)sample * sample);
-        int32_t magnitude = sample < 0 ? -sample : sample;
-        if (magnitude > stats.peak) stats.peak = magnitude;
-    }
     stats.samples += MIC_FRAME_SAMPLES;
     return true;
 }
 
-bool aacp_mic_dec_worker_step(void) {
+bool MIC_HOT("mic_worker") aacp_mic_dec_worker_step(void) {
+    // Sample the handle first. After acknowledging a detach, a stale release
+    // flag must never detach a replacement published by core0.
+    HANDLE_AACDECODER decoder = atomic_load_explicit(&mic_dec, memory_order_acquire);
+    if (decoder == NULL) return false;
     if (atomic_load_explicit(&release_requested, memory_order_acquire)) {
-        HANDLE_AACDECODER detached = atomic_exchange_explicit(&mic_dec, NULL, memory_order_acq_rel);
-        if (detached == NULL) return false;
+        atomic_store_explicit(&mic_dec, NULL, memory_order_release);
         // Submission is gated; only the worker advances its compressed-input cursor.
         atomic_store_explicit(&input_read,
             atomic_load_explicit(&input_written, memory_order_acquire), memory_order_release);
@@ -298,17 +303,19 @@ bool aacp_mic_dec_worker_step(void) {
         atomic_store_explicit(&report_requested, false, memory_order_release);
         memset(&stats, 0, sizeof(stats));
         decode_flags = AACDEC_CLRHIST;
-        atomic_store_explicit(&released_dec, detached, memory_order_release);
+        atomic_store_explicit(&released_dec, decoder, memory_order_release);
         return true;
     }
-    HANDLE_AACDECODER decoder = atomic_load_explicit(&mic_dec, memory_order_acquire);
-    if (decoder == NULL || atomic_load_explicit(&decoder_failed, memory_order_acquire))
-        return false;
+    if (atomic_load_explicit(&decoder_failed, memory_order_acquire)) return false;
     bool worked = false;
     if (atomic_exchange_explicit(&reset_stats_requested, false, memory_order_acq_rel)) {
         memset(&stats, 0, sizeof(stats));
         worked = true;
     }
+    // Snapshot queued work before its generation. A fresh AU submitted while
+    // clearing history belongs to the next step, even if another reset raced.
+    uint32_t r = atomic_load_explicit(&input_read, memory_order_relaxed);
+    uint32_t w = atomic_load_explicit(&input_written, memory_order_acquire);
     uint32_t current = atomic_load_explicit(&generation, memory_order_acquire);
     if (current != worker_generation) {
         if (!clear_decoder_history(decoder)) return true;
@@ -319,8 +326,6 @@ bool aacp_mic_dec_worker_step(void) {
         atomic_store_explicit(&reset_ack, current, memory_order_release);
         worked = true;
     }
-    uint32_t r = atomic_load_explicit(&input_read, memory_order_relaxed);
-    uint32_t w = atomic_load_explicit(&input_written, memory_order_acquire);
     if (r != w) {
         const mic_input_t *job = &input[r % MIC_INPUT_FRAMES];
         if (job->generation == worker_generation &&
@@ -328,7 +333,11 @@ bool aacp_mic_dec_worker_step(void) {
             !decode_job(decoder, job)) {
             stats.errors++;
             stats.errors_total++;
-            aacp_mic_pcm_reset();
+            // Invalidate only the failed generation. A concurrent reset may
+            // already have queued audio for its replacement.
+            uint32_t failed = job->generation;
+            atomic_compare_exchange_strong_explicit(&generation, &failed, failed + 1u,
+                                                    memory_order_acq_rel, memory_order_relaxed);
         }
 #if defined(DONGLE_MIC_QUEUE_TIMING)
         atomic_store_explicit(&mic_dequeue_us, time_us_32(), memory_order_release);
@@ -358,6 +367,7 @@ uint32_t aacp_mic_dec_completed(void) {
 }
 
 void aacp_mic_dec_reset_stats(void) {
+    atomic_store_explicit(&queue_overruns, 0, memory_order_relaxed);
 #if defined(DONGLE_MIC_QUEUE_TIMING)
     mic_sdu_us = mic_sdu_gap_us = mic_previous_gap_us = 0;
     mic_queue_timing.count = 0;
@@ -400,11 +410,11 @@ void aacp_mic_dec_poll(void) {
     aacp_mic_dec_wake_worker();
 }
 
-uint32_t aacp_mic_pcm_read(int16_t *dst, uint32_t count) {
+uint32_t MIC_HOT("mic_pcm") aacp_mic_pcm_read(int16_t *dst, uint32_t count) {
     if (dst == NULL || count == 0) return 0;
-    uint32_t current = atomic_load_explicit(&generation, memory_order_acquire);
     uint32_t r = atomic_load_explicit(&output_read, memory_order_relaxed);
     uint32_t w = atomic_load_explicit(&output_written, memory_order_acquire);
+    uint32_t current = atomic_load_explicit(&generation, memory_order_acquire);
     uint32_t copied = 0;
     while (r != w && copied < count) {
         const mic_output_t *frame = &output[r % MIC_OUTPUT_FRAMES];

@@ -31,7 +31,9 @@ static inline bool aacp_route_ownership(const uint8_t *packet,size_t length,bool
     return true;
 }
 static inline bool aacp_route_source(const uint8_t *packet,size_t length,uint8_t address[6],uint8_t *type) {
-    if (!address || !type || !aacp_route_header(packet,length,0x0e) || length!=13 || packet[12]>2) return false;
+    // 9B47 reports six independent activity bits. Only 0, 1 and 2 have
+    // unambiguous routing semantics. Keep the others intact for the busy guard.
+    if (!address || !type || !aacp_route_header(packet,length,0x0e) || length!=13 || packet[12]>0x3f) return false;
     uint8_t decoded[6];
     for (unsigned i=0;i<6;++i) decoded[i]=packet[11-i];
     if (packet[12] && !aacp_route_address_valid(decoded)) return false;

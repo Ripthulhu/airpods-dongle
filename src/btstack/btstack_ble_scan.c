@@ -9,8 +9,18 @@ static ble_scan_snapshot_t scan_state;
 static bool scan_initialized;
 static uint64_t uptime_ms;
 static uint32_t diagnostic_started;
+static bool playback_window;
 static bool cold_window, cold_window_used;
 static uint32_t cold_window_since;
+
+// All profiles are passive. BTstack stops an active scan even for an
+// identical parameter write, so only change the controller on a profile edge.
+static void scan_configure(void) {
+    uint8_t window = cold_window ? 80 : playback_window ? 12 : 48;
+    if (scan_state.stats.window_units == window) return;
+    gap_set_scan_params(0, cold_window ? 96 : 480, window, 0);
+    scan_state.stats.window_units = window;
+}
 
 uint64_t dongle_uptime_ms(void) {
     uint32_t now=btstack_run_loop_get_time_ms();
@@ -23,15 +33,17 @@ static void scan_update(void) {
        (uint32_t)(btstack_run_loop_get_time_ms()-diagnostic_started)>=120000u)
         scan_state.stats.pause_reasons&=~BLE_SCAN_PAUSE_DIAGNOSTIC;
     bool wanted = scan_state.stats.controller_ready && scan_state.stats.le_supported && scan_state.stats.pause_reasons == 0;
-    if (wanted == scan_state.stats.scan_requested) return;
-    scan_state.stats.scan_requested = wanted;
     if (wanted) {
-        // Provisional 10% passive duty cycle; no scan requests or audio ownership.
-        gap_set_scan_params(0, 480, 48, 0);
+        scan_configure();
+        if (scan_state.stats.scan_requested) return;
+        scan_state.stats.scan_requested = true;
         gap_set_scan_duplicate_filter(false);
         gap_start_scan();
-    } else {
-        if (cold_window) cold_window_since=btstack_run_loop_get_time_ms();
+    } else if (scan_state.stats.scan_requested) {
+        scan_state.stats.scan_requested = false;
+        scan_state.stats.window_units = 0;
+        // A hard stop ends a burst and starts its ten-second cooldown.
+        if (cold_window) cold_window_since=btstack_run_loop_get_time_ms()-10000u;
         cold_window=false;
         gap_stop_scan();
     }
@@ -39,18 +51,19 @@ static void scan_update(void) {
 
 void ble_scan_cold_window(bool wanted) {
     uint32_t now=btstack_run_loop_get_time_ms();
-    // A full burst gets ten seconds of ordinary scanning before retrying.
-    // A veto during a burst returns to ordinary scanning immediately.
-    if (cold_window_used && !cold_window && now-cold_window_since>=10000u) cold_window_used=false;
-    if (!wanted && cold_window) cold_window_used=false;
-    bool raise=wanted && scan_state.stats.scan_requested &&
-               (!cold_window_used || (cold_window && now-cold_window_since<10000u));
+    // A brief loss of evidence drops to ordinary scanning immediately.
+    // Resuming within the same ten-second burst cannot renew its budget.
+    uint32_t elapsed=now-cold_window_since;
+    if (cold_window_used && !cold_window && elapsed>=20000u) cold_window_used=false;
+    bool raise=wanted && !playback_window && scan_state.stats.scan_requested &&
+               (!cold_window_used || elapsed<10000u);
     if (raise==cold_window) return;
     cold_window=raise;
-    cold_window_since=now;
-    if (raise) cold_window_used=true;
-    // BTstack schedules the HCI scan parameter change. Both profiles remain passive.
-    gap_set_scan_params(0,raise?96:480,raise?80:48,0);
+    if (raise && !cold_window_used) {
+        cold_window_since=now;
+        cold_window_used=true;
+    }
+    scan_configure();
 }
 
 void ble_scan_controller_ready(bool ready) {
@@ -72,15 +85,19 @@ void ble_scan_set_paused(uint32_t reason, bool paused) {
     else scan_state.stats.pause_reasons &= ~reason;
     scan_update();
 }
-void ble_scan_set_runtime_pauses(bool usb_suspended, bool mic, bool game_playback) {
+void ble_scan_set_runtime_pauses(bool usb_suspended, bool mic, bool defer, bool playing) {
     if (!scan_initialized) return;
     // Replace these reasons together so a handoff between them never restarts scanning.
     uint32_t reasons = scan_state.stats.pause_reasons &
         ~(BLE_SCAN_PAUSE_USB_SUSPEND | BLE_SCAN_PAUSE_MIC | BLE_SCAN_PAUSE_GAME_PLAYBACK);
     if (usb_suspended) reasons |= BLE_SCAN_PAUSE_USB_SUSPEND;
     if (mic) reasons |= BLE_SCAN_PAUSE_MIC;
-    if (game_playback) reasons |= BLE_SCAN_PAUSE_GAME_PLAYBACK;
+    if (defer) reasons |= BLE_SCAN_PAUSE_GAME_PLAYBACK;
     scan_state.stats.pause_reasons = reasons;
+    // An ownership change can precede the next AACP poll. Go straight
+    // from a takeover burst to the 7.5 ms window without a 30 ms scan.
+    playback_window = playing;
+    if (playing && cold_window && !reasons) ble_scan_cold_window(false);
     scan_update();
 }
 void ble_scan_diagnostic_pause(bool paused) {
@@ -107,6 +124,7 @@ bool ble_scan_observing(void) { return scan_state.stats.scan_requested; }
 #define SCAN_DATA_VALID 1u
 #define SCAN_DATA_APPLE 2u
 #define SCAN_DATA_HAS_TYPE 4u
+#define SCAN_DATA_CASE 8u
 
 // Validate every AD structure and Apple type/length record before caching any prefix.
 static unsigned scan_parse_data(const uint8_t *data, unsigned size, unsigned wanted_type) {
@@ -119,6 +137,14 @@ static unsigned scan_parse_data(const uint8_t *data, unsigned size, unsigned wan
         }
         if (length > size - at) return 0;
         unsigned end = at + length;
+        // Pro 3 setup uses service data only. It must never enter the
+        // manufacturer cache used for bud presence, battery or routing.
+        if (length >= 3 && data[at] == 0x16 && data[at+1] == 0x44 && data[at+2] == 0xfd) {
+            static const uint8_t prefix[] = {0x4c,0,0,0,0x29,0x20};
+            if ((result & SCAN_DATA_CASE) || length != 24 ||
+                memcmp(data+at+3,prefix,sizeof(prefix))) return 0;
+            result |= SCAN_DATA_CASE;
+        }
         if (data[at] == 0xff) {
             if (length < 3) return 0;
             if (data[at + 1] == 0x4c && data[at + 2] == 0x00) {
@@ -165,7 +191,7 @@ static void scan_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *
         scan_state.stats.malformed++;
         return;
     }
-    if (!(parsed & SCAN_DATA_APPLE)) {
+    if (!(parsed & (SCAN_DATA_APPLE | SCAN_DATA_CASE))) {
         scan_state.stats.ignored++;
         return;
     }
@@ -178,6 +204,10 @@ static void scan_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *
     report.received_ms = dongle_uptime_ms();
     report.data_length = (uint8_t)length;
     memcpy(report.data, data, length);
+    if (parsed & SCAN_DATA_CASE) {
+        dongle_case_setup_report(&report);
+        return;
+    }
 
     unsigned slot;
     for (slot = 0; slot < scan_state.stats.cache_count; ++slot) {

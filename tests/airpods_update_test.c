@@ -401,6 +401,11 @@ int main(void) {
     assert(airpods_update_can_send() && !owned && submissions==2);disconnect_during_send=false;
     start();now+=4900;assert(!command(UARP_STATUS,6));now+=5000;
     assert(command(UARP_STATUS,6)==DONGLE_RPC_ERROR_TIMEOUT && !owned);
+    start();now+=4900;
+    assert(command(UARP_STATUS,7)==DONGLE_RPC_ERROR_MALFORMED);
+    assert(command(UARP_ACK,10)==DONGLE_RPC_ERROR_STALE);
+    now+=100;
+    assert(command(UARP_STATUS,6)==DONGLE_RPC_ERROR_TIMEOUT && !owned);
     start();for(unsigned i=0;i<999;i++) {now+=3600;assert(!command(UARP_STATUS,6));}
     now+=3600;assert(command(UARP_STATUS,6)==DONGLE_RPC_ERROR_TIMEOUT);
     start();expected_len=64;frame(expected,64,true);expected[19]--;

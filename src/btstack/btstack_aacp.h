@@ -46,6 +46,15 @@ bool aacp_is_connected(void);
 // Audio authority is separate from the retained control connection. Unknown or
 // relinquished ownership cannot start media or change physical volume.
 bool aacp_audio_owned(void);
+// Bluetooth lock only. A retained or transitioning media connection cannot dispatch buttons.
+bool aacp_media_controls_owned(void);
+// Bluetooth lock only. Local playback policy, never a setting readback.
+bool aacp_gain_swipe_idle_enabled(void);
+bool aacp_shared_media_route(void);
+bool aacp_yield_rejected_start(const uint8_t peer[6], bool mic_repair);
+// The USB HID IRQ can compare a queued manual key to this atomic epoch.
+uint32_t aacp_media_controls_epoch(void);
+void aacp_media_controls_release(void);
 // Changes on yield. A standby USB volume edit stays current through the next claim.
 uint32_t aacp_audio_ownership_epoch(void);
 void aacp_bud_activity(uint8_t connection,uint8_t wear);
@@ -69,6 +78,7 @@ void aacp_routing_receipt(uint32_t nonce, uint8_t action);
 void aacp_routing_report(diagnostic_write_t write);
 void aacp_route_history_report(diagnostic_write_t write, unsigned row);
 void aacp_route_avdtp_event(uint8_t stage,uint8_t status);
+void aacp_route_key_event(uint8_t operation, bool owned);
 // Cancel only unsent receiver-buffer changes when another host owns audio.
 void aacp_receive_buffer_cancel(void);
 
@@ -92,6 +102,8 @@ void aacp_mic_stop(void);
 
 // True through uplink drain and confirmed playback repair after an attempted START.
 bool aacp_mic_active(void);
+// A stray uplink is being stopped. It is not a request for stereo.
+bool aacp_mic_standby_drain(void);
 // Physical uplink/drain only; the broader active guard also owns playback cleanup.
 bool aacp_mic_uplink_active(void);
 // The USB microphone has recently decoded an AirPods unit on the normal 150 ms buffer.
@@ -101,6 +113,28 @@ void aacp_mic_recovery_failed(void);
 
 // Bounded host controls; readback is separate from command acceptance.
 uint32_t aacp_control_session(void);
+// Only Renew may return a reading. Requests and revocation run under the Bluetooth lock.
+typedef struct {
+    uint32_t session, owner, sequence, age_ms;
+    uint8_t flags, bpm;
+} aacp_heart_rate_state_t;
+uint8_t aacp_heart_rate_request(uint8_t action, uint32_t session, uint32_t owner,
+                                aacp_heart_rate_state_t *out);
+void aacp_heart_rate_disconnect(void);
+uint32_t aacp_heart_rate_epoch(void); // USB IRQ can invalidate an already published response.
+bool aacp_heart_rate_current(uint32_t epoch);
+
+// USB triple-press lease, under the Bluetooth lock. A read never consumes a press.
+// Only the matching owner can acknowledge the oldest event. Owner 0 forces local revocation.
+typedef struct {
+    uint32_t session, owner, sequence;
+    uint16_t age_ms;
+    uint8_t event, bud, flags;
+} aacp_stem_state_t;
+bool aacp_stem_renew(uint32_t session, uint32_t owner, uint32_t ack);
+uint8_t aacp_stem_previous(uint32_t session, uint32_t owner, uint32_t ack);
+void aacp_stem_stop(uint32_t owner);
+aacp_stem_state_t aacp_stem_state(void);
 // Read under the Bluetooth context lock. Zero means no identified primary.
 // The revision includes explicit swap boundaries even if the same bud returns.
 void aacp_primary_snapshot(uint8_t *primary, uint32_t *revision);
@@ -123,12 +157,18 @@ bool aacp_model_game_supported(void);
 bool aacp_model_known(void);
 // Only the stream-owned Game Mode target and 150 ms restore are allowed.
 uint8_t aacp_receive_buffer(uint16_t milliseconds);
+// DONGLE_ACCEPTED records queue admission. Only DONGLE_BUSY permits deferral.
+uint8_t aacp_refresh_normal_buffer(void);
+bool dongle_playback_refresh_current(void);
 uint32_t aacp_receive_buffer_serial(void);
 uint16_t aacp_receive_buffer_last(void);
 // Stream-owner callback at the actual send, before any new delay report can arrive.
 void dongle_playback_receive_buffer_sent(uint32_t now);
 // Pair-bound key retained through same-peer radio loss, never a host-supplied key.
 bool aacp_pair_irk(uint8_t address[6], uint8_t key[16]);
+uint32_t aacp_case_lookup_epoch(void);
+bool aacp_case_accept(uint32_t epoch, const uint8_t *group, uint16_t length);
+bool aacp_case_address(uint8_t address[6]);
 // Pro 3 only; private advertising key, retained across same-peer AACP loss.
 bool aacp_pair_case_key(uint8_t address[6], uint8_t key[16]);
 // Only the selected pair's IRK-resolved bud advertisements can signal the lid.

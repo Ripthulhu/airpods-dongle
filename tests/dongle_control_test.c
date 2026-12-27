@@ -6,12 +6,15 @@
 static bd_addr_t test_address = {1,2,3,4,5,6};
 static uint32_t test_session = 1;
 static uint64_t now = 20;
-static bool capture, playback, phone, ready = true;
+static bool capture, playback, ready = true;
 static bool capture_requested,capture_active;
 static bool pairing_ok = true;
-static bool pairing_busy;
+#if AIRPODS_LEGACY_PHONE_RELAY
+static bool phone, pairing_busy, pairing_active;
+static unsigned phone_pairs;
+#endif
 static bool settings_busy;
-static unsigned reconnects, pairs, phone_pairs, anc_writes;
+static unsigned reconnects, pairs, anc_writes;
 static bool takeover_authorized, takeover_allowed=true;
 static unsigned takeover_requests;
 static dongle_readback_t readback;
@@ -19,6 +22,8 @@ static bool case_fallback;
 static bool reconnect_during_status;
 static uint16_t lid_status;
 static bool conversation;
+static unsigned stem_revocations;
+void aacp_stem_stop(uint32_t owner) { assert(!owner); ++stem_revocations; }
 uint16_t aacp_pair_lid_status(const uint8_t selected_address[6],uint64_t time) {
     assert(time==now);
     return !memcmp(selected_address,test_address,6) ? lid_status : 0;
@@ -57,11 +62,13 @@ bool aacp_takeover_request(const uint8_t peer[6]) {
 }
 void a2dp_source_reconnect(void) { assert(takeover_authorized);takeover_authorized=false;reconnects++; }
 bool avdtp_disconnect_and_scan(void) { if (pairing_ok) { pairs++; test_address[0]++; test_session++; } return pairing_ok; }
+#if AIRPODS_LEGACY_PHONE_RELAY
 bool bt_hci_phone_pairing_start(void) { if (pairing_ok) phone_pairs++; return pairing_ok; }
 bool bt_hci_phone_pairing_busy(void) { return pairing_busy; }
-bool bt_hci_phone_pairing_active(void) { return false; }
-bool usb_mic_requested(void) { return capture; }
+bool bt_hci_phone_pairing_active(void) { return pairing_active; }
 bool phone_sink_connected(void) { return phone; }
+#endif
+bool usb_mic_requested(void) { return capture; }
 bool get_usb_streaming(void) { return playback; }
 bool get_a2dp_connected_flag(void) { return ready; }
 bool check_is_streaming(void) { return playback; }
@@ -80,6 +87,16 @@ int main(void) {
     dongle_control_available(true); dongle_control_poll();
     assert(dongle_control_get(out, 62) == 0 && dongle_control_get(out, 63) == 63);
     assert(!memcmp(out, "APDG", 4));
+    assert(controls[0].status[42] & DONGLE_CAPABILITY_PAIR_AND_RECONNECT);
+    assert(!!(controls[0].status[42] & DONGLE_CAPABILITY_PHONE_PAIRING) == AIRPODS_LEGACY_PHONE_RELAY);
+    const uint8_t phone_flags = DONGLE_STATUS_FLAG_PHONE_CONNECTED | DONGLE_STATUS_FLAG_PHONE_PAIRING;
+    assert(!(controls[0].status[7] & phone_flags));
+#if AIRPODS_LEGACY_PHONE_RELAY
+    phone = pairing_active = true;
+    dongle_control_poll();
+    assert((controls[0].status[7] & phone_flags) == phone_flags);
+    phone = pairing_active = false;
+#endif
     assert(controls[0].status[42] & 32); // Whole-workflow settings lease support.
     assert(controls[0].status[42] & 64); // Presence and case provenance extension.
     assert(controls[0].status[42] & 128); // Explicit USB host volume authority.
@@ -103,10 +120,14 @@ int main(void) {
     send(r); assert(reconnects == 1); // duplicate
     request(r, 1, 2); r[12]++; send(r); assert(reconnects == 1 && controls[0].last_result == DONGLE_STALE);
     request(r, 1, 3); dongle_control_set(r + 1, 63);
+    unsigned previous_stops = stem_revocations;
     dongle_control_available(false); dongle_control_poll(); assert(reconnects == 1);
+    assert(stem_revocations == previous_stops + 1);
     dongle_control_available(true); dongle_control_poll();
+    assert(stem_revocations == previous_stops + 2);
     request(r, 1, 1); dongle_control_set(r + 1, 63); test_session++;
     dongle_control_poll(); assert(controls[0].last_result == DONGLE_STALE && reconnects == 1);
+    assert(stem_revocations == previous_stops + 3);
     request(r, 2, 2); playback = true; send(r); assert(controls[0].last_result == DONGLE_BUSY && !pairs);
     playback = false;
     bd_addr_t original_pair;memcpy(original_pair,test_address,6);uint32_t original_session=test_session;
@@ -128,7 +149,12 @@ int main(void) {
     request(r, 3, 4); r[22] = 2; send(r); assert(anc_writes == 1); // older replay
     request(r, 4, 6); dongle_control_set(r + 1, 63);
     request(r, 1, 7); dongle_control_set(r + 1, 63); dongle_control_poll();
-    assert(phone_pairs == 1 && reconnects == 1); // no overwrite
+    assert(reconnects == 1 && controls[0].status[41] == 4 && dongle_u32(controls[0].status + 36) == 6);
+#if AIRPODS_LEGACY_PHONE_RELAY
+    assert(phone_pairs == 1 && controls[0].status[40] == DONGLE_ACCEPTED);
+#else
+    assert(controls[0].status[40] == DONGLE_UNSUPPORTED && !(controls[0].status[7] & phone_flags));
+#endif
     request(r, 1, 8); r[63] = 1; send(r); assert(controls[0].last_result == DONGLE_MALFORMED && reconnects == 1);
     request(r, 255, 9); send(r);
     assert(controls[0].last_result == DONGLE_MALFORMED && controls[0].status[41] == 0);
@@ -136,10 +162,11 @@ int main(void) {
     request(r, 1, 10); send(r); assert(reconnects == 2 && controls[0].last_result == DONGLE_ACCEPTED);
     pairing_ok = false;
     request(r, 2, 11); send(r); assert(controls[0].last_result == DONGLE_BUSY && pairs == 1);
-    request(r, 4, 12); send(r); assert(controls[0].last_result == DONGLE_UNSUPPORTED && phone_pairs == 1);
+    request(r, 4, 12); send(r); assert(controls[0].last_result == DONGLE_UNSUPPORTED);
     settings_busy = true;
     request(r, 1, 13); send(r); assert(controls[0].last_result == DONGLE_BUSY && reconnects == 2);
     request(r, 3, 14); r[22] = 2; send(r); assert(controls[0].last_result == DONGLE_BUSY && anc_writes == 1);
+#if AIRPODS_LEGACY_PHONE_RELAY
     settings_busy=false;
     pairing_busy = true;
     request(r, 4, 15); send(r);
@@ -147,8 +174,19 @@ int main(void) {
     pairing_busy = false;
     request(r, 4, 16); send(r);
     assert(controls[0].last_result == DONGLE_UNSUPPORTED && phone_pairs == 1);
+#else
+    request(r, 4, 15); send(r);
+    assert(controls[0].last_result == DONGLE_UNSUPPORTED);
+    settings_busy=false;
+    request(r, 4, 16); r[22] = 1; send(r);
+    assert(controls[0].last_result == DONGLE_MALFORMED);
+#endif
+    previous_stops = stem_revocations;
     dongle_control_client_available(1,true);dongle_control_poll();
-    uint8_t phone_report[64];assert(dongle_control_client_get(1,phone_report));
+    assert(stem_revocations == previous_stops);
+    uint8_t phone_report[64];
+#if AIRPODS_LEGACY_PHONE_RELAY
+    assert(dongle_control_client_get(1,phone_report));
     assert(phone_report[43]==3);
     lid_status=DONGLE_CAPABILITY_CASE_LID_EVENTS|DONGLE_CAPABILITY_CASE_LID_OPEN;
     conversation=true;dongle_control_poll();
@@ -169,6 +207,15 @@ int main(void) {
     assert(dongle_control_client_generation(1)==phone_generation && controls[1].last_sequence==1);
     dongle_control_client_available(1,false);dongle_control_poll();
     assert(!controls[1].last_sequence && dongle_control_client_generation(1)!=phone_generation);
+#else
+    assert(DONGLE_CLIENT_COUNT == 1 && !dongle_control_client_generation(1));
+    assert(!dongle_control_client_set(1, r) && !dongle_control_client_get(1, phone_report));
+    lid_status=DONGLE_CAPABILITY_CASE_LID_EVENTS|DONGLE_CAPABILITY_CASE_LID_OPEN;
+    conversation=true;dongle_control_poll();
+    assert(controls[0].status[43]==0x5f);
+    lid_status=0;conversation=false;
+    dongle_control_available(false);dongle_control_poll();
+#endif
     dongle_control_available(true);dongle_control_poll();
     unsigned previous_requests=takeover_requests,previous_reconnects=reconnects;
     takeover_allowed=false;request(r,1,1);send(r);
@@ -184,6 +231,6 @@ int main(void) {
     dongle_control_client_available(1, true);
     assert(!dongle_control_client_get(1, phone_report));
     dongle_control_poll();
-    assert(dongle_control_client_get(1, phone_report));
+    assert(dongle_control_client_get(1, phone_report) == !!AIRPODS_LEGACY_PHONE_RELAY);
     puts("dongle controls: silent discovery, target generations, duplicate commands, backpressure and USB loss passed");
 }

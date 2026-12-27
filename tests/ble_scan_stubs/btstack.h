@@ -12,7 +12,7 @@ typedef struct {
 
 void hci_add_event_handler(btstack_packet_callback_registration_t *registration);
 bool hci_le_supported(void);
-void gap_set_scan_params(uint8_t type, uint16_t interval, uint16_t window, uint8_t policy);
+uint8_t gap_set_scan_params(uint8_t type, uint16_t interval, uint16_t window, uint8_t policy);
 void gap_set_scan_duplicate_filter(bool enabled);
 void gap_start_scan(void);
 void gap_stop_scan(void);

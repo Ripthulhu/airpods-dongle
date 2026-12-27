@@ -5,10 +5,12 @@
 #include "pico/time.h"
 #include "tusb.h"
 #include "motion_usb.h"
+#include "uac.h"
+#include "../btstack/btstack_aacp.h"
 
 // The USB task and BTstack both run on core 0. Keep this mailbox newest-only.
 static uint32_t serial, lease, renewed, arrived, revision;
-static uint32_t submitted, completed;
+static uint32_t submitted, completed, mic_generation;
 static uint8_t requested_rate;
 static volatile bool pending;
 static uint8_t latest[USB_MOTION_SIZE];
@@ -76,6 +78,7 @@ void usb_motion_publish(uint32_t owner, const uint8_t report[USB_MOTION_SIZE]) {
     if (owner && owner == lease) {
         memcpy(latest, report, sizeof(latest));
         arrived = now;
+        mic_generation = usb_mic_request_generation();
         ++revision;
         pending = true;
     }
@@ -89,7 +92,9 @@ void usb_motion_task(void) {
     uint32_t irq = save_and_disable_interrupts();
     uint32_t now = now_ms();
     expire(now);
-    bool fresh = pending && (uint32_t)(now - arrived) <= 100u;
+    // The USB tick can see capture open and close before the Bluetooth poll.
+    bool fresh = pending && (uint32_t)(now - arrived) <= 100u && usb_audio_available() &&
+                 aacp_audio_owned() && !usb_mic_requested() && mic_generation == usb_mic_request_generation();
     uint32_t copied = revision;
     if (fresh) memcpy(report, latest, sizeof(report));
     else pending = false;

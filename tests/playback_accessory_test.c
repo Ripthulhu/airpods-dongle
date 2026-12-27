@@ -14,6 +14,7 @@ static uint32_t owner_visit, mic_generation;
 uint32_t aacp_audio_ownership_epoch(void) {return owner_visit;}
 uint32_t usb_mic_request_generation(void) {return mic_generation;}
 static bool is_usb_streaming, phone_opened, phone_active, a2dp_is_connected_flag, ready, owned, model_known;
+static bool controls_owned;
 static bool call_active, call_opened, mic, mic_prepare_open, mic_recovery_pending;
 static bool profile_pending, playback_released, playback_peer_suspended, queue_ok;
 static struct {uint16_t avdtp_cid;bool streaming;uint8_t codec_ready_to_send;uint32_t send_wait_start;} media_tracker;
@@ -38,6 +39,7 @@ static bool usb_host_active(void) {return (host&1u)!=0;}
 static bool aacp_control_ready(void) {return ready;}
 static bool aacp_settings_model_known(void) {return model_known;}
 static bool aacp_audio_owned(void) {return owned;}
+static bool aacp_media_controls_owned(void) {return controls_owned;}
 static bool usb_mic_requested(void) {return mic;}
 static bool aacp_mic_requested(void) {return mic;}
 static bool aacp_mic_active(void) {return mic;}
@@ -83,8 +85,10 @@ static void signal(void) {
 }
 static void fixture(void) {
     memset(&playback_accessory,0,sizeof(playback_accessory));
+    atomic_store(&usb_program_stamp,0);atomic_store(&usb_signal_stamp,0);
+    ++usb_playback_revision;
     session=1;host=3;now=100;pause_receipt=0;
-    is_usb_streaming=a2dp_is_connected_flag=ready=owned=queue_ok=model_known=true;
+    is_usb_streaming=a2dp_is_connected_flag=ready=owned=controls_owned=queue_ok=model_known=true;
     phone_opened=phone_active=call_active=call_opened=mic=mic_prepare_open=mic_recovery_pending=false;
     profile_pending=playback_released=false;media_tracker.avdtp_cid=7;
     cached_length=0;cached_session=0;
@@ -148,6 +152,14 @@ static void test_cached_startup_presence(void) {
     }
 }
 static void test_owner_and_manual_fences(void) {
+    // The host list can move controls to the phone while USB audio is still owned.
+    fixture();ear(0,0);signal();controls_owned=false;ear(0,1);
+    assert(!pauses && playback_accessory.state.phase==ACCESSORY_AUTO_IDLE);
+    controls_owned=true;ear(0,0);assert(!plays);
+    fixture();paused();controls_owned=false;ear(0,0);
+    assert(!plays && playback_accessory.state.phase==ACCESSORY_AUTO_IDLE);
+    controls_owned=true;signal();ear(0,1);assert(pauses==2);
+
     for(unsigned change=0;change<2;++change) {
         fixture();paused();stage(1);
         assert(dongle_playback_conversation_duck(now));
@@ -232,6 +244,13 @@ static void test_duck_ends_with_admission(void) {
     }
 }
 static void test_conversation_scope(void) {
+    fixture();stage(12);assert(!dongle_playback_conversation_duck(now));
+    stage(2);assert(playback_accessory_duck()==ACCESSORY_DUCK_SECOND);
+    stage(4);assert(!playback_accessory_duck());
+    stage(12);mic_generation+=2;stage(2);assert(!playback_accessory_duck());
+    stage(12);owner_visit++;stage(2);assert(!playback_accessory_duck());
+    stage(12);host+=2;stage(2);assert(!playback_accessory_duck());
+    assert(!pauses && !plays);
     fixture();stage(2);assert(!playback_accessory_duck());
     assert(!dongle_playback_conversation_duck(now));
     stage(1);assert(playback_accessory_duck()==ACCESSORY_DUCK_FIRST);
@@ -242,6 +261,10 @@ static void test_conversation_scope(void) {
     session++;assert(!dongle_playback_conversation_duck(now));session--;
     stage(2);assert(playback_accessory_duck()==ACCESSORY_DUCK_SECOND);
     assert(dongle_playback_conversation_duck(now));
+    stage(5);stage(11);assert(playback_accessory_duck()==ACCESSORY_DUCK_SECOND);
+    stage(10);assert(!playback_accessory_duck() && !dongle_playback_conversation_duck(now));
+    stage(9);stage(2);assert(!playback_accessory_duck() && !pauses && !plays);
+    stage(1);stage(2);
     stage(1);assert(playback_accessory_duck()==ACCESSORY_DUCK_SECOND);
     stage(3);assert(playback_accessory_duck()==ACCESSORY_DUCK_FIRST);
     stage(2);assert(playback_accessory_duck()==ACCESSORY_DUCK_SECOND);
@@ -267,6 +290,17 @@ static void test_priority_scope(void) {
     memcpy(cur_active_device,get_device_addr(),sizeof(cur_active_device));
     uint16_t cid=0;
 #if AIRPODS_EXPERIMENTAL_RADIO0076
+    // The local Start asks before AVDTP reports streaming. Keep the CID for late ownership.
+    media_tracker.streaming=false;
+    assert(dongle_playback_priority_scope(&cid) && cid==0x40);
+    playback_game.requested=false;
+    is_usb_streaming=false;
+    assert(!dongle_playback_priority_scope(&cid) && cid==0x40);
+    is_usb_streaming=true;
+#if !AIRPODS_TEST_USB_A2DP_PRIORITY
+    assert(!dongle_playback_priority_scope(&cid));
+    playback_game.requested=true;
+#endif
     assert(dongle_playback_priority_scope(&cid) && cid==0x40);
     bool *busy[]={&phone_opened,&phone_active,&call_active,&call_opened,&mic,&mic_prepare_open,
                   &mic_recovery_pending,&profile_pending,&playback_released};
@@ -275,7 +309,7 @@ static void test_priority_scope(void) {
         assert(!dongle_playback_priority_scope(&cid));
         *busy[i]=false;
     }
-    bool *required[]={&playback_game.requested,&a2dp_is_connected_flag,&owned,&ready,&game_eligible};
+    bool *required[]={&a2dp_is_connected_flag,&owned,&ready,&game_eligible};
     for(unsigned i=0;i<sizeof(required)/sizeof(*required);++i) {
         *required[i]=false;
         assert(!dongle_playback_priority_scope(&cid));
@@ -286,6 +320,9 @@ static void test_priority_scope(void) {
     endpoint.l2cap_media_cid=0;assert(!dongle_playback_priority_scope(&cid));endpoint.l2cap_media_cid=0x40;
     host&=~1u;assert(!dongle_playback_priority_scope(&cid));host|=1u;
     cur_codec=2;assert(!dongle_playback_priority_scope(&cid));cur_codec=4;
+    assert(dongle_playback_priority_scope(&cid) && cid==0x40);
+    playback_game.requested=true;
+    is_usb_streaming=false;
     assert(dongle_playback_priority_scope(&cid) && cid==0x40);
 #else
     assert(!dongle_playback_priority_scope(&cid));
@@ -315,53 +352,100 @@ static void test_scan_follows_real_usb_playback(void) {
     playback_accessory_signal(silence,1,true);
     assert(!dongle_playback_defer_scan());
     signal();
-    assert(!dongle_playback_defer_scan()); // Normal-only playback after that pause.
+    assert(dongle_playback_defer_scan()); // Normal playback after a pause.
     playback_game.requested=true;
     assert(dongle_playback_defer_scan());
     is_usb_streaming=false;
     assert(!dongle_playback_defer_scan()); // Explicit endpoint close takes effect immediately.
 }
 
-static void test_normal_scan_waits_for_real_sender_pressure(void) {
+static void test_owned_playback_narrows_scanning(void) {
+    fixture();
+    media_tracker.streaming=false;
+    playback_peer_suspended=false;
+    atomic_store(&usb_program_stamp,0);
+    playback_accessory_signal((const int16_t[]){4,-4},1,false);
+    assert(!dongle_playback_narrow_scan());
+    now=UINT32_MAX-400u;
+    signal();
+    assert(dongle_playback_narrow_scan()); // PCM before AVDTP Start.
+    media_tracker.streaming=true;
+    now+=999;
+    assert(dongle_playback_narrow_scan());
+    playback_accessory_signal((const int16_t[]){1,-1},1,false);
+    ++now;
+    assert(!dongle_playback_narrow_scan());
+    signal();
+    owned=false;assert(!dongle_playback_narrow_scan());
+    owned=true;assert(dongle_playback_narrow_scan());
+    playback_peer_suspended=true;assert(!dongle_playback_narrow_scan());
+    playback_peer_suspended=false;
+    playback_released=true;assert(!dongle_playback_narrow_scan());
+    playback_released=false;
+    is_usb_streaming=false;phone_opened=true;
+    assert(!dongle_playback_narrow_scan());
+    phone_active=true;assert(dongle_playback_narrow_scan());
+    call_opened=true;assert(!dongle_playback_narrow_scan());
+}
+
+static void test_game_mode_exit_keeps_latest_hold(void) {
     fixture();
     cur_codec=4;
-    game_eligible=media_tracker.streaming=true;
-    playback_game=(playback_game_t){0};
-    now=UINT32_MAX-10u;
-    media_tracker.send_wait_start=now;
-    media_tracker.codec_ready_to_send=1;
-    now+=29u;
+    game_eligible=media_tracker.streaming=playback_game.requested=true;
+    now=UINT32_MAX-1400u;
     signal();
-    assert(!dongle_playback_defer_scan());
-    ++now;
-    media_tracker.codec_ready_to_send=0;
-    assert(!dongle_playback_defer_scan()); // No outstanding grant.
-    media_tracker.codec_ready_to_send=1;
-    owned=false;
-    assert(!dongle_playback_defer_scan());
-    owned=true;
     assert(dongle_playback_defer_scan());
-    media_tracker.codec_ready_to_send=0;
-    now+=500u;
-    assert(dongle_playback_defer_scan()); // Don't start the scanner mid-track.
-    now+=500u;
+    now+=1100;
     playback_accessory_signal((const int16_t[]){1,-1},1,false);
-    assert(!dongle_playback_defer_scan()); // Quiet USB dither after pause.
-    signal();
-    assert(!dongle_playback_defer_scan()); // New clean playback keeps discovery.
-
-    // A phone can take audio and give it back between scan polls.
-    media_tracker.codec_ready_to_send=1;
     assert(dongle_playback_defer_scan());
+    playback_game.requested=false;
+    assert(dongle_playback_defer_scan()); // The older loud passage expired.
+    now+=999;
+    playback_accessory_signal((const int16_t[]){1,-1},1,false);
+    assert(dongle_playback_defer_scan());
+    ++now;
+    assert(!dongle_playback_defer_scan()); // Dither cannot renew the normal hold.
+}
+
+static void test_normal_scan_pauses_before_first_grant(void) {
+    fixture();
+    cur_codec=4;
+    game_eligible=media_tracker.streaming=false;
+    playback_game=(playback_game_t){0};
+    now=UINT32_MAX-400u;
     media_tracker.codec_ready_to_send=0;
-    ++owner_visit;
+    playback_accessory_signal((const int16_t[]){4,-4},1,false);
+    assert(!dongle_playback_defer_scan());
     signal();
-    assert(!dongle_playback_defer_scan());
-    media_tracker.codec_ready_to_send=1;
-    assert(dongle_playback_defer_scan()); // Fresh pressure can start a new hold.
+    assert(dongle_playback_defer_scan()); // Before Start, without Game Mode support.
+    media_tracker.streaming=true;
+    now+=999u;
+    assert(dongle_playback_defer_scan()); // Rest across clock wrap.
+    ++now;
+    playback_accessory_signal((const int16_t[]){1,-1},1,false);
+    assert(!dongle_playback_defer_scan()); // Paused Windows player, USB still open.
+    // After a quiet passage, fresh music alone must stop discovery again.
+    for(unsigned i=0;i<140;++i) {
+        now+=100;
+        signal();
+        media_tracker.codec_ready_to_send=i&1u;
+        media_tracker.send_wait_start=now-(i%31);
+        assert(dongle_playback_defer_scan());
+    }
     media_tracker.codec_ready_to_send=0;
+    owned=false;assert(!dongle_playback_defer_scan());
     ++owner_visit;
-    assert(!dongle_playback_defer_scan());
+    owned=true;
+    signal();
+    assert(dongle_playback_defer_scan());
+    playback_released=true;assert(!dongle_playback_defer_scan());
+    playback_released=false;
+    profile_pending=true;assert(!dongle_playback_defer_scan());
+    profile_pending=false;
+    call_opened=true;assert(!dongle_playback_defer_scan());
+    call_opened=false;
+    assert(dongle_playback_defer_scan());
+    is_usb_streaming=false;assert(!dongle_playback_defer_scan());
 }
 
 static void test_scan_relay_and_route_loss(void) {
@@ -378,10 +462,10 @@ static void test_scan_relay_and_route_loss(void) {
     is_usb_streaming=true;
     signal();
     playback_game.failed=true;
-    assert(!dongle_playback_defer_scan());
+    assert(dongle_playback_defer_scan()); // Normal audio remains protected.
     playback_game.failed=false;
     game_eligible=false;
-    assert(!dongle_playback_defer_scan());
+    assert(dongle_playback_defer_scan());
     game_eligible=true;
     assert(dongle_playback_defer_scan());
     playback_peer_suspended=true;
@@ -391,6 +475,7 @@ static void test_scan_relay_and_route_loss(void) {
     owned=false;
     assert(!dongle_playback_defer_scan());
     playback_game.requested=false;
+    now+=1000;
     owned=true;
     assert(!dongle_playback_defer_scan()); // Old session cannot hold the scan on a new owner.
     playback_game.requested=true;
@@ -398,7 +483,8 @@ static void test_scan_relay_and_route_loss(void) {
     assert(!dongle_playback_defer_scan());
     a2dp_is_connected_flag=true;
     cur_codec=2;
-    assert(!dongle_playback_defer_scan());
+    signal();
+    assert(dongle_playback_defer_scan()); // Other USB codecs need airtime too.
 }
 static void test_program_excludes_dither_and_nonfinite_pcm(void) {
     fixture();atomic_store(&usb_program_stamp,0);
@@ -409,12 +495,31 @@ static void test_program_excludes_dither_and_nonfinite_pcm(void) {
     playback_accessory_signal((const float[]){0,-0.001f},1,true);assert(atomic_load(&usb_program_stamp)==now+1);
     ++now;playback_accessory_signal((const int16_t[]){0,8},1,false);assert(atomic_load(&usb_program_stamp)==now+1);
 }
+static void test_playback_status_follows_program(void) {
+    fixture();atomic_store(&usb_program_stamp,0);
+    media_tracker.streaming=true;
+    playback_accessory_signal((const int16_t[]){4,-4},1,false);
+    assert(!media_session_program_playing()); // Open AVDTP and USB dither.
+    now=UINT32_MAX-400u;signal();assert(media_session_program_playing());
+    now+=999;assert(media_session_program_playing());
+    ++now;assert(!media_session_program_playing()); // Windows kept OUT open through Pause.
+    signal();assert(media_session_program_playing());
+    media_tracker.streaming=false;assert(!media_session_program_playing());
+    media_tracker.streaming=true;phone_opened=true;assert(!media_session_program_playing());
+    is_usb_streaming=false;assert(!media_session_program_playing());
+    phone_active=true;assert(media_session_program_playing());
+    call_opened=true;assert(!media_session_program_playing());
+    call_opened=false;phone_active=false;assert(!media_session_program_playing());
+}
 int main(void) {
     test_wear_at_usb_irq();test_duck_ends_with_admission();
     test_program_excludes_dither_and_nonfinite_pcm();
+    test_playback_status_follows_program();
+    test_owned_playback_narrows_scanning();
     test_priority_scope();
     test_wear_and_signal();test_cached_startup_presence();test_owner_and_manual_fences();test_conversation_scope();
-    test_scan_follows_real_usb_playback();test_normal_scan_waits_for_real_sender_pressure();
+    test_scan_follows_real_usb_playback();test_normal_scan_pauses_before_first_grant();
+    test_game_mode_exit_keeps_latest_hold();
     test_scan_relay_and_route_loss();
     puts("driverless accessory bridge: actual event/poll wiring, scope, signal, manual controls and relay duck passed");
 }

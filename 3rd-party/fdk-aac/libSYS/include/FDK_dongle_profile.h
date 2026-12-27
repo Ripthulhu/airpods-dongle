@@ -2,6 +2,17 @@
 #ifndef FDK_DONGLE_PROFILE_H
 #define FDK_DONGLE_PROFILE_H
 
+/* The RP2350 shares its flash cache between the two codec cores. Keep
+   the active 480-sample transform tables in the SDK's boot copy to RAM.
+   Other ELD lengths remain available in flash. */
+#if defined(FDK_AIRPODS_PROFILE) && defined(__arm__)
+#define FDK_DUPLEX_TABLE __attribute__((section(".time_critical.fdk_duplex")))
+#define FDK_OTHER_ELD_TABLE __attribute__((section(".flashdata.fdk_other_eld")))
+#else
+#define FDK_DUPLEX_TABLE
+#define FDK_OTHER_ELD_TABLE
+#endif
+
 /* The dongle encodes stereo AAC and decodes only its fixed mono microphone. */
 #ifdef FDK_AIRPODS_PROFILE
 #define FDK_ENCODER_WORK_CHANNELS 2

@@ -4,6 +4,7 @@
 #include "btstack_ble_scan.h"
 #include "btstack_aacp.h"
 #include "btstack_hci.h"
+#include "case_find.h"
 #include "../tinyusb/dongle_protocol.h"
 #include "../tinyusb/dongle_client.h"
 #include <limits.h>
@@ -19,6 +20,131 @@ static int32_t smoothed,history[5];
 static unsigned reading_count,reading_next,history_count,history_next;
 typedef struct { uint64_t at;uint32_t count;uint8_t address[6];bool valid; } seen_t;
 static seen_t seen[BLE_SCAN_CACHE_SIZE];
+
+// Independent of the bud scan session. The Windows client owns the 24-hour
+// deadline. If it disappears this short lease ends even with the lid open.
+static struct {
+    uint64_t renewed, next_attempt;
+    uint32_t session, matches, successes, attempts;
+    uint8_t pair[6], bound[6];
+    bool active;
+    ble_scan_report_t last;
+} search;
+
+static void case_record_success(uint64_t now) {
+    uint32_t successes = case_find_successes();
+    if (successes == search.successes) return;
+    search.successes = successes;
+    search.next_attempt = now + 480000u;
+}
+static void case_clear_reading(void) {
+    case_find_cancel();
+    search.matches = 0;
+    memset(&search.last,0,sizeof(search.last));
+}
+static void case_stop(void) {
+    // A link can complete immediately before USB loss or a Stop request.
+    if (search.active) case_record_success(dongle_uptime_ms());
+    case_clear_reading();
+    search.active = false;
+}
+uint32_t dongle_case_finder_lease(void) {
+    if (!search.active || dongle_uptime_ms() - search.renewed >= DONGLE_CASE_FINDER_LEASE_MILLISECONDS ||
+        !bt_hci_selected_bond(search.pair)) return 0;
+    return search.session;
+}
+static bool case_current(void) {
+    uint8_t address[6];
+    if (!aacp_case_address(address)) {
+        // A temporary loss of identification must not reset this case's cooldown.
+        if (search.matches) case_clear_reading();
+        return false;
+    }
+    if (memcmp(address,search.bound,6)) {
+        case_clear_reading();
+        memcpy(search.bound,address,6);
+        search.successes = case_find_successes();
+        search.next_attempt = 0;
+    }
+    return true;
+}
+void dongle_case_setup_report(const ble_scan_report_t *report) {
+    if (!dongle_case_finder_lease() || report->address_type != 0 || !report->rssi_valid ||
+        report->rssi < -126 || report->rssi > 20 || !case_current() ||
+        memcmp(search.bound,report->address,6) || (search.matches && report->received_ms <= search.last.received_ms) ||
+        dongle_uptime_ms() - report->received_ms >= DONGLE_CASE_FINDER_OLD_READING_AFTER_MILLISECONDS) return;
+    search.last = *report;
+    if (search.matches != UINT32_MAX) ++search.matches;
+}
+static void case_poll(void) {
+    if (!search.active) {
+        if (case_find_busy()) case_find_poll(false);
+        return;
+    }
+    if (!dongle_case_finder_lease()) { case_stop(); return; }
+    bool allowed = case_current() && ble_scan_observing();
+    case_find_poll(allowed);
+    uint64_t now = dongle_uptime_ms();
+    case_record_success(now);
+    if (!allowed || !search.matches || search.last.received_ms < search.next_attempt || case_find_busy() ||
+        now - search.last.received_ms > 2000u || search.last.event_type != 0) return;
+    // Busy audio and route changes defer an attempt without consuming a retry.
+    if (!bt_hci_case_available(search.last.address)) { search.next_attempt = now + 2000u; return; }
+    search.next_attempt = now + 60000u;
+    ++search.attempts;
+    case_find_start(&search.last);
+}
+void dongle_case_finder_report(diagnostic_write_t write) {
+    uint8_t address[6];
+    bool known = aacp_case_address(address);
+    bool live = known && dongle_case_finder_lease() && search.matches &&
+        !memcmp(address,search.last.address,6);
+    write("[FIND] lease=%lu known=%u matches=%lu age_ms=%lu links=%lu attempts=%lu busy=%u\n",
+          (unsigned long)dongle_case_finder_lease(), (unsigned)known,
+          (unsigned long)(live ? search.matches : 0),
+          (unsigned long)(live ? dongle_age_ms(dongle_uptime_ms(),search.last.received_ms) : UINT32_MAX),
+          (unsigned long)case_find_successes(), (unsigned long)search.attempts, (unsigned)case_find_busy());
+}
+uint8_t dongle_case_finder_request(uint8_t action, uint8_t *out) {
+    if (action > DONGLE_CASE_FINDER_ACTION_STOP || !out) return DONGLE_MALFORMED;
+    uint64_t now = dongle_uptime_ms();
+    if (search.active && !dongle_case_finder_lease()) case_stop();
+    if (action == DONGLE_CASE_FINDER_ACTION_STOP) case_stop();
+    if (action == DONGLE_CASE_FINDER_ACTION_RENEW) {
+        const uint8_t *selected = (const uint8_t *)get_device_addr();
+        if (!selected || !bt_hci_selected_bond(selected)) return DONGLE_UNSUPPORTED;
+        if (!search.active) {
+            if (memcmp(search.pair,selected,6)) {
+                search.next_attempt = 0;
+                search.successes = case_find_successes();
+            }
+            memcpy(search.pair,selected,6);
+            if (!++search.session) ++search.session;
+            search.active = true;
+        }
+        search.renewed = now;
+    }
+    bool known = case_current();
+    ble_scan_stats_t stats;
+    ble_scan_get_stats(&stats);
+    uint32_t age = search.matches ? dongle_age_ms(now,search.last.received_ms) : DONGLE_NEARBY_FINDER_AGE_UNKNOWN;
+    uint8_t state = !search.active || !known ? DONGLE_NEARBY_FINDER_STATE_STOPPED :
+        !ble_scan_observing() ? DONGLE_NEARBY_FINDER_STATE_PAUSED :
+        !search.matches ? DONGLE_NEARBY_FINDER_STATE_LISTENING :
+        age >= DONGLE_CASE_FINDER_OLD_READING_AFTER_MILLISECONDS ? DONGLE_NEARBY_FINDER_STATE_OLD_READING :
+        DONGLE_NEARBY_FINDER_STATE_HEARD;
+    memset(out,0,DONGLE_NEARBY_FINDER_SIZE);
+    out[DONGLE_NEARBY_FINDER_OFFSET_VERSION] = DONGLE_NEARBY_FINDER_VERSION;
+    out[DONGLE_NEARBY_FINDER_OFFSET_STATE] = state | (known ? DONGLE_NEARBY_FINDER_IDENTITY_AVAILABLE_FLAG : 0) |
+        (search.active && known ? DONGLE_CASE_FINDER_LEASE_FLAG : 0);
+    out[DONGLE_NEARBY_FINDER_OFFSET_RSSI] = search.matches ? (uint8_t)search.last.rssi : DONGLE_NEARBY_FINDER_RSSI_UNKNOWN;
+    dongle_put32(out+DONGLE_NEARBY_FINDER_OFFSET_LAST_HEARD_AGE_MILLISECONDS,age);
+    dongle_put32(out+DONGLE_NEARBY_FINDER_OFFSET_MATCHED_REPORTS,search.matches);
+    dongle_put32(out+DONGLE_NEARBY_FINDER_OFFSET_PAUSE_FLAGS,stats.pause_reasons);
+    dongle_put32(out+DONGLE_NEARBY_FINDER_OFFSET_SESSION,search.session);
+    dongle_put32(out+DONGLE_NEARBY_FINDER_OFFSET_SMOOTHED_RSSI,(uint32_t)DONGLE_NEARBY_FINDER_SMOOTHED_RSSI_UNKNOWN);
+    return DONGLE_ACCEPTED;
+}
 
 static void clear_readings(void) {
     reading_count=reading_next=history_count=history_next=0;
@@ -46,7 +172,7 @@ static bool check_session(uint64_t now) {
     memset(key,0,sizeof(key));
     return valid;
 }
-bool dongle_finder_active(void) { return active; }
+bool dongle_finder_active(void) { return active || dongle_case_finder_lease(); }
 uint8_t dongle_finder_start(uint8_t client) {
     if(client>=DONGLE_CLIENT_COUNT)return DONGLE_MALFORMED;
     uint64_t now=dongle_uptime_ms();
@@ -64,7 +190,10 @@ uint8_t dongle_finder_stop(uint8_t client) {
     if(active && owner!=client)return DONGLE_BUSY;
     clear();return DONGLE_ACCEPTED;
 }
-void dongle_finder_disconnect(uint8_t client) { if(active && owner==client)clear(); }
+void dongle_finder_disconnect(uint8_t client) {
+    if (client==DONGLE_CLIENT_USB) case_stop();
+    if(active && owner==client)clear();
+}
 static const uint8_t *proximity(const ble_scan_report_t *r) {
     const uint8_t *record=NULL;
     for(unsigned at=0;at<r->data_length;){
@@ -134,12 +263,11 @@ static void observe(const ble_scan_report_t *r,unsigned slot,void *context) {
     heard=true;heard_at=r->received_ms;++matches;
 }
 void dongle_finder_poll(void) {
+    case_poll();
     if(!active)return;
     uint64_t now=dongle_uptime_ms();
     check_session(now);
-    if(!active)return;
-    ble_scan_stats_t stats;ble_scan_get_stats(&stats);
-    if(stats.pause_reasons || !stats.scan_requested)return;
+    if(!active || !ble_scan_observing())return;
     ble_scan_visit(observe,&now);
 }
 uint16_t dongle_finder_snapshot(uint8_t client,uint8_t *out,uint16_t cap) {
@@ -152,16 +280,16 @@ uint16_t dongle_finder_snapshot(uint8_t client,uint8_t *out,uint16_t cap) {
     memset(out,0,DONGLE_NEARBY_FINDER_SIZE);out[DONGLE_NEARBY_FINDER_OFFSET_VERSION]=DONGLE_NEARBY_FINDER_VERSION;
     uint64_t age=heard?now-heard_at:UINT64_MAX;
     uint8_t *state=out+DONGLE_NEARBY_FINDER_OFFSET_STATE;
-    *state=!active?DONGLE_NEARBY_FINDER_STATE_STOPPED:stats.pause_reasons?DONGLE_NEARBY_FINDER_STATE_PAUSED:
+    *state=!active?DONGLE_NEARBY_FINDER_STATE_STOPPED:!ble_scan_observing()?DONGLE_NEARBY_FINDER_STATE_PAUSED:
         !heard?DONGLE_NEARBY_FINDER_STATE_LISTENING:age>RECENT_MS?DONGLE_NEARBY_FINDER_STATE_OLD_READING:
         DONGLE_NEARBY_FINDER_STATE_HEARD;
-    if(identity)*state|=DONGLE_NEARBY_FINDER_IDENTITY_AVAILABLE_FLAG;
     out[DONGLE_NEARBY_FINDER_OFFSET_RSSI]=heard?(uint8_t)readings[(reading_next+6)%7]:DONGLE_NEARBY_FINDER_RSSI_UNKNOWN;
-    if(active && !stats.pause_reasons && age<=10000 && history_count==5){
+    if(*state==DONGLE_NEARBY_FINDER_STATE_HEARD && age<=10000 && history_count==5){
         int32_t delta=smoothed-history[history_next];
         out[DONGLE_NEARBY_FINDER_OFFSET_TREND]=delta>=768?DONGLE_NEARBY_FINDER_TREND_STRONGER:
             delta<=-768?DONGLE_NEARBY_FINDER_TREND_WEAKER:DONGLE_NEARBY_FINDER_TREND_STEADY;
     }
+    if(identity)*state|=DONGLE_NEARBY_FINDER_IDENTITY_AVAILABLE_FLAG;
     dongle_put32(out+DONGLE_NEARBY_FINDER_OFFSET_LAST_HEARD_AGE_MILLISECONDS,
         heard?dongle_age_ms(now,heard_at):DONGLE_NEARBY_FINDER_AGE_UNKNOWN);
     dongle_put32(out+DONGLE_NEARBY_FINDER_OFFSET_MATCHED_REPORTS,matches);

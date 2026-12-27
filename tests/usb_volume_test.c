@@ -6,6 +6,7 @@
 #undef main
 
 extern void uac_test_init(void);
+extern void uac_test_mute(uint8_t value);
 extern void uac_test_set(int16_t db256);
 extern int16_t uac_test_get(void);
 extern unsigned uac_test_notifications(void);
@@ -24,6 +25,51 @@ static void poll(void) {
 }
 static void tick(unsigned duration) {
     for (unsigned i=0;i<duration;i++) { tinyusb_control_task();advance(1); }
+}
+
+static void quiet_handoff(void) {
+    // The phone changes gain without a CHANGED on the still-open PC channel.
+    for (unsigned edit=0;edit<2;edit++) {
+        setup(119);
+        assert(uac_test_notifications()==1);
+        audio_owned=false;bluetooth_volume_ownership_lost();
+        physical=23;tick(1000);
+        assert(!queries && !absolute_sets && uac_test_get()==bt_volume_to_usb(119));
+        audio_owned=true;connection.wait_to_send=true;tick(200);
+        assert(!queries && !absolute_sets);
+        connection.wait_to_send=false;
+        if (edit) uac_test_set(bt_volume_to_usb(35));
+        tick(1000);
+        assert(queries==!edit && absolute_sets==edit && physical==(edit?35:23));
+        assert(sink_volume.known && uac_test_get()==bt_volume_to_usb(physical));
+        assert(uac_test_notifications()==2 && !keys_up && !keys_down);
+        changed(15);tick(100);
+        assert(uac_test_get()==bt_volume_to_usb(15) && absolute_sets==edit);
+    }
+}
+
+static void repeated_quiet_handoff(void) {
+    enum { DURING_STANDBY, AFTER_RETURN, TIMED_OUT };
+    for (unsigned reply=0;reply<=TIMED_OUT;reply++) for (unsigned edit=0;edit<2;edit++) {
+        setup(71);
+        assert(uac_test_notifications()==1);
+        uac_test_mute(1);
+        audio_owned=false;bluetooth_volume_ownership_lost();
+        physical=119;query_delay=70;audio_owned=true;tick(55);
+        assert(queries==1 && interim.pending);
+        if (reply==TIMED_OUT) {drop_interim=true;tick(600);drop_interim=false;}
+        audio_owned=false;bluetooth_volume_ownership_lost();
+        physical=23;
+        if (reply==DURING_STANDBY) tick(70);
+        audio_owned=true;
+        if (edit) uac_test_set(bt_volume_to_usb(35));
+        tick(70);
+        assert(bt_volume_resume_gain()!=119 && uac_test_get()!=bt_volume_to_usb(119));
+        uac_test_mute(0);tick(1000);
+        assert(queries==(edit?1u:2u) && absolute_sets==edit && physical==(edit?35:23));
+        assert(sink_volume.known && uac_test_get()==bt_volume_to_usb(physical));
+        assert(uac_test_notifications()==2 && !keys_up && !keys_down);
+    }
 }
 
 static void handoff_order(void) {
@@ -266,6 +312,8 @@ static void expiry_from_usb_receipt(void) {
 }
 
 int main(void) {
+    quiet_handoff();
+    repeated_quiet_handoff();
     handoff_order();
     gesture_on_return();
     undrained_set_during_ack();

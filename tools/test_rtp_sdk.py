@@ -84,6 +84,7 @@ def main():
             pipeline = Path(directory) / name
             extra = ["-DPLAYBACK_SDK_CROSSED", str(crossed)] if name == "idle-restart" else []
             subprocess.run([args.cc, *flags, *configuration, "-DPLAYBACK_SDK_RTP", "-Wno-unused-function",
+                            "-include", str(ROOT / "src/btstack/phone_relay.h"),
                             "-I", directory, "-I", str(ROOT / "tests"), *extra,
                             str(ROOT / "tests" / source), str(sdk_object), "-lm", "-o",
                             str(pipeline)], check=True)

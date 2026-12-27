@@ -289,7 +289,26 @@ static void test_game_report_clock_work_budget(void) {
     }
 #endif
 }
+static void test_retired_normal_target(void) {
+    for (unsigned sent=0;sent<2;++sent) {
+        playback_game_t game={0};
+        playback_game_queued(&game,150,1,1);
+        if (sent) playback_game_observe_send(&game,2,2,150,7);
+        for (unsigned stop=0;stop<2;++stop) {
+            playback_game_retire_target(&game);
+            assert(!game.target && game.changed && game.repairing_receiver && !game.low_sent);
+            assert(playback_game_transport_budget_ms(&game)==150);
+            assert(!playback_game_fresh_report(&game,8,1500,3));
+        }
+        assert(playback_game_step(&game,true,true,true,4,false,PLAYBACK_GAME_DEFAULT_MS)==150);
+        playback_game_queued(&game,150,4,2);
+        playback_game_observe_send(&game,5,3,150,8);
+        assert(!step_with_report(&game,true,true,true,6,9,1500));
+        assert(!game.changed && !game.repairing_receiver && game.phase==GAME_OFF);
+    }
+}
 int main(void) {
+    test_retired_normal_target();
     // Off shares the same uncertain receiver state as a reconnect until a fresh 150 ms receipt.
     playback_game_t off={.requested=true};
     playback_game_queued(&off,PLAYBACK_GAME_DEFAULT_MS,1,1);

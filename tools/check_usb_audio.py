@@ -15,6 +15,9 @@ def elf_symbol(data, name):
         raise ValueError('Invalid ELF section table')
     sections = [struct.unpack_from('<10I', data, offset + i*40) for i in range(count)]
     found = []
+    # Compare in place. Copying the remaining string table for every symbol
+    # can exhaust the descriptor check's time budget on a debug-symbol ELF.
+    target_name = name.encode() + b'\0'
     for section in sections:
         if section[1] != 2:
             continue
@@ -24,7 +27,7 @@ def elf_symbol(data, name):
         table = data[strings[4]:strings[4] + strings[5]]
         for at in range(section[4], section[4] + section[5], 16):
             label, address, size, _, _, index = struct.unpack_from('<IIIBBH', data, at)
-            if table[label:].split(b'\0', 1)[0] != name.encode():
+            if not table.startswith(target_name, label):
                 continue
             if index >= count:
                 raise ValueError('Invalid descriptor section')

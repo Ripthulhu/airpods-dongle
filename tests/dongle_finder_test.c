@@ -14,11 +14,26 @@ bool aacp_bud_activity_wanted(void) {return standby;}
 bool aacp_secure_control_peer(const uint8_t addr[6]) {return secure && !memcmp(addr,selected_peer,6);}
 void aacp_bud_activity(uint8_t state,uint8_t wear) {assert(state==4 && wear==0x2a);++activities;}
 static uint64_t now=100;
+static ble_scan_stats_t scan={.controller_ready=true,.le_supported=true,.scan_requested=true};
+static bool linked, case_known, case_busy;
+bool bt_hci_case_available(const uint8_t addr[6]) {(void)addr;return !case_busy;}
+static unsigned links, successes;
+static uint8_t case_addr[6]={0x10,2,3,4,5,6};
+bool aacp_case_address(uint8_t out[6]) {memcpy(out,case_addr,6);return case_known;}
+bool bt_hci_selected_bond(const uint8_t addr[6]) {return !memcmp(selected_peer,addr,6);}
+bool ble_scan_observing(void){return scan.scan_requested && !scan.pause_reasons;}
+bool case_find_start(const ble_scan_report_t *r) {
+    assert(!linked && !memcmp(r->address,case_addr,6));
+    linked=true; ++links;return true;
+}
+void case_find_cancel(void){linked=false;}
+void case_find_poll(bool allowed){if (!allowed) case_find_cancel();}
+bool case_find_busy(void){return linked;}
+uint32_t case_find_successes(void){return successes;}
 void aacp_pair_lid_observe(uint8_t lid,uint64_t received_ms) {
     assert(lid==0x89 && received_ms==now);
     ++lid_reports;
 }
-static ble_scan_stats_t scan={.controller_ready=true,.le_supported=true,.scan_requested=true};
 static ble_scan_report_t records[8];static unsigned record_count;
 uint32_t btstack_run_loop_get_time_ms(void){return (uint32_t)now;}
 uint64_t dongle_uptime_ms(void){return now;}
@@ -91,7 +106,82 @@ static void check_reads_before_poll(void) {
     assert(dongle_finder_start(1)==DONGLE_ACCEPTED);
     assert(dongle_finder_stop(1)==DONGLE_ACCEPTED);
 }
+static void check_case_signal(void) {
+    uint8_t reply[24];
+    ble_scan_report_t r={.rssi=-51,.rssi_valid=true,.received_ms=now};
+    memcpy(r.address,case_addr,6);
+    assert(dongle_case_finder_request(3,reply)==DONGLE_MALFORMED);
+    assert(dongle_case_finder_request(1,reply)==DONGLE_ACCEPTED && !reply[1]);
+    dongle_case_setup_report(&r);dongle_finder_poll();assert(!links);
+    case_known=true;
+    r.address[5]++;dongle_case_setup_report(&r);r.address[5]--;
+    r.address_type=1;dongle_case_setup_report(&r);r.address_type=0;
+    assert(dongle_case_finder_request(0,reply)==DONGLE_ACCEPTED && reply[1]==0xc1 && reply[2]==127);
+    case_busy=true;
+    dongle_case_setup_report(&r);dongle_finder_poll();assert(!links);
+    case_busy=false;
+    now+=2000;dongle_finder_poll();assert(!links); // Need a new sighting after deferral.
+    r.received_ms=now;dongle_case_setup_report(&r);dongle_finder_poll();assert(links==1);
+    assert(dongle_case_finder_request(1,reply)==DONGLE_ACCEPTED && reply[1]==0xc2 && (int8_t)reply[2]==-51);
+    ++successes;linked=false;dongle_finder_poll();
+    // Losing the component match hides all readings. Reidentifying this same
+    // case must not allow another link before the eight-minute deadline.
+    case_known=false;
+    assert(dongle_case_finder_request(0,reply)==DONGLE_ACCEPTED && !reply[1] && !field(reply,8));
+    case_known=true;
+    assert(dongle_case_finder_request(0,reply)==DONGLE_ACCEPTED && reply[1]==0xc1);
+    dongle_case_setup_report(&r);dongle_finder_poll();assert(links==1);
+    scan.scan_requested=false; // Controller stopped without an explicit pause flag.
+    assert(dongle_case_finder_request(0,reply)==DONGLE_ACCEPTED && reply[1]==0xc4 && !field(reply,12));
+    scan.scan_requested=true;
+    for (unsigned i=0;i<120;++i) {
+        now+=4000;
+        assert(dongle_case_finder_request(1,reply)==DONGLE_ACCEPTED);
+        if (i==4) assert(reply[1]==0xc3);
+        dongle_finder_poll();
+        assert(links==1); // Old scan data never extends the beacon.
+    }
+    r.received_ms=now;dongle_case_setup_report(&r);dongle_finder_poll();assert(links==2);
+    now+=4999;assert(dongle_case_finder_request(0,reply)==DONGLE_ACCEPTED && linked);
+    ++now;dongle_finder_poll();assert(!linked && !dongle_case_finder_lease());
+    assert(dongle_case_finder_request(0,reply)==DONGLE_ACCEPTED && reply[1]==0x80 && reply[2]==127);
+    assert(dongle_case_finder_request(1,reply)==DONGLE_ACCEPTED && reply[1]==0xc1);
+    now+=60001;dongle_finder_poll();assert(dongle_case_finder_request(1,reply)==DONGLE_ACCEPTED);
+    r.received_ms=now;dongle_case_setup_report(&r);dongle_finder_poll();assert(links==3);
+    // Unknown or replacement components must never inherit another case's retry budget.
+    ++successes;
+    ++case_addr[5]; ++r.address[5]; ++now; r.received_ms=now;
+    dongle_case_setup_report(&r);dongle_finder_poll();assert(linked && links==4 && search.matches==1);
+    ++successes;
+    selected_peer[1]++;dongle_finder_poll();assert(!linked && !dongle_case_finder_lease());
+    assert(dongle_case_finder_request(1,reply)==DONGLE_ACCEPTED && reply[1]==0xc1);
+    dongle_case_setup_report(&r);dongle_finder_poll();assert(linked && links==5);
+    // A USB disconnect can land between link completion and the next poll.
+    // Reopening Find after eight minutes must not start a second cooldown.
+    ++successes;linked=false;dongle_finder_disconnect(DONGLE_CLIENT_USB);
+    now+=480000; r.received_ms=now;
+    assert(dongle_case_finder_request(1,reply)==DONGLE_ACCEPTED && reply[1]==0xc1);
+    dongle_case_setup_report(&r);dongle_finder_poll();assert(linked && links==6);
+    assert(dongle_case_finder_request(2,reply)==DONGLE_ACCEPTED && !linked && !dongle_finder_active());
+    selected_peer[1]--;case_addr[5]--;
+    case_known=false;now=100;
+}
+static void check_unavailable_scanner(void) {
+    uint8_t out[24];
+    assert(dongle_finder_start(0)==DONGLE_ACCEPTED);
+    for (unsigned i=0;i<5;++i) {
+        ++now;report(0,0x5a,-60);dongle_finder_poll();
+    }
+    assert(dongle_finder_snapshot(0,out,24)==24 && out[1]==0x82 && out[3]);
+    scan.scan_requested=false;
+    assert(dongle_finder_snapshot(0,out,24)==24 && out[1]==0x84 && !out[3] && !field(out,12));
+    scan.scan_requested=true;
+    assert(dongle_finder_snapshot(0,out,24)==24 && out[1]==0x82 && out[3]);
+    assert(dongle_finder_stop(0)==DONGLE_ACCEPTED);
+}
 int main(void){
+    check_case_signal();
+    check_unavailable_scanner();
     check_paired_lid_before_control();
     uint8_t out[24];assert(dongle_finder_snapshot(0,out,24)==24 && out[1]==0x80 && out[2]==127);
     identity=false;assert(dongle_finder_start(0)==DONGLE_UNSUPPORTED);identity=true;

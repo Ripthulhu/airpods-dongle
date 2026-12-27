@@ -82,10 +82,18 @@ static float sns_band_gain(int32_t sf)
     if (idx < 0) idx = 0;
     if (idx >= (int)(sizeof(LHDC_POW2_MANT) / sizeof(int32_t)))
         idx = (int)(sizeof(LHDC_POW2_MANT) / sizeof(int32_t)) - 1;
-    /* LHDC_POW2_MANT values are < 2^24 so the float cast is exact. */
+    /* Convert to float before power-of-two scaling, as in the reciprocal. */
     return (float)LHDC_POW2_MANT[idx] * scale;
 }
 
+#if defined(LHDC_DIRECT_RECIPROCAL)
+/* Save SRAM on hardware with single-precision division. Power-of-two
+ * scaling is exact across the entire gain table. */
+static float sns_band_gain_recip(int32_t sf)
+{
+    return 1.0f / sns_band_gain(sf);
+}
+#else
 /* Reciprocal of sns_band_gain WITHOUT a float divide.
  *
  * The Xtensa LX6 FPU has no divide instruction, so `1.0f / g` compiles to a
@@ -113,6 +121,7 @@ static float sns_band_gain_recip(int32_t sf)
     }
     return s_pow2_mant_recip[idx] * inv_scale;
 }
+#endif
 
 /* floor division matching Python's // (for negative numerators). 32-bit: the
  * only caller passes a sum of <=32 small scale-factors and n<=32, which fit in

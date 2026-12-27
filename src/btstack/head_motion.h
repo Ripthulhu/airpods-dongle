@@ -13,6 +13,7 @@
 
 void head_motion_reset(void);
 void head_motion_yield(void);
+void head_motion_pause(void);
 void head_motion_role(const uint8_t role[4]);
 void head_motion_advertised(const uint8_t *body, uint16_t size);
 bool head_motion_retry_role(uint32_t now, bool (*refresh)(void));
@@ -49,3 +50,12 @@ typedef struct {
 } head_motion_clock_stats_t;
 head_motion_clock_stats_t head_motion_clock_stats(void);
 void head_motion_poll(uint32_t now, uint8_t max_rate, bool (*send)(uint8_t *, uint16_t));
+
+// Exclusive RTBuddy receiver. AACP owns the opt-in lease, sample age and shutdown writes.
+bool heart_rate_begin(void);
+void heart_rate_end(void);
+bool heart_rate_armed(void);
+bool heart_rate_bound(void);
+bool heart_rate_discover(bool (*send)(uint8_t *, uint16_t));
+bool heart_rate_command(bool enable, bool (*send)(uint8_t *, uint16_t));
+bool heart_rate_sample(uint32_t *sequence, uint32_t *received_ms, uint8_t *bpm);

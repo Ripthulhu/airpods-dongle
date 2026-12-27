@@ -109,6 +109,30 @@ class MticTest(unittest.TestCase):
             with patch.dict(globals(), READY=bytes(altered)):
                 self.assertEqual([], mtic.collect(None, 71, PEER)['reports'])
 
+    def test_audio_report_keeps_volume_radio_and_swap_evidence_separate(self):
+        meta = struct.pack('>II5sIII', 0x20158200, 5, b'A3064', 0x20158201, 4, 0x110001)
+        row = bytearray(451)
+        row[0x35] = row[0x50] = 1
+        struct.pack_into('<I', row, 0x40, 0x9102f0)
+        struct.pack_into('<I', row, 0x4c, 0x110001)
+        struct.pack_into('<6B3H', row, 0x85, 1, 25, 72, 2, 25, 36, 256, 0, 0xffff)
+        struct.pack_into('<4I', row, 0xa1, 0xffffffff, 2, 0x12345678, 4)
+        row[0x1b1:] = bytes([9, 1, 2, 3, 4, *range(5, 12), 7, 6, 127, 128, 255, 0])
+        report = mtic._report(meta, row)
+        for field, expected in (('mode', [1, 2, 256]), ('level', [25, 25, 0]), ('hw_level', [72, 36, 65535])):
+            self.assertEqual([report[f'volume_{field}_{part}'] for part in ('start', 'end', 'changes')], expected)
+        self.assertEqual([report[k] for k in ('esco_gcount', 'esco_bcount', 'a2dp_gcount', 'a2dp_bcount')],
+                         [0xffffffff, 2, 0x12345678, 4])
+        self.assertEqual([report[k] for k in ('swap_requests', 'swap_requests_bad_pri_snr',
+                         'swap_requests_bad_pri_afh', 'swap_requests_bad_pri_retx',
+                         'swap_requests_cooldown_expiry', 'swaps_completed', 'swaps_with_regression')],
+                         [9, 1, 2, 3, 4, 7, 6])
+        self.assertEqual(report['swap_blocked_cooldown_bins'], tuple(range(5, 12)))
+        self.assertEqual([report[f'swap_{k}_improvement'] for k in ('peak_snr', 'avg_snr', 'peak_rssi', 'avg_rssi')],
+                         [127, -128, -1, 0])
+        self.assertIsNone(mtic._report(meta, row[:433]))
+        self.assertIsNone(mtic._report(meta, row + b'\x00'))
+
     def test_reviewed_layouts_and_unknown_rows(self):
         for event, (size, kind, _) in mtic.SCHEMAS.items():
             meta = struct.pack('>IIIII5s', 0x20158201, 4, event, 0x20158200, 5, b'A3064')

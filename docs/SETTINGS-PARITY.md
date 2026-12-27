@@ -17,16 +17,21 @@ Both features work without a companion app or custom driver. They respect
 the current audio owner and stop during known dongle calls or microphone
 use. Neither changes host or AirPods volume.
 
-Conversation Awareness adjusts PCM amplitude for both USB and
-relay music. Only a complete `04 00 04 00 4B 00 02 00 01 stage` report
+Conversation Awareness adjusts PCM amplitude for USB playback and, on
+legacy builds, relay music. Only a complete `04 00 04 00 4B 00 02 00 01 stage` report
 from the current connection can change the speech stage.
 
-| Report | Playback amplitude |
+| Report (decimal) | Playback amplitude |
 | --- | --- |
 | 1 | Begin at 25%. A repeated start preserves the quieter second stage. |
-| 2 | Reduce to 15% if speech is active. |
+| 12 | Remember a possible start on this route. Keep amplitude unchanged. |
+| 2 | Reduce to 15% during speech or after a recent 12 on this route. |
 | 3 | Return to 25% if speech is active. |
-| 4 or 6–9 | Restore full playback amplitude. |
+| 4 or 6–10 | Discard a pending start and restore full playback amplitude. |
+
+Pro 3 firmware 9B47 can start with 12 followed by 2, or cancel with 6.
+The dongle waits less than two seconds for confirmation. Repeated 12s
+cannot extend that window. Capture and ownership changes clear it.
 
 Both channels ramp together over 150 ms when reducing amplitude and 500 ms
 when restoring it. Speech attenuation expires after 30 seconds without an
@@ -97,11 +102,13 @@ without replaying writes or overwriting a newer external choice.
 
 ## Deliberately unavailable
 
-- PPE cap-level `09/38`: named in native code, but no verified range or setter.
-- Head gestures: Android uses local preferences and motion detection; `09/39`
-  delegates raw stem controls and is not a head-gesture enable switch.
-- Hearing threshold editing, protected calibration access, test enrollment and
-  diagnostic self-checks: no new CLI commands. These are separate explicit workflows.
+- The PPE cap level `09/38` has no verified range or setter.
+- The Pico has no local nod or shake actions. `09/39` delegates stem controls only.
+- The CLI and settings snapshots omit [heart rate](USB-CONTROL.md#heart-rate).
+  It requires a separate USB request.
+- The CLI cannot edit hearing thresholds, read protected calibration, enroll
+  a hearing test or start a self-check. [Saved diagnostic results](CLI.md#read-stored-results)
+  and [hearing backups](CLI.md#hearing-profile-backup) are read-only.
 
 Model and received-record gates remain authoritative. Exposing a command does
 not establish support on every AirPods model, firmware or host audio path.

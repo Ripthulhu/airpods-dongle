@@ -21,7 +21,11 @@
 #define PICO_BTSTACK_CYW43_MAX_HCI_PROCESS_LOOP_COUNT 4
 #endif
 #define MAX_NR_AVDTP_CONNECTIONS 2
+#if defined(AIRPODS_LEGACY_PHONE_RELAY) && !AIRPODS_LEGACY_PHONE_RELAY
+#define MAX_NR_AVDTP_STREAM_ENDPOINTS 3 // Persistent SBC, AAC-LC and AAC-ELD output codecs.
+#else
 #define MAX_NR_AVDTP_STREAM_ENDPOINTS 6 // Three persistent output codecs and three phone input codecs.
+#endif
 #define MAX_NR_AVRCP_CONNECTIONS 4
 // These profiles are not initialized; bonds use the SDK's persistent TLV database.
 #define MAX_NR_BNEP_CHANNELS 0
@@ -31,12 +35,19 @@
 #define MAX_NR_HCI_CONNECTIONS 3 // AirPods ACL, phone ACL and phone SCO/eSCO.
 #define MAX_NR_HID_HOST_CONNECTIONS 0
 #define MAX_NR_HIDS_CLIENTS 0
-#define MAX_NR_HFP_CONNECTIONS 1
-#define MAX_NR_L2CAP_CHANNELS 11   // Audio/control profiles; RFCOMM shares the phone multiplexer.
+#define MAX_NR_L2CAP_CHANNELS 11
 #define MAX_NR_L2CAP_SERVICES  6
+#if AIRPODS_LEGACY_PHONE_RELAY
+#define MAX_NR_HFP_CONNECTIONS 1
 #define MAX_NR_RFCOMM_CHANNELS 2
 #define MAX_NR_RFCOMM_MULTIPLEXERS 1
 #define MAX_NR_RFCOMM_SERVICES 2
+#else
+#define MAX_NR_HFP_CONNECTIONS 0
+#define MAX_NR_RFCOMM_CHANNELS 0
+#define MAX_NR_RFCOMM_MULTIPLEXERS 0
+#define MAX_NR_RFCOMM_SERVICES 0
+#endif
 #define MAX_NR_SERVICE_RECORD_ITEMS 7
 #define MAX_NR_SM_LOOKUP_ENTRIES 3
 #define MAX_NR_WHITELIST_ENTRIES 16

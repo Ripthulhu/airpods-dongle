@@ -5,7 +5,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "../diagnostic_report.h"
+#include "phone_relay.h"
 
+#if AIRPODS_LEGACY_PHONE_RELAY
 // Register after shared RFCOMM/SDP setup and before powering on Bluetooth.
 bool phone_call_init(void);
 // Main-loop thread, with the Bluetooth async lock held.
@@ -21,5 +23,9 @@ bool phone_call_usb_exclusion_requested(void);
 bool phone_call_sco_allowed(const uint8_t address[6]);
 // Called only for a validated AirPods stem PRESS, before media dispatch.
 bool phone_call_media_control(uint8_t operation);
+#else
+static inline bool phone_call_active(void) { return false; }
+static inline bool phone_call_mic_requested(void) { return false; }
+#endif
 
 #endif

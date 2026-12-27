@@ -21,12 +21,35 @@ uint32_t btstack_run_loop_get_time_ms(void) {return clock_ms;}
 uint32_t dongle_control_generation(void) {return connection;}
 uint32_t dongle_control_client_generation(uint8_t client) {(void)client;return connection;}
 void dongle_features_disconnect(uint8_t client) {(void)client;}
-uint8_t dongle_features_request(uint8_t client,const uint8_t *p,uint16_t n,uint8_t *out,uint16_t cap,uint16_t *len) {(void)client;(void)p;(void)n;(void)out;(void)cap;*len=0;return 0;}
+static uint32_t heart_epoch;
+static unsigned heart_renewals;
+static bool heart_eligible=true, revoke_before_publish, unplug_before_publish;
+uint32_t aacp_heart_rate_epoch(void) {return heart_epoch;}
+bool aacp_heart_rate_current(uint32_t epoch) {return heart_eligible && epoch==heart_epoch;}
+void aacp_heart_rate_disconnect(void) {++heart_epoch;}
+uint8_t dongle_features_request(uint8_t client,const uint8_t *p,uint16_t n,uint8_t *out,uint16_t cap,uint16_t *len) {
+    *len=0;
+    if (p[0] == DONGLE_FEATURE_HEART_RATE) {
+        assert(client==0 && n==10 && cap>=20);
+        bool renew=p[1]==2;
+        uint8_t status[20]={1,20,1,0,9};
+        if (renew) {
+            ++heart_renewals;
+            status[2]=7;status[3]=75;status[8]=42;status[12]=11;status[16]=100;
+        }
+        memcpy(out,status,20);*len=20;
+    }
+    return 0;
+}
 bool usb_mic_requested(void) {return microphone;}
 bool aacp_mic_active(void) {return false;}
 bool dongle_att_request(const uint8_t *p,uint16_t n) {assert(p && n);att_sent++;att_result=0;return true;}
 void dongle_att_poll(void) {
     ++att_polls;
+    if (clients[0].heart_rate && clients[0].phase==COMPLETE) {
+        if (revoke_before_publish) {revoke_before_publish=false;++heart_epoch;}
+        if (unplug_before_publish) {unplug_before_publish=false;dongle_rpc_available(false);}
+    }
     if (check_unpublished) {
         uint8_t data[64];
         check_unpublished = false;
@@ -85,6 +108,73 @@ static void quiet_polls(unsigned count) {
     assert(critical_sections==before+count*DONGLE_CLIENT_COUNT);
     assert(att_polls==polled+count);
     for(unsigned i=0;i<DONGLE_CLIENT_COUNT;i++)assert(!memcmp(published[i],clients[i].published,64));
+}
+static void heart_command(uint8_t action) {
+    uint8_t heart[10]={37,action,9,0,0,0,42};
+    uint32_t seq=clients[0].sequence+1;
+    send_packet(7,seq,10,0,heart,10);send_packet(6,seq,0,0,NULL,0);
+}
+static void expect_retired(void) {
+    uint8_t report[64];
+    assert(dongle_rpc_client_get(0,report) && report[21]==FAILED && report[22]==STALE);
+    assert(dongle_u32(report+8)==connection && dongle_u32(report+12)==clients[0].sequence);
+    assert(get16(report+16)==1 && !get16(report+18) && report[20]==1);
+    for (unsigned i=23;i<64;++i) assert(!report[i]);
+}
+static void test_heart_report(void) {
+    uint8_t report[64], heart[10]={37,2,9,0,0,0,42};
+    dongle_rpc_available(true);dongle_rpc_poll();
+    uint32_t seq=clients[1].sequence+1;
+    send_phone(7,seq,10,0,heart,10);send_phone(6,seq,0,0,NULL,0);
+    assert(clients[1].failure==UNSUPPORTED && !heart_renewals);
+    clock_ms=UINT32_MAX-200;
+    heart_command(2);
+    assert(heart_renewals==1 && !memcmp(clients[0].payload,(uint8_t[20]){0},20));
+    clock_ms+=2399;
+    send_packet(4,1,0,3,NULL,0); // No partial page and no extension of sample age.
+    assert(!dongle_rpc_get(report+1,62)); // TinyUSB passes the report body without its ID.
+    assert(dongle_rpc_get(report+1,63)==63 && report[21]==COMPLETE && !get16(report+18));
+    assert(report[24]==7 && report[25]==75 && dongle_u32(report+38)==2499);
+    expect_retired();
+    send_packet(6,1,0,0,NULL,0);send_packet(4,1,0,1,NULL,0);
+    expect_retired();assert(heart_renewals==1);
+    for (unsigned poll=0;poll<=1;++poll) {
+        heart_command(2);clock_ms+=2400;
+        if (poll) {dongle_rpc_poll();assert(!clients[0].published[25]);}
+        assert(dongle_rpc_client_get(0,report) && report[21]==COMPLETE && report[24]==3);
+        assert(!report[25] && !dongle_u32(report+34) && !dongle_u32(report+38));
+        heart_command(2);clock_ms+=2500;
+        if (poll) {dongle_rpc_poll();assert(!clients[0].published[25]);}
+        expect_retired();
+        heart_command(2);++heart_epoch;
+        if (poll) {dongle_rpc_poll();assert(!clients[0].published[25]);}
+        expect_retired();
+    }
+    heart_command(2);heart_eligible=false; // USB capture changed before the next Bluetooth poll.
+    expect_retired();heart_eligible=true;
+    revoke_before_publish=true;
+    heart_command(2);assert(!revoke_before_publish && !clients[0].published[25]);
+    expect_retired();
+    heart_command(2);send_packet(5,clients[0].sequence,0,0,NULL,0);expect_retired();
+    unplug_before_publish=true;
+    heart_command(2);
+    assert(!unplug_before_publish && !clients[0].published[25] && !clients[0].payload[3]);
+    dongle_rpc_available(true);dongle_rpc_poll();
+    heart_command(2);
+    uint32_t epoch=heart_epoch;
+    ++connection;assert(!dongle_rpc_client_get(0,report));dongle_rpc_poll();
+    assert(heart_epoch!=epoch && clients[0].phase==IDLE && !clients[0].published[25]);
+    heart_command(2);dongle_rpc_available(false);
+    assert(!dongle_rpc_client_get(0,report) && !clients[0].published[25]);
+    dongle_rpc_available(true);dongle_rpc_poll();
+    uint8_t acquire[]={10,0,0,0,0,0};
+    send_phone(7,1,6,0,acquire,6);send_phone(6,1,0,0,NULL,0);
+    assert(lease_owner==1);
+    heart_command(1);assert(clients[0].failure==BUSY);
+    heart_command(2);assert(clients[0].failure==BUSY);
+    send_phone(1,2,3,0,heart,3);send_phone(6,2,0,0,NULL,0);
+    assert(transport_owner==1);
+    heart_command(3);assert(clients[0].phase==COMPLETE && lease_owner==1 && transport_owner==1);
 }
 int main(void) {
     uint8_t buffer[512];for(unsigned i=0;i<512;i++)buffer[i]=(uint8_t)i;
@@ -217,7 +307,17 @@ int main(void) {
     aacp_result=1;dongle_rpc_poll();
     assert(clients[0].phase==COMPLETE && clients[0].total==1 && clients[0].payload[0]==2);
     assert(transport_owner<0);
+    send_packet(5,11,0,0,NULL,0); // A late cancel cannot erase an already published write receipt.
+    assert(clients[0].published[21]==COMPLETE && clients[0].published[22]==2 && charge_requests==1);
+    send_packet(7,12,40,0,charge,40);
+    dongle_put32(malformed+8,connection-1);dongle_put32(malformed+12,12);
+    dongle_rpc_set(malformed+1,63);dongle_rpc_poll();
+    assert(clients[0].phase==ASSEMBLING); // Bad padding in an old generation cannot abort this one.
+    clock_ms+=3500;
+    send_packet(6,12,0,0,NULL,0); // The commit is queued before the watchdog gets its next poll.
+    assert(clients[0].phase==FAILED && clients[0].failure==TIMEOUT && charge_requests==1);
     dongle_rpc_available(false);assert(!dongle_rpc_usb_current(connection));
+    test_heart_report();
     puts("dongle RPC: dirty publication, live transport/deadlines, fragments, pages, replay, cancellation and generation fencing passed");
     return 0;
 }

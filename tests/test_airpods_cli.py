@@ -152,6 +152,56 @@ class RestartAudioTest(unittest.TestCase):
 
 
 class NewSettingsTest(unittest.TestCase):
+    def test_gain_swipe_reverses_a_silent_write_even_when_cache_already_matches(self):
+        device = Dongle()
+        device.values[0x2f] = (42, 9, 1)
+        device.confirm = False
+        for value in ('off', 'on'):
+            with patch.object(airpods, 'Hid', return_value=device), contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(airpods.main(['set', 'gain-swipe', value]), 0)
+                self.assertIn(f'gain-swipe: {value} (sent, no fresh AirPods report)', output.getvalue())
+        self.assertEqual(device.setting_writes, [(0x2f, 2), (0x2f, 1)])
+        self.assertEqual(device.values[0x2f], (42, 9, 1))
+
+    def test_gain_swipe_needs_a_known_initial_value(self):
+        for raw in (None, 0, 3):
+            device = Dongle()
+            if raw is not None:
+                device.values[0x2f] = (0, 1, raw)
+            with self.assertRaisesRegex(RuntimeError, 'valid gain-swipe report'):
+                airpods.SettingsClient(device).set('gain-swipe', 1)
+            self.assertFalse(device.setting_writes)
+
+    def test_gain_swipe_only_confirms_a_new_matching_report(self):
+        for revision, confirmed in ((None, False), (8, False), (9, False), (10, True)):
+            device = Dongle()
+            client = airpods.SettingsClient(device)
+            after = {} if revision is None else {0x2f: (0, revision, 1)}
+            with patch.object(client, 'read', side_effect=({0x2f: (10, 9, 2)}, after)):
+                message = client.set('gain-swipe', 1)
+            self.assertEqual('confirmed by AirPods' in message, confirmed)
+            self.assertEqual(device.setting_writes, [(0x2f, 1)])
+
+    def test_gain_swipe_rejects_a_fresh_contradiction_or_lost_connection_without_retry(self):
+        class ChangedAfterSend(Dongle):
+            def set(self, data):
+                super().set(data)
+                if data[7] == 6 and self.payload[0] == 1:
+                    if self.failure == 'disconnect':
+                        self.status[7] = 0
+                        self.values.clear()
+                    elif self.failure == 'contradiction':
+                        self.values[0x2f] = (0, 1, 2)
+
+        for failure in ('contradiction', 'disconnect', 'generation'):
+            device = ChangedAfterSend()
+            device.values[0x2f] = (10, 0xffffffff, 2)
+            device.failure = failure
+            device.disconnect_on_write = failure == 'generation'
+            with patch.object(airpods, 'Hid', return_value=device), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(airpods.main(['set', 'gain-swipe', 'on']), 3)
+            self.assertEqual(device.setting_writes, [(0x2f, 1)])
+
     def test_extended_scalar_reads_are_explicit_and_confirm_new_fields(self):
         device = Dongle()
         device.values[0x37] = (0, 12, 2)

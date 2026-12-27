@@ -16,7 +16,9 @@ uint16_t hci_usable_acl_packet_types(void);
 #define PICOW_USB_BT_AUDIO_SSP_COUNTER_H
 void avdtp_source_establish_stream(void);
 bool get_usb_streaming(void);
+bool dongle_playback_game_timing(void) {return false;}
 bool dongle_playback_transitioning(void);
+bool dongle_audio_busy(void);
 static bool priority_eligible;
 static uint16_t priority_media_cid;
 static uint32_t priority_session;
@@ -28,6 +30,7 @@ void dongle_playback_airpods_credits(uint32_t gap_ms,uint16_t packets) {
 }
 void dongle_playback_controller_event(const uint8_t *p,uint16_t size) {(void)p;(void)size;}
 #include "../src/btstack/btstack_hci.c"
+#include "../src/btstack/case_find.c"
 
 static bd_addr_t saved[2];
 static bool has_key[2], non_flushable;
@@ -70,6 +73,9 @@ static unsigned busy_routes, disconnect_calls;
 static bool busy_during_key_read;
 static bool call_sco_allowed;
 static hci_connection_t credit_connections[3];
+static hci_connection_t le_link;
+static bool le_live, le_busy, le_cancel_immediate;
+static unsigned le_attempts, le_cancels, le_closes;
 static uint16_t credit_free_slots;
 static bool credit_packet_reserved;
 static phone_record_t stored_phone;
@@ -95,6 +101,7 @@ void ble_scan_set_paused(uint32_t reason, bool paused) {
 }
 void gap_enable_link_watchdog(uint16_t timeout) { flush_timeout = timeout; }
 const hci_cmd_t hci_write_automatic_flush_timeout = {HCI_OPCODE_HCI_WRITE_AUTOMATIC_FLUSH_TIMEOUT,"H2"};
+const hci_cmd_t hci_disconnect = {0x0406,"H1"};
 const hci_cmd_t hci_change_connection_packet_type = {HCI_OPCODE_HCI_CHANGE_CONNECTION_PACKET_TYPE,"H2"};
 const hci_cmd_t hci_read_rssi={HCI_OPCODE_HCI_READ_RSSI,"H"};
 const hci_cmd_t hci_read_link_quality={HCI_OPCODE_HCI_READ_LINK_QUALITY,"H"};
@@ -176,7 +183,22 @@ int gap_ssp_confirmation_response(const uint8_t address[6]) { (void)address; ++c
 int gap_ssp_confirmation_negative(const uint8_t address[6]) { (void)address; ++confirmation_rejections; return 0; }
 int gap_ssp_passkey_negative(const uint8_t address[6]) { (void)address; ++passkey_rejections; return 0; }
 uint32_t btstack_run_loop_get_time_ms(void) { return now; }
+#if AIRPODS_RADIO_STUDY
+#include "cyw43.h"
+cyw43_t cyw43_state;
+int cybt_awake(void) { return 0; }
+int cyw43_ll_read_backplane_mem(cyw43_ll_t *ll,uint32_t addr,uint32_t size,uint8_t *data) {
+    (void)ll; (void)addr; (void)size; (void)data;
+    assert(0);
+    return -1;
+}
+uint64_t time_us_64(void) { return (uint64_t)now*1000u; }
+uint32_t time_us_32(void) { return now*1000u; }
+#endif
+uint64_t dongle_uptime_ms(void) { return now; }
+bool ble_scan_observing(void) {return ble_ready && !ble_pauses;}
 hci_connection_t *hci_connection_for_bd_addr_and_type(const uint8_t address[6], uint8_t type) {
+    if (type==BD_ADDR_TYPE_LE_PUBLIC) return le_live && !memcmp(address,le_link.address,6) ? &le_link : NULL;
     assert(type == BD_ADDR_TYPE_ACL && address != NULL);
     if (missing_acl) return NULL;
     for (unsigned i=0;i<3;++i)
@@ -186,6 +208,7 @@ hci_connection_t *hci_connection_for_bd_addr_and_type(const uint8_t address[6], 
     return &connection;
 }
 hci_connection_t *hci_connection_for_handle(uint16_t handle) {
+    if (le_live && handle==le_link.con_handle) return &le_link;
     for (unsigned i=0;i<3;++i)
         if (credit_connections[i].con_handle==handle) return &credit_connections[i];
     return NULL;
@@ -195,7 +218,37 @@ uint16_t hci_number_free_acl_slots_for_connection_type(uint8_t address_type) {
 }
 bool hci_is_packet_buffer_reserved(void) { return credit_packet_reserved; }
 uint8_t gap_security_level(uint16_t handle) { assert(handle == 1 || handle == 0x11 || handle == 0x44); return security_level; }
-uint8_t gap_disconnect(uint16_t handle) { assert(handle == 1); ++disconnect_calls; return 0; }
+uint8_t gap_disconnect(uint16_t handle) {
+    if (le_live && handle==le_link.con_handle) {
+        assert(le_link.state==OPEN && le_link.address_type==BD_ADDR_TYPE_LE_PUBLIC);
+        ++le_closes;le_link.state=SENT_DISCONNECT;return 0;
+    }
+    assert(handle == 1); ++disconnect_calls; return 0;
+}
+uint8_t gap_connect(const bd_addr_t address,uint8_t type) {
+    assert(type==BD_ADDR_TYPE_LE_PUBLIC && !le_live && !memcmp(address,nearby,6));
+    ++le_attempts;
+    if (le_busy) return 1;
+    le_live=true;
+    le_link=(hci_connection_t){.con_handle=HCI_CON_HANDLE_INVALID,.role=HCI_ROLE_MASTER,
+        .state=SENT_CREATE_CONNECTION,.address_type=type};
+    memcpy(le_link.address,address,6);return 0;
+}
+static void le_event(const uint8_t addr[6],uint8_t type,uint8_t role,uint8_t status,uint16_t handle) {
+    uint8_t e[36]={HCI_EVENT_META_GAP,34,GAP_SUBEVENT_LE_CONNECTION_COMPLETE,
+        status,(uint8_t)handle,(uint8_t)(handle>>8),role,type};
+    for(unsigned i=0;i<6;i++)e[13-i]=addr[i];
+    hci_packet_handler(HCI_EVENT_PACKET,0,e,sizeof(e));
+}
+uint8_t gap_connect_cancel(void) {
+    assert(le_live && le_link.state==SENT_CREATE_CONNECTION);
+    ++le_cancels;
+    if(le_cancel_immediate) {
+        le_event(nearby,0,HCI_ROLE_MASTER,2,0);
+        le_live=false;
+    }
+    return 0;
+}
 bool get_usb_streaming(void) { return (busy_routes & 1u) != 0; }
 bool dongle_playback_transitioning(void) { return (busy_routes & 2u) != 0; }
 bool usb_mic_requested(void) { return (busy_routes & 4u) != 0; }
@@ -207,6 +260,17 @@ bool aacp_takeover_request(const uint8_t peer[6]) {
 }
 bool phone_sink_active(void) { return (busy_routes & 16u) != 0; }
 bool phone_call_active(void) { return (busy_routes & 32u) != 0; }
+bool dongle_audio_busy(void) {
+    return get_usb_streaming() || dongle_playback_transitioning() || usb_mic_requested() ||
+        aacp_mic_active() || phone_sink_active() || phone_call_active() ||
+        (busy_routes & 64u); // Other streaming or pending routes.
+}
+bool airpods_update_active(void) { return (busy_routes & 128u) != 0; }
+bool media_session_profile_change_pending(void) { return (busy_routes & 256u) != 0; }
+bool aacp_takeover_pending(const uint8_t peer[6]) {
+    assert(!memcmp(peer, device_addr, 6));
+    return (busy_routes & 512u) != 0;
+}
 bool phone_call_sco_allowed(const uint8_t address[6]) { (void)address; return call_sco_allowed; }
 static int phone_get_tag(void *context, uint32_t tag, uint8_t *buffer, uint32_t size) {
     (void)context;
@@ -1391,6 +1455,12 @@ static void radio_fixture(void) {
 static void test_radio_sampling_is_sparse_read_only_and_cached(void) {
     assert(sizeof(radio)+sizeof(radio_pending)+sizeof(radio_epoch)<=128);
     radio_fixture();radio_reply(radio_opcode,0x11,(uint8_t)-12,0);
+#if AIRPODS_RADIO_STUDY
+    uint8_t level,channels;
+    uint32_t age;
+    bt_hci_radio_context(&level,&channels,&age);
+    assert(channels==UINT8_MAX && age==UINT32_MAX);
+#endif
     bt_hci_phone_poll();assert(radio_writes==2 && radio_opcode==0x1403);radio_reply(radio_opcode,0x11,201,0);
     bt_hci_phone_poll();assert(radio_writes==3 && radio_opcode==0x0c2d && !radio_power_type);radio_reply(radio_opcode,0x11,4,0);
     bt_hci_phone_poll();assert(radio_writes==4 && radio_opcode==0x0c2d && radio_power_type==1);radio_reply(radio_opcode,0x11,10,0);
@@ -1400,6 +1470,10 @@ static void test_radio_sampling_is_sparse_read_only_and_cached(void) {
         out.quality==201 && out.tx_power==4 && out.max_tx_power==10 && out.afh_mode==1 && out.afh_map[9]==0x7f);
     for(unsigned i=0;i<5;++i)assert(out.age_ms[i]==0);
     now=1999;
+#if AIRPODS_RADIO_STUDY
+    bt_hci_radio_context(&level,&channels,&age);
+    assert(channels==79 && age==1999 && radio_writes==5);
+#endif
     for(unsigned i=0;i<10;++i){assert(bt_hci_radio_diagnostics(&out));bt_hci_phone_poll();}
     assert(radio_writes==5 && out.age_ms[0]==1999);
     now=2000;bt_hci_phone_poll();assert(radio_writes==6 && radio_opcode==0x1405);radio_reply(radio_opcode,0x11,0,0);
@@ -1412,6 +1486,10 @@ static void test_radio_sampling_is_sparse_read_only_and_cached(void) {
         radio_reply(radio_opcode,0x11,radio_opcode==0x1406?0:7,0);
     }
     bt_hci_radio_diagnostics(&out);assert(out.afh_mode==0 && !out.afh_map[0] && out.max_tx_power==10);
+#if AIRPODS_RADIO_STUDY
+    bt_hci_radio_context(&level,&channels,&age);
+    assert(!channels && !age);
+#endif
     bt_hci_radio_active(false);now=100000;bt_hci_phone_poll();assert(radio_writes==11);
     assert(bt_hci_radio_diagnostics(&out) && !out.active && !out.pending);
     assert(packet_writes==1 && !flush_writes); // No radio sampling changes packet or flush policy.
@@ -1503,6 +1581,38 @@ static void unanswered_command(unsigned kind,uint32_t start) {
         assert(radio_pending.active);
     }
 }
+static void test_controller_rejections_retire_the_matched_command(void) {
+    uint8_t unsupported[]={HCI_EVENT_COMMAND_COMPLETE,4,1,0x0f,0x04,1};
+    uint8_t rejected[]={HCI_EVENT_COMMAND_STATUS,4,0x0c,1,0x05,0x14};
+    packet_fixture();
+    hci_packet_handler(HCI_EVENT_PACKET,0,rejected,sizeof(rejected));
+    assert(media_packet_pending.active);
+    hci_packet_handler(HCI_EVENT_PACKET,0,unsupported,sizeof(unsupported));
+    assert(!media_packet_pending.active && media_packets[0].failed && media_packets[0].status==1);
+    now=35000;bt_hci_phone_poll();assert(packet_writes==1);
+
+    unanswered_command(0,0);
+    hci_packet_handler(HCI_EVENT_PACKET,0,unsupported,sizeof(unsupported));
+    assert(media_packet_pending.active && media_packet_pending.accepted);
+    packet_changed(0x11,0xcc18,0);assert(media_packets[0].baseline);
+
+    unanswered_command(1,0);
+    unsupported[3]=0x28;unsupported[4]=0x0c;
+    hci_packet_handler(HCI_EVENT_PACKET,0,unsupported,sizeof(unsupported));
+    assert(!media_flush_pending.active && media_flush.failed && media_flush.status==1);
+    now=35000;bt_hci_phone_poll();assert(flush_writes==1 && media_flush.confirmed_ms==60);
+
+    radio_fixture();
+    hci_packet_handler(HCI_EVENT_PACKET,0,unsupported,sizeof(unsupported));
+    assert(radio_pending.active);
+    hci_packet_handler(HCI_EVENT_PACKET,0,rejected,sizeof(rejected));
+    assert(!radio_pending.active && radio.data.failed==BT_RADIO_RSSI);
+    now=35000;bt_hci_phone_poll();assert(radio_writes==2 && radio_opcode==0x1403);
+    now+=1000;bt_hci_phone_poll();assert(radio.data.failed&BT_RADIO_QUALITY);
+    rejected[2]=1;rejected[4]=3;
+    hci_packet_handler(HCI_EVENT_PACKET,0,rejected,sizeof(rejected));
+    assert(!radio_pending.active && radio.data.failed==BT_RADIO_RSSI && radio.data.unavailable==BT_RADIO_QUALITY);
+}
 static void test_unanswered_controller_commands_recover_after_grace(void) {
     for(volatile unsigned kind=0;kind<3;++kind){
         unanswered_command(kind,0);now=34999;bt_hci_phone_poll();
@@ -1588,6 +1698,9 @@ static void test_a2dp_priority_tracks_stream(void) {
     command_ready=true;
     bt_hci_phone_poll();
     assert(priority_writes==1 && priority_handle==0x11 && priority_value==1);
+#if AIRPODS_EXPERIMENTAL_RADIO0076 && AIRPODS_TEST_USB_A2DP_PRIORITY
+    bt_hci_priority_transition(PRIORITY_OFF); // First high request is still in flight.
+#endif
     uint8_t accepted[]={HCI_EVENT_COMMAND_STATUS,4,0,1,0x1a,0xfd};
     uint8_t malformed[]={HCI_EVENT_COMMAND_COMPLETE,5,1,0x1a,0xfd,0,0};
     hci_packet_handler(HCI_EVENT_PACKET,0,accepted,sizeof(accepted));
@@ -1603,17 +1716,24 @@ static void test_a2dp_priority_tracks_stream(void) {
     bt_hci_priority_snapshot(out);
     assert((out[1]&4) && out[6]==1 && out[7]==1);
 
+#if AIRPODS_EXPERIMENTAL_RADIO0076 && AIRPODS_TEST_USB_A2DP_PRIORITY
+    bt_hci_priority_transition(PRIORITY_ARM);
+    bt_hci_priority_transition(PRIORITY_OFF); // Ordinary USB playback still owns this stream.
+    assert(priority_writes==1 && priority_value==1);
+#endif
     bt_hci_priority_transition(PRIORITY_SUSPEND);
     assert(priority_writes==2 && priority_value==0);
     bt_hci_priority_transition(PRIORITY_START);
     bt_hci_phone_poll();
     assert(priority_writes==2);
+    bt_hci_priority_snapshot(out);
+    assert((out[1]&7)==6 && out[3]==0 && out[6]==1); // The submitted restore must finish first.
     priority_ack(0);
     bt_hci_phone_poll();
     assert(priority_writes==3 && priority_value==1);
     priority_ack(0);
     priority_eligible=false;
-    bt_hci_phone_poll();
+    bt_hci_priority_transition(PRIORITY_OFF); // Scope lost while turning Game Mode off.
     assert(priority_writes==4 && priority_value==0);
     priority_ack(0);
     bt_hci_phone_poll();
@@ -1622,6 +1742,43 @@ static void test_a2dp_priority_tracks_stream(void) {
     bt_hci_phone_poll();
     assert(priority_writes==5 && priority_value==1);
     priority_ack(0);
+}
+
+static void test_a2dp_priority_resume_before_restore(void) {
+    uint8_t out[9];
+    for (unsigned change = 0; change < 3; ++change) {
+        flush_fixture();
+        bt_hci_priority_transition(PRIORITY_START);
+        priority_ack(0);
+        command_ready = false;
+        bt_hci_priority_transition(PRIORITY_SUSPEND);
+        bt_hci_priority_snapshot(out);
+        assert(priority_writes == 1 && (out[1] & 7) == 4 && out[6] == 1);
+
+        if (change == 1) ++priority_media_cid;
+        if (change == 2) ++priority_session;
+        bt_hci_priority_transition(PRIORITY_START);
+        assert(priority_writes == 1);
+        command_ready = true;
+        bt_hci_phone_poll();
+        if (change) {
+            // A different stream still needs the old scope restored before claiming high.
+            assert(priority_writes == 2 && priority_handle == 0x11 && priority_value == 0);
+            bt_hci_phone_poll();
+            assert(priority_writes == 2);
+            priority_ack(0);
+            bt_hci_phone_poll();
+            assert(priority_writes == 3 && priority_value == 1);
+            priority_ack(0);
+        } else {
+            assert(priority_writes == 1 && priority_value == 1);
+        }
+        bt_hci_priority_snapshot(out);
+        assert((out[1] & 7) == 5 && out[6] == 1);
+        bt_hci_priority_transition(PRIORITY_SUSPEND);
+        assert(priority_writes == (change ? 4u : 2u) && priority_value == 0);
+        priority_ack(0);
+    }
 }
 
 static void test_a2dp_priority_stays_on_selected_scope(void) {
@@ -1650,7 +1807,7 @@ static void test_a2dp_priority_stays_on_selected_scope(void) {
             case 2: priority_eligible=false; break;
             case 3: memcpy(device_addr,nearby,6); break;
             case 4: bt_hci_priority_transition(PRIORITY_CLOSE); break;
-            case 5: bt_hci_priority_transition(PRIORITY_USB_LOST); break;
+            case 5: priority_eligible=false; bt_hci_priority_transition(PRIORITY_USB_LOST); break;
         }
         bt_hci_phone_poll();
         assert(priority_writes==2 && priority_value==0 && priority_handle==0x11);
@@ -1662,6 +1819,31 @@ static void test_a2dp_priority_stays_on_selected_scope(void) {
             assert(priority_writes==3 && priority_value==1 && priority_handle==0x11);
             priority_ack(0);
         }
+    }
+}
+
+static void test_a2dp_priority_usb_wake(void) {
+    for (unsigned suspended=0; suspended<2; ++suspended) {
+        flush_fixture();
+        bt_hci_priority_transition(PRIORITY_START);
+        priority_ack(0);
+        priority_eligible=false;
+        bt_hci_priority_transition(PRIORITY_USB_LOST);
+        assert(priority_writes==2 && !priority_value);
+        if (suspended) bt_hci_priority_transition(PRIORITY_SUSPEND);
+        now+=100;
+        priority_eligible=true;
+        // Both USB edges advance the RPC epoch. The restore is still in flight.
+        bt_hci_priority_transition(PRIORITY_USB_LOST);
+        assert(priority_writes==2);
+        priority_ack(0);
+        bt_hci_phone_poll();
+        if (suspended) {
+            assert(priority_writes==2);
+            bt_hci_priority_transition(PRIORITY_START);
+        }
+        assert(priority_writes==3 && priority_value==1 && priority_handle==0x11);
+        priority_ack(0);
     }
 }
 
@@ -1816,14 +1998,121 @@ static void test_reopened_media_can_recover_failed_priority_restore(void) {
     assert(priority_writes == 7 && !priority_value);
 }
 
+static void le_open(uint16_t handle) {
+    assert(le_live && le_link.state==SENT_CREATE_CONNECTION);
+    le_link.con_handle=handle;le_link.state=OPEN;
+    le_event(nearby,0,HCI_ROLE_MASTER,0,handle);
+}
+static void le_closed(uint16_t handle) {
+    uint8_t e[]={HCI_EVENT_DISCONNECTION_COMPLETE,4,0,(uint8_t)handle,(uint8_t)(handle>>8),0x13};
+    hci_packet_handler(HCI_EVENT_PACKET,0,e,sizeof(e));
+    if(le_link.con_handle==handle)le_live=false;
+}
+static void test_case_search_link(void) {
+    fixture();working();phone_bonded=phone_pairing=false;
+    memcpy(device_addr,first,6);
+    now=3000;
+    ble_scan_report_t r={.rssi=-56,.rssi_valid=true,.received_ms=now};
+    memcpy(r.address,nearby,6);
+    // The higher-level finder owns the address and FD44 match. This layer
+    // still checks the bond, freshness, connectability and conflicting work.
+    assert(!case_find_start(&r));selected_bonded=true;
+    assert(!case_find_start(NULL));
+    memcpy(credit_connections[0].address,first,6);
+    memcpy(credit_connections[1].address,second,6);
+    credit_connections[0].state=credit_connections[1].state=OPEN;
+    for(unsigned i=0;i<13;++i) {
+        ble_scan_report_t bad=r;
+        switch(i) {
+            case 0: bad.received_ms=now-2001;break;
+            case 1: bad.received_ms=now+1;break;
+            case 2: bad.address_type=1;break;
+            case 3: bad.event_type=4;break;
+            case 4: bad.event_type=3;break;
+            case 5: memcpy(bad.address,first,6);break;
+            case 6: bad.rssi_valid=false;break;
+            case 7: ble_pauses=BLE_SCAN_PAUSE_GAME_PLAYBACK;break;
+            case 8: busy_routes=4;break;
+            case 9: busy_routes=32;break;
+            case 10: phone_pairing=true;break;
+            case 11: phone_bonded=true;memcpy(phone_address,nearby,6);break;
+            case 12: le_live=true;memcpy(le_link.address,nearby,6);break;
+        }
+        assert(!case_find_start(&bad) && !case_find_busy() && !le_attempts);
+        ble_pauses=busy_routes=0;le_live=phone_pairing=phone_bonded=false;
+    }
+    for (busy_routes=1;busy_routes<=512u;busy_routes<<=1)
+        assert(!case_find_start(&r) && !le_attempts && ble_scan_observing());
+    busy_routes=0;
+    phone_bonded=true;memcpy(phone_address,second,6);
+    for (unsigned i=0;i<2;++i) {
+        credit_connections[i].state=SENT_CREATE_CONNECTION;
+        assert(!case_find_start(&r) && !le_attempts && ble_scan_observing());
+        credit_connections[i].state=OPEN;
+    }
+    le_busy=true;assert(!case_find_start(&r) && !case_find_busy());le_busy=false;
+    r.received_ms=now-2000;assert(case_find_start(&r) && case_find_busy());
+    assert(!case_find_start(&r));
+    le_event(first,0,HCI_ROLE_MASTER,0,1);
+    le_event(nearby,0,HCI_ROLE_SLAVE,0,2);
+    le_event(nearby,1,HCI_ROLE_MASTER,0,3);
+    le_event(nearby,0,HCI_ROLE_MASTER,0,4); // No matching open connection.
+    uint8_t malformed[]={HCI_EVENT_META_GAP,2,GAP_SUBEVENT_LE_CONNECTION_COMPLETE,0};
+    hci_packet_handler(HCI_EVENT_PACKET,0,malformed,sizeof(malformed));
+    assert(!le_closes && !case_find_successes() && case_find_busy());
+    le_open(0x125);assert(le_closes==1 && case_find_successes()==1 && case_find_busy());
+    case_find_cancel();le_closed(0x126);assert(case_find_busy());
+    le_closed(0x125);assert(!case_find_busy() && !disconnect_calls);
+
+    r.received_ms=now=UINT32_MAX-2000u;
+    assert(case_find_start(&r));now+=3999;case_find_poll(true);assert(!le_cancels);
+    ++now;case_find_poll(true);assert(le_cancels==1 && case_find_busy());
+    // The controller can finish connecting after the cancellation was queued.
+    case_find_cancel();le_open(0x125);assert(le_closes==2 && case_find_successes()==1);
+    le_closed(0x125);assert(!case_find_busy());
+
+    r.received_ms=now;
+    le_cancel_immediate=true;assert(case_find_start(&r));case_find_poll(false);
+    assert(le_cancels==2 && !case_find_busy() && !le_live);
+    le_cancel_immediate=false;assert(case_find_start(&r));case_find_cancel();
+    le_live=false;le_event((const uint8_t[6]){0},0,HCI_ROLE_MASTER,2,0);
+    now+=1000;case_find_poll(false);assert(!case_find_busy());
+    assert(case_find_start(&r));memcpy(device_addr,second,6);le_open(0x126);
+    assert(le_closes==3 && case_find_successes()==1);le_closed(0x126);
+    memcpy(device_addr,first,6);assert(case_find_start(&r));
+    le_live=false; // Command rejected and removed by BTstack. Never cancel another initiator.
+    case_find_cancel();assert(!case_find_busy() && le_cancels==3);
+    assert(case_find_start(&r));le_live=false;le_event(nearby,0,HCI_ROLE_MASTER,0x3e,0);
+    assert(!case_find_busy() && case_find_successes()==1);
+    le_cancel_immediate=true;
+    for (unsigned busy=1;busy<=512u;busy<<=1) {
+        assert(case_find_start(&r));
+        busy_routes=busy;case_find_poll(true);
+        assert(!case_find_busy() && !le_live && ble_scan_observing());
+        busy_routes=0;
+    }
+    le_cancel_immediate=false;
+    assert(case_find_start(&r));busy_routes=16;le_open(0x127);
+    assert(le_closes==4 && case_find_successes()==1);le_closed(0x127);busy_routes=0;
+    assert(case_find_start(&r));
+    uint8_t off[]={BTSTACK_EVENT_STATE,1,0};hci_packet_handler(HCI_EVENT_PACKET,0,off,sizeof(off));
+    le_live=false;
+    assert(!case_find_busy() && !case_find_start(&r) && !disconnect_calls && !writes && !radio_writes);
+    puts("Case Find: public LE only, freshness, late/cancelled completion, single close and peer isolation passed");
+}
+
 int main(void) {
+    test_case_search_link();
     test_fresh_bond_gets_priority_without_reboot();
     test_a2dp_priority_tracks_stream();
+    test_a2dp_priority_resume_before_restore();
     test_a2dp_priority_stays_on_selected_scope();
+    test_a2dp_priority_usb_wake();
     test_a2dp_priority_reply_fencing();
     test_lost_priority_reply_is_terminal_until_controller_reset();
     test_a2dp_priority_restore_failures();
     test_reopened_media_can_recover_failed_priority_restore();
+    test_controller_rejections_retire_the_matched_command();
     test_unanswered_controller_commands_recover_after_grace();
     test_retired_pair_has_no_ram_target_but_keeps_authenticated_discovery_hint();
     test_unrelated_speaker_cannot_win_airpods_pairing();
